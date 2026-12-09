@@ -1,4 +1,4 @@
-"""Create an empty participant in the same SQLite DB the app uses.
+"""Create a password-protected account without study data.
 
 Run from project root:
     python -m scripts.create_participant student001
@@ -10,26 +10,23 @@ Initialize the database first with: python -m scripts.migrate
 from __future__ import annotations
 
 import argparse
+import getpass
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 
-from domain.time_rules import UTC
-from repositories.participant_repository import ParticipantRepository
+from services.account_service import AccountAlreadyExistsError, AccountService
 from ui.runtime import get_db_path
 
 
 def create_participant(
-    participant_id: str, db_path: str | Path | None = None
+    participant_id: str,
+    password: str,
+    db_path: str | Path | None = None,
 ) -> str:
-    """Insert only the participants row; study settings start empty.
+    """Create an account without any study settings.
 
     The function never creates a new database or overwrites a participant.
     """
-    normalized_id = participant_id.strip()
-    if not normalized_id or len(normalized_id) > 128 or not normalized_id.isprintable():
-        raise ValueError("参加者IDは1〜128文字の印字可能な文字列にしてください。")
-
     db_path = Path(db_path) if db_path is not None else get_db_path()
     if not db_path.is_file():
         raise FileNotFoundError(
@@ -37,44 +34,50 @@ def create_participant(
             "まず python -m scripts.migrate を実行してください。"
         )
 
-    # Reuse the project's timestamp conversion, transaction, and DB schema.
-    ParticipantRepository(db_path).create(normalized_id, datetime.now(UTC))
-    return normalized_id
+    return AccountService(db_path).create_account(participant_id, password)
 
 
 def create_empty_participant(
-    participant_id: str, db_path: str | Path | None = None
+    participant_id: str,
+    password: str,
+    db_path: str | Path | None = None,
 ) -> str:
-    """Backward-compatible name for the same participant creation operation."""
-    return create_participant(participant_id, db_path)
+    """Legacy-named alias for creating a participant account."""
+    return create_participant(participant_id, password, db_path)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Manasukeに空の参加者データを登録する管理者用コマンド"
+        description="Manasukeにパスワード付きアカウントを登録する管理者用コマンド"
     )
     parser.add_argument(
-        "participant_id", nargs="?", help="新しい参加者ID（省略時は入力）"
+        "login_id", nargs="?", help="新しいログインID（省略時は入力）"
     )
     parser.add_argument(
         "--db", type=Path, default=None, help="SQLiteファイル（省略時はMANASUKE_DB_PATH）"
     )
     args = parser.parse_args()
-    participant_id = args.participant_id
-    if participant_id is None:
-        participant_id = input("登録する参加者ID: ")
+    login_id = args.login_id
+    if login_id is None:
+        login_id = input("登録するログインID: ")
 
     db_path = args.db if args.db is not None else get_db_path()
+    password = getpass.getpass("初期パスワード: ")
+    confirmation = getpass.getpass("初期パスワード（確認）: ")
+    if password != confirmation:
+        print("入力エラー: パスワードが一致しません。")
+        return 1
+
     try:
-        result = create_participant(participant_id, db_path)
+        result = create_participant(login_id, password, db_path)
+    except AccountAlreadyExistsError as exc:
+        print(f"登録失敗: {exc}")
+        return 1
     except ValueError as exc:
         print(f"入力エラー: {exc}")
         return 1
     except FileNotFoundError as exc:
         print(f"設定エラー: {exc}")
-        return 1
-    except sqlite3.IntegrityError:
-        print("登録失敗: 同じ参加者IDが既に存在します（上書きしません）。")
         return 1
     except sqlite3.Error as exc:
         print(f"DBエラー: {exc}。DBパスとマイグレーションを確認してください。")

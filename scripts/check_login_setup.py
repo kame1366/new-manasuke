@@ -1,34 +1,19 @@
-"""Verify login configuration without revealing any access keys."""
+"""Check the database and password account used for login."""
+
 from __future__ import annotations
 
 import argparse
 import sqlite3
 
-from repositories.participant_repository import ParticipantRepository
-from ui.runtime import (
-    get_auth_mode,
-    get_db_path,
-    get_participant_invite_keys,
-    get_shared_experiment_access_key,
-)
+from repositories.account_repository import AccountRepository
+from ui.runtime import get_db_path
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Manasukeログイン設定の診断")
-    parser.add_argument("participant_id", nargs="?", help="ログインしたい参加者ID")
+    parser = argparse.ArgumentParser(description="Manasukeアカウント設定の診断")
+    parser.add_argument("login_id", nargs="?", help="確認するログインID")
     args = parser.parse_args()
 
-    try:
-        mode = get_auth_mode()
-        if mode == "shared":
-            get_shared_experiment_access_key()  # Validate; never print the key.
-        else:
-            invite_keys = get_participant_invite_keys()
-    except RuntimeError as exc:
-        print(f"認証設定エラー: {exc}")
-        return 1
-
-    print(f"認証設定: OK ({mode})")
     db_path = get_db_path()
     print(f"参照DB: {db_path.resolve()}")
     if not db_path.is_file():
@@ -36,23 +21,19 @@ def main() -> int:
         return 1
 
     try:
-        with sqlite3.connect(db_path) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM participants").fetchone()[0]
-        print(f"登録済み参加者数: {count}")
-        if args.participant_id:
-            exists = ParticipantRepository(db_path).exists(args.participant_id.strip())
-            if not exists:
-                print("参加者IDエラー: DBに登録されていません。")
+        repository = AccountRepository(db_path)
+        count = repository.count_accounts()
+        print(f"登録済みアカウント数: {count}")
+        if args.login_id:
+            if not repository.has_account(args.login_id.strip()):
+                print("ログインIDエラー: パスワード認証用のアカウントがありません。")
                 return 1
-            if mode == "individual" and args.participant_id.strip() not in invite_keys:
-                print("招待キー設定エラー: この参加者IDのキーがありません。")
-                return 1
-            print("指定した参加者ID: ログイン対象として設定されています。")
+            print("指定したログインID: パスワード認証に利用できます。")
     except sqlite3.Error as exc:
         print(f"DBエラー: {exc}。マイグレーションを確認してください。")
         return 1
 
-    print("診断OK: 認証設定とDBの基本条件を確認しました。")
+    print("診断OK: DBとアカウント情報を確認しました。")
     return 0
 
 

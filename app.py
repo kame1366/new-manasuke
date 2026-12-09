@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
+
 import streamlit as st
 
 from ui.navigation import render_navigation
@@ -8,6 +11,7 @@ from ui.session import (
     current_participant_id,
     is_authenticated,
     logout,
+    register_account,
 )
 
 st.set_page_config(
@@ -24,45 +28,87 @@ st.title("Manasuke")
 if is_authenticated():
     participant_id = current_participant_id()
     st.success("ログインしています。")
-    st.write(f"参加者ID: `{participant_id}`")
+    st.write(f"ログインID: `{participant_id}`")
     if st.button("ログアウト"):
         logout()
         st.rerun()
 
 else:
-    st.subheader(
-        "ログイン"
-    )
+    login_tab, register_tab = st.tabs(("ログイン", "新規アカウント作成"))
 
-    with st.form(
-        "participant-login",
-        clear_on_submit=False,
-    ):
-        access_key = st.text_input(
-            "実験アクセスキー",
-            type="password",
-        )
-
-        participant_id = st.text_input(
-            "参加者ID",
-        )
-
-        submitted = st.form_submit_button(
-            "ログイン",
-            type="primary",
-        )
-
-    if submitted:
-        try:
-            success = authenticate(
-                access_key=access_key,
-                participant_id=participant_id,
+    with login_tab:
+        with st.form("participant-login"):
+            login_id = st.text_input(
+                "ログインID",
+                max_chars=32,
+                key="login_id",
             )
-        except RuntimeError:
-            # Do not expose credential configuration to participants.
-            st.error("ログイン設定を確認できません。運営者に連絡してください。")
-        else:
-            if success:
-                st.rerun()
+            password = st.text_input(
+                "パスワード",
+                type="password",
+                max_chars=128,
+                key="login_password",
+            )
+            login_submitted = st.form_submit_button(
+                "ログイン",
+                type="primary",
+            )
+
+        if login_submitted:
+            try:
+                success = authenticate(
+                    login_id=login_id,
+                    password=password,
+                )
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("Account authentication failed")
+                st.error("ログイン処理に失敗しました。運営者に連絡してください。")
             else:
-                st.error("アクセスキーまたは参加者IDを確認してください。")
+                if success:
+                    st.rerun()
+                else:
+                    st.error("ログインIDまたはパスワードを確認してください。")
+
+    with register_tab:
+        with st.form("account-registration"):
+            new_login_id = st.text_input(
+                "ログインID",
+                max_chars=32,
+                help="英数字で始まる3〜32文字。英数字、ピリオド、ハイフン、アンダースコアが使えます。",
+                key="register_login_id",
+            )
+            new_password = st.text_input(
+                "パスワード（12文字以上）",
+                type="password",
+                max_chars=128,
+                key="register_password",
+            )
+            confirm_password = st.text_input(
+                "パスワード（確認）",
+                type="password",
+                max_chars=128,
+                key="register_password_confirmation",
+            )
+            register_submitted = st.form_submit_button(
+                "アカウントを作成してログイン",
+                type="primary",
+            )
+
+        if register_submitted:
+            if new_password != confirm_password:
+                st.error("確認用パスワードが一致しません。")
+            else:
+                try:
+                    register_account(
+                        login_id=new_login_id,
+                        password=new_password,
+                    )
+                except ValueError as exc:
+                    st.error(str(exc))
+                except sqlite3.Error:
+                    logging.getLogger(__name__).exception("Account registration failed")
+                    st.error(
+                        "アカウントを作成できませんでした。運営者に連絡してください。"
+                    )
+                else:
+                    st.rerun()

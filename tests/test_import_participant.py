@@ -6,6 +6,9 @@ import pytest
 from db.connection import connect
 from domain.errors import DomainValidationError
 from domain.time_rules import JST
+from repositories.account_repository import (
+    AccountRepository,
+)
 from repositories.participant_repository import (
     ParticipantRepository,
 )
@@ -13,6 +16,7 @@ from scripts.import_participant import (
     import_participant,
 )
 from scripts.migrate import run_migrations
+from services.account_service import AccountService
 
 
 def make_valid_payload() -> dict:
@@ -158,6 +162,30 @@ def test_participant_json_can_be_imported(
             participant_id
         )
         == 1
+    )
+
+
+def test_participant_import_can_create_password_account(
+    tmp_path,
+):
+    db_path = tmp_path / "test.db"
+    run_migrations(db_path)
+    json_path = write_payload(
+        tmp_path,
+        make_valid_payload(),
+    )
+    password = "a secure import password"
+
+    participant_id = import_participant(
+        json_path,
+        db_path,
+        password=password,
+    )
+
+    assert AccountRepository(db_path).has_account(participant_id)
+    assert AccountService(db_path).authenticate(
+        participant_id,
+        password,
     )
 
 

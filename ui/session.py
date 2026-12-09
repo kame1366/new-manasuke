@@ -1,26 +1,19 @@
 from __future__ import annotations
 
-import hmac
-
 import streamlit as st
 
 from repositories.participant_repository import (
     ParticipantRepository,
 )
-from ui.runtime import (
-    get_auth_mode,
-    get_db_path,
-    get_participant_invite_keys,
-    get_shared_experiment_access_key,
-)
-
+from services.account_service import AccountService
+from ui.runtime import get_db_path
 
 SESSION_AUTHENTICATED = (
-    "manasuke_authenticated"
+    "manasuke_account_authenticated"
 )
 
 SESSION_PARTICIPANT_ID = (
-    "manasuke_participant_id"
+    "manasuke_login_id"
 )
 
 
@@ -51,33 +44,10 @@ def current_participant_id() -> str | None:
 
 def authenticate(
     *,
-    access_key: str,
-    participant_id: str,
+    login_id: str,
+    password: str,
 ) -> bool:
-    normalized_participant_id = participant_id.strip()
-    if not normalized_participant_id:
-        return False
-
-    # Shared mode must be explicitly enabled; otherwise preserve the
-    # participant-scoped invitation scheme without any fallback.
-    mode = get_auth_mode()
-    if mode == "shared":
-        expected = get_shared_experiment_access_key()
-    else:
-        expected = get_participant_invite_keys().get(normalized_participant_id)
-
-    if expected is None or not hmac.compare_digest(access_key, expected):
-        return False
-
-    repository = (
-        ParticipantRepository(
-            get_db_path()
-        )
-    )
-
-    if not repository.exists(
-        normalized_participant_id
-    ):
+    if not AccountService(get_db_path()).authenticate(login_id, password):
         return False
 
     st.session_state[
@@ -86,9 +56,28 @@ def authenticate(
 
     st.session_state[
         SESSION_PARTICIPANT_ID
-    ] = normalized_participant_id
+    ] = login_id.strip()
+
+    st.session_state.pop("manasuke_authenticated", None)
+    st.session_state.pop("manasuke_participant_id", None)
 
     return True
+
+
+def register_account(
+    *,
+    login_id: str,
+    password: str,
+) -> str:
+    normalized_id = AccountService(get_db_path()).create_account(
+        login_id,
+        password,
+    )
+    st.session_state[SESSION_AUTHENTICATED] = True
+    st.session_state[SESSION_PARTICIPANT_ID] = normalized_id
+    st.session_state.pop("manasuke_authenticated", None)
+    st.session_state.pop("manasuke_participant_id", None)
+    return normalized_id
 
 
 def logout() -> None:
@@ -101,6 +90,8 @@ def logout() -> None:
         SESSION_PARTICIPANT_ID,
         None,
     )
+    st.session_state.pop("manasuke_authenticated", None)
+    st.session_state.pop("manasuke_participant_id", None)
 
 
 def require_participant() -> str:

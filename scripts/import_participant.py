@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,9 @@ from domain.time_rules import (
     UTC,
     ensure_aware,
 )
+from repositories.account_repository import (
+    AccountRepository,
+)
 from repositories.availability_repository import (
     AvailabilityRepository,
 )
@@ -40,7 +44,8 @@ from repositories.study_target_repository import (
     StudyTargetRepository,
 )
 from scripts.migrate import run_migrations
-
+from services.account_service import normalize_login_id
+from services.passwords import hash_password, validate_password
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,6 +111,7 @@ def import_participant(
     db_path: str | Path,
     *,
     created_at: datetime | None = None,
+    password: str | None = None,
 ) -> str:
     json_path = Path(json_path)
     db_path = Path(db_path)
@@ -147,6 +153,15 @@ def import_participant(
         raise DomainValidationError(
             "participant_id must not be empty"
         )
+
+    password_hash = None
+    if password is not None:
+        try:
+            participant_id = normalize_login_id(participant_id)
+            validate_password(password)
+        except (TypeError, ValueError) as exc:
+            raise DomainValidationError(str(exc)) from exc
+        password_hash = hash_password(password)
 
     study_targets_raw = require_list(
         payload.get(
@@ -226,6 +241,13 @@ def import_participant(
             participant_id,
             timestamp,
         )
+        if password_hash is not None:
+            AccountRepository.insert_credentials(
+                connection,
+                participant_id,
+                password_hash,
+                timestamp,
+            )
 
         key_to_target_id: dict[
             str,
@@ -617,14 +639,23 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    password = getpass.getpass("初期パスワード（12文字以上）: ")
+    password_confirmation = getpass.getpass("初期パスワード（確認）: ")
+    if password != password_confirmation:
+        parser.error("確認用パスワードが一致しません。")
+
     run_migrations(
         args.db_path
     )
 
-    participant_id = import_participant(
-        args.json_path,
-        args.db_path,
-    )
+    try:
+        participant_id = import_participant(
+            args.json_path,
+            args.db_path,
+            password=password,
+        )
+    except DomainValidationError as exc:
+        parser.error(str(exc))
 
     print(
         f"Imported participant: {participant_id}"

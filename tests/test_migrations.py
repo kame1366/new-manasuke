@@ -6,7 +6,6 @@ import pytest
 from db.connection import connect
 from scripts.migrate import DEFAULT_MIGRATIONS_DIR, run_migrations
 
-
 EXPECTED_TABLES = {
     "schema_migrations",
     "participants",
@@ -28,6 +27,7 @@ EXPECTED_TABLES = {
     "plan_feasibility_snapshots",
     "plan_feasibility_deadline_snapshots",
     "ai_interactions",
+    "participant_credentials",
 }
 
 
@@ -40,7 +40,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 4, 5]
+    assert applied == [1, 2, 3, 6]
 
     connection = connect(
         db_path
@@ -93,7 +93,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 4, 5]
+    assert first == [1, 2, 3, 6]
     assert second == []
 
     connection = connect(
@@ -108,20 +108,20 @@ def test_migrations_are_idempotent(
             """
         ).fetchone()[0]
 
-        assert count == 5
+        assert count == 4
 
     finally:
         connection.close()
 
 
-def test_museum_removal_migration_cleans_only_museum_ai_interactions(
+def test_account_migration_preserves_existing_participant_data(
     tmp_path,
 ):
     db_path = tmp_path / "test.db"
     previous_migrations_dir = tmp_path / "previous_migrations"
     previous_migrations_dir.mkdir()
 
-    for version in range(1, 5):
+    for version in range(1, 4):
         migration = next(
             DEFAULT_MIGRATIONS_DIR.glob(f"{version:03d}_*.sql")
         )
@@ -133,7 +133,7 @@ def test_museum_removal_migration_cleans_only_museum_ai_interactions(
     assert run_migrations(
         db_path,
         previous_migrations_dir,
-    ) == [1, 2, 3, 4]
+    ) == [1, 2, 3]
 
     connection = connect(db_path)
 
@@ -152,147 +152,30 @@ def test_museum_removal_migration_cleans_only_museum_ai_interactions(
                 "2026-10-03T00:00:00Z",
             ),
         )
-        connection.executemany(
-            """
-            INSERT INTO ai_interactions (
-                participant_id,
-                operation_type,
-                created_at,
-                prompt_version,
-                model_name,
-                status
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                (
-                    "participant-001",
-                    "MUSEUM_STORY_GENERATION",
-                    "2026-10-03T00:00:00Z",
-                    "museum-story-v1",
-                    "test-model",
-                    "SUCCEEDED",
-                ),
-                (
-                    "participant-001",
-                    "PLAN_GENERATION",
-                    "2026-10-03T00:00:00Z",
-                    "plan-v1",
-                    "test-model",
-                    "SUCCEEDED",
-                ),
-            ),
-        )
-        museum_interaction_id = connection.execute(
-            """
-            SELECT id
-            FROM ai_interactions
-            WHERE operation_type = 'MUSEUM_STORY_GENERATION'
-            """
-        ).fetchone()["id"]
-        connection.execute(
-            """
-            INSERT INTO museum_credits (
-                participant_id,
-                study_result_id,
-                source_plan_item_id,
-                source_created_at,
-                credited_units,
-                last_seen_status,
-                first_credited_at,
-                last_seen_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "participant-001",
-                1,
-                1,
-                "2026-10-03T00:00:00Z",
-                2,
-                "COMPLETED",
-                "2026-10-03T00:00:00Z",
-                "2026-10-03T00:00:00Z",
-            ),
-        )
-        connection.execute(
-            """
-            INSERT INTO museum_exhibits (
-                participant_id,
-                exhibit_key,
-                unlocked_at,
-                story_status,
-                story_text,
-                ai_interaction_id
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "participant-001",
-                "first",
-                "2026-10-03T00:00:00Z",
-                "READY",
-                "A completed story.",
-                museum_interaction_id,
-            ),
-        )
-        connection.execute(
-            """
-            INSERT INTO museum_exhibits (
-                participant_id,
-                exhibit_key,
-                unlocked_at,
-                related_exhibit_key
-            )
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                "participant-001",
-                "second",
-                "2026-10-03T00:00:00Z",
-                "first",
-            ),
-        )
         connection.commit()
 
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [5]
+    assert run_migrations(db_path) == [6]
 
     connection = connect(db_path)
 
     try:
-        museum_interactions = connection.execute(
+        participant = connection.execute(
             """
-            SELECT COUNT(*)
-            FROM ai_interactions
-            WHERE operation_type = 'MUSEUM_STORY_GENERATION'
-            """
-        ).fetchone()[0]
-        other_interactions = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM ai_interactions
-            WHERE operation_type = 'PLAN_GENERATION'
-            """
+            SELECT id, planning_data_version
+            FROM participants
+            WHERE id = ?
+            """,
+            ("participant-001",),
+        ).fetchone()
+        credential_count = connection.execute(
+            "SELECT COUNT(*) FROM participant_credentials"
         ).fetchone()[0]
 
-        assert museum_interactions == 0
-        assert other_interactions == 1
-
-        museum_objects = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM sqlite_master
-            WHERE name IN (
-                'museum_credits',
-                'museum_exhibits',
-                'idx_museum_single_running_ai'
-            )
-            """
-        ).fetchone()[0]
-        assert museum_objects == 0
+        assert tuple(participant) == ("participant-001", 0)
+        assert credential_count == 0
 
     finally:
         connection.close()

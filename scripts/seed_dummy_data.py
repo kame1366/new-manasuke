@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import tempfile
 from datetime import datetime, timedelta
@@ -96,6 +97,7 @@ def seed_dummy_data(
     count: int = 3,
     prefix: str = "dummy-user",
     reference_date: datetime | None = None,
+    password: str | None = None,
 ) -> list[str]:
     """Insert deterministic, representative dummy participants."""
 
@@ -138,6 +140,7 @@ def seed_dummy_data(
                     json_path,
                     database_path,
                     created_at=timestamp,
+                    password=password,
                 )
             )
 
@@ -170,10 +173,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    password = getpass.getpass("ダミーアカウント共通パスワード（12文字以上）: ")
+    password_confirmation = getpass.getpass("パスワード（確認）: ")
+    if password != password_confirmation:
+        parser.error("確認用パスワードが一致しません。")
+
     participant_ids = seed_dummy_data(
         args.db_path,
         count=args.count,
         prefix=args.prefix,
+        password=password,
     )
 
     for participant_id in participant_ids:
