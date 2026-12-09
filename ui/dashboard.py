@@ -168,42 +168,53 @@ def render_dashboard(
             "目標の登録は任意です。各項目はいつでも見直せます。"
         )
         first_step_ready = bool(targets) and policies_ready
-        _setup_step(
-            number=1,
-            title="学習対象と学習方針",
-            status="設定済み" if first_step_ready else "未設定・確認が必要です",
-            section="targets",
-            action="学習対象を確認する",
-            participant_id=participant_id,
-        )
-        _setup_step(
-            number=2,
-            title="目標（任意）",
-            status=(
-                f"設定済み：{len(goals)}件"
-                if goals
-                else "任意：まだ設定していません"
-            ),
-            section="goals",
-            action="目標を設定する",
-            participant_id=participant_id,
-        )
-        _setup_step(
-            number=3,
-            title="学習できる時間",
-            status="設定済み" if availability_ready else "未設定",
-            section="time",
-            action="学習できる時間を設定する",
-            participant_id=participant_id,
-        )
-        _setup_step(
-            number=4,
-            title="学習計画",
-            status="まだ計画はありません",
-            section="plan",
-            action="学習計画を作成する",
-            participant_id=participant_id,
-        )
+        first_row = st.columns(2)
+        with first_row[0]:
+            _setup_step(
+                number=1,
+                title="学習対象と学習方針",
+                status=(
+                    "設定済み"
+                    if first_step_ready
+                    else "未設定・確認が必要です"
+                ),
+                section="targets",
+                action="学習対象を確認する",
+                participant_id=participant_id,
+            )
+        with first_row[1]:
+            _setup_step(
+                number=2,
+                title="目標（任意）",
+                status=(
+                    f"設定済み：{len(goals)}件"
+                    if goals
+                    else "任意：まだ設定していません"
+                ),
+                section="goals",
+                action="目標を設定する",
+                participant_id=participant_id,
+            )
+
+        second_row = st.columns(2)
+        with second_row[0]:
+            _setup_step(
+                number=3,
+                title="学習できる時間",
+                status="設定済み" if availability_ready else "未設定",
+                section="time",
+                action="学習できる時間を設定する",
+                participant_id=participant_id,
+            )
+        with second_row[1]:
+            _setup_step(
+                number=4,
+                title="学習計画",
+                status="まだ計画はありません",
+                section="plan",
+                action="学習計画を作成する",
+                participant_id=participant_id,
+            )
         return
 
     if not targets:
