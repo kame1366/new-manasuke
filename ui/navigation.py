@@ -5,7 +5,7 @@ PAGE_TARGETS = {
     "ホーム": "app.py",
     "学習設定": "pages/01_learning_settings.py",
     "学習計画": "pages/02_plan.py",
-    "学習記録": "pages/03_today_and_results.py",
+    "今日の学習・記録": "pages/03_today_and_results.py",
 }
 
 
@@ -21,22 +21,25 @@ def render_navigation(current_page: str) -> None:
             "nav": {
                 "background-color": "#ffffff",
                 "box-shadow": "0 1px 3px rgba(32, 48, 56, 0.12)",
+                "width": "100%",
             },
             "div": {
                 "max-width": "64rem",
+                "width": "100%",
             },
             "span": {
-                "color": "#34434a",
+                "color": "#25314A",
                 "font-family": "'Noto Sans JP', 'Yu Gothic', sans-serif",
-                "font-size": "1.0rem",
-                "font-weight": "500",
-                "padding": "0.5rem 5rem",
+                "font-size": "clamp(0.72rem, 2.4vw, 0.95rem)",
+                "font-weight": "600",
+                "padding": "0.5rem clamp(0.25rem, 0.8vw, 0.65rem)",
             },
             "active": {
-                "background-color": "#e8f2f0",
+                "background-color": "#E9ECFF",
+                "color": "#5365D9",
             },
             "hover": {
-                "background-color": "#f2f6f5",
+                "background-color": "#F5F7FC",
             },
         },
         adjust=False,

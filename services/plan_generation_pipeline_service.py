@@ -1150,6 +1150,11 @@ class PlanGenerationPipelineService:
         minimum_requirements = (
             self
             ._build_minimum_requirements(
+                study_targets=(
+                    prepared
+                    .source
+                    .study_targets
+                ),
                 learning_policies=(
                     prepared
                     .source
@@ -1700,6 +1705,11 @@ class PlanGenerationPipelineService:
         minimum_reservations = (
             self
             ._build_minimum_reservations(
+                study_targets=(
+                    prepared
+                    .source
+                    .study_targets
+                ),
                 learning_policies=(
                     prepared
                     .source
@@ -1914,6 +1924,9 @@ class PlanGenerationPipelineService:
     def _build_minimum_reservations(
         self,
         *,
+        study_targets: Sequence[
+            StudyTarget
+        ],
         learning_policies: Sequence[
             LearningPolicy
         ],
@@ -1941,6 +1954,11 @@ class PlanGenerationPipelineService:
                 ),
             )
         )
+
+        targets_by_id = {
+            target.id: target
+            for target in study_targets
+        }
 
         if eligible_days == 0:
             return ()
@@ -1991,6 +2009,21 @@ class PlanGenerationPipelineService:
         additional_minutes = 0
 
         for policy in learning_policies:
+            target = targets_by_id.get(
+                policy.study_target_id
+            )
+
+            if target is None:
+                raise SourceDataIncompleteError(
+                    "minimum policy "
+                    "references unknown target"
+                )
+
+            if not self._has_remaining_minimum_work(
+                target
+            ):
+                continue
+
             required_days = (
                 self
                 ._effective_minimum_days(
@@ -2054,6 +2087,9 @@ class PlanGenerationPipelineService:
     def _build_minimum_requirements(
         self,
         *,
+        study_targets: Sequence[
+            StudyTarget
+        ],
         learning_policies: Sequence[
             LearningPolicy
         ],
@@ -2081,12 +2117,32 @@ class PlanGenerationPipelineService:
             MinimumPolicyRequirement
         ] = []
 
+        targets_by_id = {
+            target.id: target
+            for target in study_targets
+        }
+
         for policy in sorted(
             learning_policies,
             key=lambda value: (
                 value.study_target_id
             ),
         ):
+            target = targets_by_id.get(
+                policy.study_target_id
+            )
+
+            if target is None:
+                raise SourceDataIncompleteError(
+                    "minimum policy "
+                    "references unknown target"
+                )
+
+            if not self._has_remaining_minimum_work(
+                target
+            ):
+                continue
+
             required_days = (
                 self
                 ._effective_minimum_days(
@@ -2125,6 +2181,32 @@ class PlanGenerationPipelineService:
 
         return tuple(
             result
+        )
+
+    @staticmethod
+    def _has_remaining_minimum_work(
+        target: StudyTarget,
+    ) -> bool:
+        if target.kind != StudyTargetKind.MATERIAL:
+            return True
+
+        if not target.ranges:
+            return False
+
+        if target.next_position is None:
+            raise SourceDataIncompleteError(
+                "Material StudyTarget "
+                "requires next_position"
+            )
+
+        final_range = max(
+            target.ranges,
+            key=lambda value: value.sequence_no,
+        )
+
+        return (
+            target.next_position
+            != final_range.end_position + 1
         )
 
     @staticmethod

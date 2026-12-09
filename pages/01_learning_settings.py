@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, time, timedelta
 
 import streamlit as st
 
-from domain.enums import StudyTargetKind
+from domain.enums import GoalType, Importance, StudyTargetKind, UnitType
+from domain.errors import DomainValidationError
+from domain.models import LearningPolicy, StudyTarget, StudyTargetRange
+from domain.time_rules import JST, now_jst
 from repositories.availability_repository import (
+    AvailabilityConflictError,
+    AvailabilityRecordNotFoundError,
     AvailabilityRepository,
     EventKind,
 )
@@ -13,84 +19,35 @@ from repositories.goal_repository import GoalRepository
 from repositories.learning_policy_repository import (
     LearningPolicyRepository,
 )
+from repositories.participant_repository import ParticipantRepository
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
+from services.dated_availability_service import DatedAvailabilityService
+from services.goal_settings_service import (
+    GoalSettingsConflictError,
+    GoalSettingsService,
+)
+from services.plan_version_status_service import PlanVersionStatusService
+from services.study_target_archive_service import (
+    ArchiveConflictError,
+    ArchiveOperationError,
+    StudyTargetArchiveService,
+)
+from services.study_target_settings_service import (
+    StudyTargetSettingsConflictError,
+    StudyTargetSettingsService,
+)
+from services.weekly_availability_service import WeeklyAvailabilityService
 from ui.formatters import (
     format_datetime,
     format_goal_deadline,
     format_importance,
     format_unit_type,
 )
-from ui.runtime import get_db_path
 from ui.navigation import render_navigation
+from ui.runtime import get_db_path
 from ui.session import require_participant
-
-import logging
-
-from repositories.participant_repository import (
-    ParticipantRepository,
-)
-from repositories.availability_repository import (
-    AvailabilityConflictError,
-)
-from services.weekly_availability_service import (
-    WeeklyAvailabilityService,
-)
-
-from domain.time_rules import JST, now_jst
-
-from repositories.participant_repository import (
-    ParticipantRepository,
-)
-from repositories.availability_repository import (
-    AvailabilityConflictError,
-    AvailabilityRecordNotFoundError,
-)
-from services.dated_availability_service import (
-    DatedAvailabilityService,
-)
-
-import logging
-
-from domain.enums import Importance, UnitType
-from domain.errors import DomainValidationError
-from domain.models import (
-    StudyTarget,
-    StudyTargetRange,
-    LearningPolicy,
-)
-from services.study_target_settings_service import (
-    StudyTargetSettingsService,
-    StudyTargetSettingsConflictError,
-)
-
-from services.study_target_archive_service import (
-    StudyTargetArchiveService,
-    ArchiveConflictError,
-    ArchiveOperationError,
-)
-
-from datetime import datetime, time, timedelta
-
-from domain.enums import GoalType, Importance
-from domain.time_rules import JST, now_jst
-
-from repositories.participant_repository import (
-    ParticipantRepository,
-)
-
-from services.goal_settings_service import (
-    GoalSettingsService,
-    GoalSettingsConflictError,
-)
-
-from domain.time_rules import now_jst
-
-from services.plan_version_status_service import (
-    PlanVersionStatusService,
-)
-
 
 st.set_page_config(
     page_title="学習設定 | Manasuke",
@@ -323,11 +280,29 @@ policies_by_target = {
 }
 
 
+section_tabs = {
+    "targets": "学習対象",
+    "goals": "目標",
+    "time": "学習できる時間",
+    "archive": "アーカイブ・復元",
+}
+requested_section = st.session_state.pop(
+    f"manasuke_learning_settings_section_{participant_id}",
+    None,
+)
+if requested_section is None:
+    requested_section = st.query_params.get("section", "targets")
 tab_targets, tab_goals, tab_time, tab_archive = st.tabs(
-    ["📚 学習対象", "🎯 目標", "🕒 学習時間", "🗃️ アーカイブ"]
+    list(section_tabs.values()),
+    default=section_tabs.get(requested_section, section_tabs["targets"]),
+    key=f"learning-settings-tabs-{participant_id}",
 )
 
 with tab_targets:
+    st.caption(
+        "学習する教材やテーマと、普段の学習方針を登録します。"
+        "学習対象は継続して取り組む内容、目標は期限までに達成したいことです。"
+    )
     # =====================================================
     # StudyTarget Creation
     # =====================================================
@@ -367,7 +342,11 @@ with tab_targets:
         st.success(flash)
 
 
-    with st.expander("＋ 学習対象を新規登録"):
+    with st.expander(
+        "＋ 学習対象を新規登録",
+        expanded=not active_study_targets,
+    ):
+        st.markdown("#### 1. 何を勉強するか")
         revision = st.session_state[revision_key]
         prefix = f"{create_prefix}_{revision}"
 
@@ -403,7 +382,7 @@ with tab_targets:
         ranges = []
 
         if kind == StudyTargetKind.MATERIAL:
-            st.markdown("### 教材の設定")
+            st.markdown("#### 2. どこから勉強するか")
 
             unit_labels = {
                 "PAGE": "ページ",
@@ -530,7 +509,11 @@ with tab_targets:
         # LearningPolicy
         # =================================================
 
+        st.markdown("#### 3. どれくらい学習するか")
         st.markdown("### 学習方針")
+        st.caption(
+            "通常は普段目指す頻度・時間、最低ラインは計画で確保する必須の頻度・時間です。"
+        )
 
         purpose = st.text_area(
             "学習する目的",
@@ -729,6 +712,10 @@ with tab_targets:
 
 
 with tab_goals:
+    st.caption(
+        "目標は任意です。例：数学の問題集を学習対象にし、"
+        "来週のテストまでに20〜50番を終えることを目標にします。"
+    )
     st.subheader(
         "目標"
     )
@@ -760,7 +747,10 @@ with tab_goals:
         st.success(goal_flash)
 
 
-    with st.expander("＋ 新しい目標を登録"):
+    with st.expander(
+        "＋ 新しい目標を登録",
+        expanded=not active_goals and bool(active_study_targets),
+    ):
         if not active_study_targets:
             st.info(
                 "目標を作るには、先に学習対象を"
@@ -1472,7 +1462,7 @@ with tab_goals:
                         initial_ranges,
                         num_rows="dynamic",
                         hide_index=True,
-                        use_container_width=True,
+                        width="stretch",
                         column_config={
                             "開始位置": st.column_config.NumberColumn(
                                 "開始位置",
@@ -1986,7 +1976,18 @@ with tab_time:
     # =====================================================
 
     st.subheader("毎週の学習時間")
+    st.caption(
+        "毎週繰り返す時間帯と、特定の日だけの追加・不可時間を分けて設定します。"
+        "ここで設定するのは学習できる時間であり、実際の予定時間ではありません。"
+    )
 
+    weekly_by_day = {
+        weekday: sorted(
+            (item for item in available_times if item.weekday == weekday),
+            key=lambda item: item.start_minute_of_day,
+        )
+        for weekday in range(7)
+    }
     weekly_service = WeeklyAvailabilityService(db_path)
 
     # Streamlit Session Stateを参加者単位で管理する
@@ -2057,166 +2058,190 @@ with tab_time:
 
     END_TIMES = START_TIMES + ["24:00"]
 
-
-    day = st.selectbox(
-        "編集する曜日",
-        options=list(range(7)),
-        format_func=lambda value: WEEKDAY_LABELS[value],
-        key=f"{prefix}_selected_day",
+    overview_column, editor_column = st.columns(
+        [1, 1.6],
+        gap="large",
     )
 
-    st.markdown(
-        f"**{WEEKDAY_LABELS[day]}曜日の時間帯**"
-    )
+    with overview_column:
+        with st.container(border=True):
+            st.markdown("**曜日ごとの時間帯**")
 
-    slots = st.session_state[draft_key][day]
+            for weekday, slots_for_day in weekly_by_day.items():
+                slot_text = (
+                    "、".join(
+                        f"{format_minute_of_day(slot.start_minute_of_day)}〜"
+                        f"{format_minute_of_day(slot.end_minute_of_day)}"
+                        for slot in slots_for_day
+                    )
+                    if slots_for_day
+                    else "未設定"
+                )
+                st.markdown(
+                    f"**{WEEKDAY_LABELS[weekday]}曜日**　{slot_text}"
+                )
 
-    if not slots:
-        st.info("この曜日に時間帯はありません。")
-
-    for slot in slots:
-        col_start, col_end, col_delete = st.columns(
-            [4, 4, 1]
+    with editor_column:
+        day = st.selectbox(
+            "編集する曜日",
+            options=list(range(7)),
+            format_func=lambda value: WEEKDAY_LABELS[value],
+            key=f"{prefix}_selected_day",
         )
 
-        start_key = f"{prefix}_start_{slot['id']}"
-        end_key = f"{prefix}_end_{slot['id']}"
+        st.markdown(
+            f"**{WEEKDAY_LABELS[day]}曜日の時間帯**"
+        )
 
-        with col_start:
-            st.selectbox(
-                "開始",
-                options=START_TIMES,
-                index=START_TIMES.index(slot["start"]),
-                key=start_key,
+        slots = st.session_state[draft_key][day]
+
+        if not slots:
+            st.info("この曜日に時間帯はありません。")
+
+        for slot in slots:
+            col_start, col_end, col_delete = st.columns(
+                [4, 4, 1]
             )
 
-        with col_end:
-            st.selectbox(
-                "終了",
-                options=END_TIMES,
-                index=END_TIMES.index(slot["end"]),
-                key=end_key,
-            )
+            start_key = f"{prefix}_start_{slot['id']}"
+            end_key = f"{prefix}_end_{slot['id']}"
 
-        with col_delete:
-            st.write("")
-            st.write("")
+            with col_start:
+                st.selectbox(
+                    "開始",
+                    options=START_TIMES,
+                    index=START_TIMES.index(slot["start"]),
+                    key=start_key,
+                )
+
+            with col_end:
+                st.selectbox(
+                    "終了",
+                    options=END_TIMES,
+                    index=END_TIMES.index(slot["end"]),
+                    key=end_key,
+                )
+
+            with col_delete:
+                st.write("")
+                st.write("")
+
+                if st.button(
+                    "削除",
+                    key=f"{prefix}_delete_{slot['id']}",
+                ):
+                    st.session_state[draft_key][day] = [
+                        item
+                        for item in slots
+                        if item["id"] != slot["id"]
+                    ]
+                    st.rerun()
+
+        if st.button(
+            "＋ 時間帯を追加",
+            key=f"{prefix}_add",
+        ):
+            st.session_state[draft_key][day].append({
+                "id": new_slot_id(),
+                "start": "18:00",
+                "end": "19:00",
+            })
+            st.rerun()
+
+        copy_column, save_column = st.columns(2)
+
+        with copy_column:
+            st.markdown("**他の曜日へコピー**")
+
+            copy_targets = st.multiselect(
+                "コピー先の曜日",
+                options=[
+                    value for value in range(7)
+                    if value != day
+                ],
+                format_func=lambda value: WEEKDAY_LABELS[value],
+                key=f"{prefix}_copy_to_{day}",
+            )
+            if copy_targets:
+                st.caption(
+                    "選択した曜日の現在の時間帯を置き換えてコピーします。"
+                )
 
             if st.button(
-                "削除",
-                key=f"{prefix}_delete_{slot['id']}",
+                "選択した曜日にコピー",
+                disabled=not copy_targets,
+                key=f"{prefix}_copy",
             ):
-                st.session_state[draft_key][day] = [
-                    item
-                    for item in slots
-                    if item["id"] != slot["id"]
-                ]
+                source_slots = st.session_state[draft_key][day]
+
+                for target_day in copy_targets:
+                    st.session_state[draft_key][target_day] = [
+                        {
+                            "id": new_slot_id(),
+                            "start": slot["start"],
+                            "end": slot["end"],
+                        }
+                        for slot in source_slots
+                    ]
+
+                st.session_state[f"{prefix}_copied"] = True
                 st.rerun()
 
+            if st.session_state.pop(f"{prefix}_copied", False):
+                st.success("選択した曜日に時間帯をコピーしました。")
 
-    if st.button(
-        "＋ 時間帯を追加",
-        key=f"{prefix}_add",
-    ):
-        st.session_state[draft_key][day].append({
-            "id": new_slot_id(),
-            "start": "18:00",
-            "end": "19:00",
-        })
-        st.rerun()
+        with save_column:
+            st.markdown("**変更の保存**")
 
+            if st.button(
+                "変更を保存",
+                type="primary",
+                key=f"{prefix}_save",
+            ):
+                weekly_slots = {
+                    current_day: [
+                        (slot["start"], slot["end"])
+                        for slot in st.session_state[draft_key][current_day]
+                    ]
+                    for current_day in range(7)
+                }
 
-    st.divider()
-    copy_column, save_column = st.columns(2)
+                try:
+                    weekly_service.save(
+                        participant_id=participant_id,
+                        weekly_slots=weekly_slots,
+                        expected_version=st.session_state[version_key],
+                    )
 
-    with copy_column:
-        st.markdown("**他の曜日へコピー**")
+                    # 保存成功後、DBの正規化済みデータを再読込
+                    st.session_state.pop(draft_key, None)
+                    st.session_state[f"{prefix}_saved"] = True
+                    st.rerun()
 
-        copy_targets = st.multiselect(
-            "コピー先の曜日",
-            options=[
-                value for value in range(7)
-                if value != day
-            ],
-            format_func=lambda value: WEEKDAY_LABELS[value],
-            key=f"{prefix}_copy_to_{day}",
-        )
+                except AvailabilityConflictError as exc:
+                    st.error(str(exc))
 
-        if st.button(
-            "選択した曜日にコピー",
-            disabled=not copy_targets,
-            key=f"{prefix}_copy",
-        ):
-            source_slots = st.session_state[draft_key][day]
+                except ValueError as exc:
+                    st.error(str(exc))
 
-            for target_day in copy_targets:
-                st.session_state[draft_key][target_day] = [
-                    {
-                        "id": new_slot_id(),
-                        "start": slot["start"],
-                        "end": slot["end"],
-                    }
-                    for slot in source_slots
-                ]
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Weekly availability save failed"
+                    )
+                    st.error(
+                        "設定の保存に失敗しました。"
+                        "開発ログを確認してください。"
+                    )
 
-            st.session_state[f"{prefix}_copied"] = True
-            st.rerun()
+            if st.session_state.pop(f"{prefix}_saved", False):
+                st.success("学習可能時間を保存しました。")
 
-        if st.session_state.pop(f"{prefix}_copied", False):
-            st.success("選択した曜日に時間帯をコピーしました。")
-
-    with save_column:
-        st.markdown("**変更の保存**")
-
-        if st.button(
-            "変更を保存",
-            type="primary",
-            key=f"{prefix}_save",
-        ):
-            weekly_slots = {
-                current_day: [
-                    (slot["start"], slot["end"])
-                    for slot in st.session_state[draft_key][current_day]
-                ]
-                for current_day in range(7)
-            }
-
-            try:
-                weekly_service.save(
-                    participant_id=participant_id,
-                    weekly_slots=weekly_slots,
-                    expected_version=st.session_state[version_key],
-                )
-
-                # 保存成功後、DBの正規化済みデータを再読込
+            if st.button(
+                "変更を破棄して再読み込み",
+                key=f"{prefix}_reload",
+            ):
                 st.session_state.pop(draft_key, None)
-                st.session_state[f"{prefix}_saved"] = True
                 st.rerun()
-
-            except AvailabilityConflictError as exc:
-                st.error(str(exc))
-
-            except ValueError as exc:
-                st.error(str(exc))
-
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Weekly availability save failed"
-                )
-                st.error(
-                    "設定の保存に失敗しました。"
-                    "開発ログを確認してください。"
-                )
-
-        if st.session_state.pop(f"{prefix}_saved", False):
-            st.success("学習可能時間を保存しました。")
-
-        if st.button(
-            "変更を破棄して再読み込み",
-            key=f"{prefix}_reload",
-        ):
-            st.session_state.pop(draft_key, None)
-            st.rerun()
 
     st.divider()
 

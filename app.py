@@ -5,13 +5,16 @@ import sqlite3
 
 import streamlit as st
 
+from domain.time_rules import now_jst
+from ui.dashboard import render_dashboard
 from ui.navigation import render_navigation
+from ui.runtime import get_db_path
 from ui.session import (
     authenticate,
-    current_participant_id,
     is_authenticated,
     logout,
     register_account,
+    require_participant,
 )
 
 st.set_page_config(
@@ -23,92 +26,105 @@ st.set_page_config(
 if is_authenticated():
     render_navigation("ホーム")
 
-st.title("Manasuke")
-
 if is_authenticated():
-    participant_id = current_participant_id()
-    st.success("ログインしています。")
-    st.write(f"ログインID: `{participant_id}`")
-    if st.button("ログアウト"):
-        logout()
-        st.rerun()
+    participant_id = require_participant()
+    render_dashboard(
+        participant_id=participant_id,
+        db_path=get_db_path(),
+        now=now_jst(),
+    )
+    with st.expander("アカウント"):
+        st.caption("アカウントの管理")
+        if st.button("ログアウト"):
+            logout()
+            st.rerun()
 
 else:
-    login_tab, register_tab = st.tabs(("ログイン", "新規アカウント作成"))
+    st.title("Manasuke")
+    st.write("学習の予定づくりと日々の記録を、ひとつの場所でサポートします。")
+    st.caption("まずはログインしてください。初めての方は新規アカウントを作成できます。")
 
-    with login_tab:
-        with st.form("participant-login"):
-            login_id = st.text_input(
-                "ログインID",
-                max_chars=32,
-                key="login_id",
-            )
-            password = st.text_input(
-                "パスワード",
-                type="password",
-                max_chars=128,
-                key="login_password",
-            )
-            login_submitted = st.form_submit_button(
-                "ログイン",
-                type="primary",
-            )
+    form_columns = st.columns([1, 2, 1])
+    with form_columns[1]:
+        login_tab, register_tab = st.tabs(("ログイン", "新規登録"))
 
-        if login_submitted:
-            try:
-                success = authenticate(
-                    login_id=login_id,
-                    password=password,
+        with login_tab:
+            st.caption("すでにアカウントをお持ちの方")
+            with st.form("participant-login"):
+                login_id = st.text_input(
+                    "ログインID",
+                    max_chars=32,
+                    key="login_id",
                 )
-            except sqlite3.Error:
-                logging.getLogger(__name__).exception("Account authentication failed")
-                st.error("ログイン処理に失敗しました。運営者に連絡してください。")
-            else:
-                if success:
-                    st.rerun()
-                else:
-                    st.error("ログインIDまたはパスワードを確認してください。")
+                password = st.text_input(
+                    "パスワード",
+                    type="password",
+                    max_chars=128,
+                    key="login_password",
+                )
+                login_submitted = st.form_submit_button(
+                    "ログイン",
+                    type="primary",
+                    width="stretch",
+                )
 
-    with register_tab:
-        with st.form("account-registration"):
-            new_login_id = st.text_input(
-                "ログインID",
-                max_chars=32,
-                help="英数字で始まる3〜32文字。英数字、ピリオド、ハイフン、アンダースコアが使えます。",
-                key="register_login_id",
-            )
-            new_password = st.text_input(
-                "パスワード（12文字以上）",
-                type="password",
-                max_chars=128,
-                key="register_password",
-            )
-            confirm_password = st.text_input(
-                "パスワード（確認）",
-                type="password",
-                max_chars=128,
-                key="register_password_confirmation",
-            )
-            register_submitted = st.form_submit_button(
-                "アカウントを作成してログイン",
-                type="primary",
-            )
-
-        if register_submitted:
-            if new_password != confirm_password:
-                st.error("確認用パスワードが一致しません。")
-            else:
+            if login_submitted:
                 try:
-                    register_account(
-                        login_id=new_login_id,
-                        password=new_password,
+                    success = authenticate(
+                        login_id=login_id,
+                        password=password,
                     )
-                except ValueError as exc:
-                    st.error(str(exc))
                 except sqlite3.Error:
-                    logging.getLogger(__name__).exception("Account registration failed")
-                    st.error(
-                        "アカウントを作成できませんでした。運営者に連絡してください。"
-                    )
+                    logging.getLogger(__name__).exception("Account authentication failed")
+                    st.error("ログイン処理に失敗しました。運営者に連絡してください。")
                 else:
-                    st.rerun()
+                    if success:
+                        st.rerun()
+                    else:
+                        st.error("ログインIDまたはパスワードを確認してください。入力内容を確認して、もう一度お試しください。")
+
+        with register_tab:
+            st.caption("新しく利用を始める方")
+            with st.form("account-registration"):
+                new_login_id = st.text_input(
+                    "ログインID",
+                    max_chars=32,
+                    help="英数字で始まる3〜32文字。英数字、ピリオド、ハイフン、アンダースコアが使えます。",
+                    key="register_login_id",
+                )
+                new_password = st.text_input(
+                    "パスワード（12文字以上）",
+                    type="password",
+                    max_chars=128,
+                    key="register_password",
+                )
+                confirm_password = st.text_input(
+                    "パスワード（確認）",
+                    type="password",
+                    max_chars=128,
+                    key="register_password_confirmation",
+                )
+                register_submitted = st.form_submit_button(
+                    "アカウントを作成してログイン",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if register_submitted:
+                if new_password != confirm_password:
+                    st.error("確認用パスワードが一致しません。")
+                else:
+                    try:
+                        register_account(
+                            login_id=new_login_id,
+                            password=new_password,
+                        )
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).exception("Account registration failed")
+                        st.error(
+                            "アカウントを作成できませんでした。入力内容を確認してください。"
+                        )
+                    else:
+                        st.rerun()

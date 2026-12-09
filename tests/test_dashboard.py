@@ -1,0 +1,256 @@
+import sqlite3
+from datetime import timedelta
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+from domain.models import AvailableTime, ExtraAvailableTime
+from domain.time_rules import JST, now_jst, to_db_utc
+from repositories.participant_repository import ParticipantRepository
+from scripts.migrate import run_migrations
+from ui.readiness import has_available_time
+from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
+
+
+def test_dated_extra_availability_counts_until_it_ends():
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=JST)
+    assert has_available_time(
+        [],
+        [
+            ExtraAvailableTime(
+                start_at=datetime(2026, 12, 10, 18, 0, tzinfo=JST),
+                end_at=datetime(2026, 12, 10, 19, 0, tzinfo=JST),
+            )
+        ],
+        now=now,
+    )
+    assert not has_available_time(
+        [],
+        [
+            ExtraAvailableTime(
+                start_at=datetime(2026, 12, 8, 18, 0, tzinfo=JST),
+                end_at=datetime(2026, 12, 8, 19, 0, tzinfo=JST),
+            )
+        ],
+        now=now,
+    )
+
+
+def test_weekly_availability_counts_when_no_dated_adjustment_exists():
+    assert has_available_time(
+        [AvailableTime(weekday=0, start_minute_of_day=1080, end_minute_of_day=1140)],
+        [],
+        now=datetime(2026, 12, 9, 12, 0, tzinfo=JST),
+    )
+
+
+def test_first_use_home_shows_guidance_without_requiring_a_goal(
+    monkeypatch,
+    tmp_path,
+):
+    db_path = tmp_path / "dashboard.db"
+    run_migrations(db_path)
+    ParticipantRepository(db_path).create("dashboard-user", now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1] / "app.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = "dashboard-user"
+    app.run()
+
+    assert not app.exception
+    markdown = "\n".join(element.value for element in app.markdown)
+    assert "STEP 1" in markdown
+    assert "STEP 4" in markdown
+    assert "目標（任意）" in markdown
+    assert "今日の学習予定を確認し、次の操作へ進みましょう。" not in {
+        element.value for element in app.caption
+    }
+
+    app.button(key="dashboard-setup-goals").click().run()
+    assert not app.exception
+    assert app.title[-1].value == "学習設定"
+
+
+def test_home_hides_quick_links_below_today_summary(
+    monkeypatch,
+    tmp_path,
+):
+    db_path = tmp_path / "dashboard-plan.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+
+    _insert_active_plan(db_path, participant_id)
+
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1] / "app.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    assert not app.exception
+    button_labels = {button.label for button in app.button}
+    assert "今日の学習を確認する" not in button_labels
+    assert "学習設定を変更する" not in button_labels
+    assert not any(
+        element.label == "7日間の学習計画を見る"
+        for element in app.get("page_link")
+    )
+
+
+def _insert_active_plan(db_path, participant_id):
+    now = now_jst()
+    effective_from = now - timedelta(hours=1)
+    horizon_end = effective_from + timedelta(days=7)
+    source_version = ParticipantRepository(
+        db_path
+    ).get_planning_data_version(participant_id)
+    assert source_version is not None
+
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO plans (
+                participant_id,
+                version_no,
+                created_at,
+                effective_from,
+                horizon_end,
+                source_planning_data_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                participant_id,
+                1,
+                to_db_utc(now),
+                to_db_utc(effective_from),
+                to_db_utc(horizon_end),
+                source_version,
+            ),
+        )
+
+
+def test_today_summary_renders_four_metrics(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        st,
+        "page_link",
+        lambda *args, **kwargs: None,
+    )
+    db_path = tmp_path / "today-summary.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    _insert_active_plan(db_path, participant_id)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / "03_today_and_results.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    assert not app.exception
+    metrics = app.get("metric")
+    assert [
+        metric.label
+        for metric in metrics
+    ] == [
+        "今日の予定",
+        "予定時間",
+        "記録済み",
+        "未記録",
+    ]
+    assert [
+        metric.value
+        for metric in metrics
+    ] == [
+        "0件",
+        "0分",
+        "0件",
+        "0件",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("page_name", "intro_caption"),
+    [
+        (
+            "01_learning_settings.py",
+            "学習対象・目標・学習できる時間を整え、計画に反映する設定を管理します。",
+        ),
+        (
+            "02_plan.py",
+            "現在利用できる計画を確認し、必要なときに新しい計画を作成・更新できます。",
+        ),
+        (
+            "03_today_and_results.py",
+            "今日の予定を確認し、取り組んだ結果を記録できます。",
+        ),
+    ],
+)
+def test_page_titles_have_no_intro_caption(
+    monkeypatch,
+    tmp_path,
+    page_name,
+    intro_caption,
+):
+    db_path = tmp_path / f"{page_name}.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / page_name
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    assert not app.exception
+    assert intro_caption not in {
+        element.value for element in app.caption
+    }
+
+
+def test_weekly_availability_editor_can_add_a_time_slot(
+    monkeypatch,
+    tmp_path,
+):
+    db_path = tmp_path / "weekly-availability.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / "01_learning_settings.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    app.button(key=f"weekly_{participant_id}_add").click().run()
+
+    assert not app.exception
+    assert app.selectbox(key=f"weekly_{participant_id}_start_1")
+    assert app.selectbox(key=f"weekly_{participant_id}_end_1")

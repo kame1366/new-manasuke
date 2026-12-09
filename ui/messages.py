@@ -19,6 +19,7 @@ from planning.study_result_errors import (
     StudyResultCorrectionLockedError,
 )
 from services.plan_generation_pipeline_service import (
+    MinimumPolicyInfeasibleError,
     SourceDataIncompleteError,
 )
 
@@ -40,12 +41,20 @@ def user_message_for_exception(
         SourceDataIncompleteError,
     ) and "LearningPolicy" in str(exc):
         return (
-            "学習方針が未生成です。"
-            "先に学習方針を生成してから、"
+            "学習方針が設定されていません。"
+            "学習設定で学習対象と学習方針を確認してから、"
             "学習計画を作成してください。"
-            "開発環境では "
-            "`uv run python scripts/generate_learning_policies.py "
-            "<参加者ID>` を実行します。"
+        )
+
+    if isinstance(
+        exc,
+        MinimumPolicyInfeasibleError,
+    ):
+        return (
+            "学習対象の残り範囲や利用可能な時間では、"
+            "学習方針の最低ラインを満たせませんでした。"
+            "学習設定の最低学習時間・回数、教材の残り範囲、"
+            "利用可能な時間帯を見直してください。"
         )
 
     if isinstance(
@@ -62,8 +71,8 @@ def user_message_for_exception(
         DeadlineSelectionInfeasibleError,
     ):
         return (
-            "選択した条件では期限内に配置できません。"
-            "STRICT / BEST_EFFORTの選択を見直してください。"
+            "選択した期限条件では計画を作成できませんでした。"
+            "目標の期限条件を見直すか、学習設定を調整してください。"
         )
 
     if isinstance(

@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
 from datetime import date, timedelta
 
 import streamlit as st
 
 from domain.enums import (
+    AttemptStage,
+    GoalMode,
     PlanItemOrigin,
     PlanOperationType,
 )
 from domain.time_rules import now_jst, to_jst
+from repositories.availability_repository import AvailabilityRepository
+from repositories.learning_policy_repository import (
+    LearningPolicyRepository,
+)
 from repositories.participant_repository import (
     ParticipantRepository,
 )
@@ -21,6 +29,12 @@ from repositories.study_target_repository import (
 from services.plan_generation_application_service import (
     PlanGenerationApplicationService,
 )
+from services.plan_generation_pipeline_service import (
+    MinimumPolicyInfeasibleError,
+)
+from services.plan_version_status_service import (
+    PlanVersionStatusService,
+)
 from ui.formatters import (
     format_datetime,
     format_plan_item_work,
@@ -30,23 +44,20 @@ from ui.messages import (
     user_message_for_exception,
 )
 from ui.navigation import render_navigation
+from ui.readiness import has_available_time
 from ui.runtime import get_db_path
 from ui.session import require_participant
-
-import logging
-
-from domain.enums import (
-    AttemptStage,
-    GoalMode,
-)
-
-from services.plan_version_status_service import (
-    PlanVersionStatusService,
-)
 
 logger = logging.getLogger(
     __name__
 )
+
+
+def navigate_to_settings(section: str) -> None:
+    st.session_state[
+        f"manasuke_learning_settings_section_{participant_id}"
+    ] = section
+    st.switch_page("pages/01_learning_settings.py")
 
 
 def request_plan_generation(operation_type):
@@ -61,6 +72,9 @@ def request_plan_generation(operation_type):
             )
 
         if result.succeeded:
+            st.session_state[
+                f"plan-generation-flash-{participant_id}"
+            ] = "学習計画を作成しました。"
             st.rerun()
 
         elif result.awaiting_goal_decision:
@@ -68,10 +82,16 @@ def request_plan_generation(operation_type):
             st.rerun()
 
         else:
-            st.error(
-                "計画を完成できませんでした。"
-                f" 処理段階: {result.stage.value}"
-            )
+            st.error("計画を完成できませんでした。条件を見直して、もう一度お試しください。")
+
+    except MinimumPolicyInfeasibleError as exc:
+        logger.warning(
+            "Plan generation minimum policy infeasible: %s",
+            exc,
+        )
+        st.error(
+            user_message_for_exception(exc)
+        )
 
     except Exception as exc:
         logger.exception(
@@ -122,6 +142,13 @@ st.title(
     "学習計画"
 )
 
+generation_flash = st.session_state.pop(
+    f"plan-generation-flash-{participant_id}",
+    None,
+)
+if generation_flash:
+    st.success(generation_flash)
+
 # =========================================
 # 進行中Attemptの復元
 # =========================================
@@ -137,13 +164,8 @@ if active_attempt is not None:
         == AttemptStage.AWAITING_GOAL_DECISION
     ):
         st.warning(
-            "すべての目標を期限内に達成することが"
-            "難しいため、目標ごとに保証レベルを"
-            "選択してください。"
-        )
-
-        st.info(
-            f"計画生成 Attempt ID: {active_attempt.id}"
+            "目標の期限条件を選んでください。"
+            "計画上の条件を選択するもので、実際の達成を保証するものではありません。"
         )
 
         goals = generation_service.list_goals_for_decision(
@@ -161,30 +183,30 @@ if active_attempt is not None:
                 key=f"goal_decision_{active_attempt.id}"
             ):
                 goal_modes = {}
+                goal_mode_labels = {
+                    GoalMode.STRICT: (
+                        "期限内に終えられることを計画の必須条件にする"
+                    ),
+                    GoalMode.BEST_EFFORT: (
+                        "期限内の達成を目指すが、必須条件にはしない"
+                    ),
+                }
 
                 for goal in goals:
                     selected = st.radio(
-                        f"{goal.title} (ID: {goal.id})",
-                        options=[
-                            "STRICT",
-                            "BEST_EFFORT",
-                        ],
+                        goal.title,
+                        options=list(GoalMode),
+                        format_func=lambda value: goal_mode_labels[value],
                         horizontal=True,
                         key=(
                             f"goal_mode_"
                             f"{active_attempt.id}_"
                             f"{goal.id}"
                         ),
-                        help=(
-                            "STRICT: 期限内達成を必須条件とする。"
-                            "BEST_EFFORT: 期限内達成を目指すが"
-                            "保証しない。"
-                        ),
+                        help="期限条件によって計画の立て方が変わります。実際に目標を達成できることを保証するものではありません。",
                     )
 
-                    goal_modes[goal.id] = GoalMode(
-                        selected
-                    )
+                    goal_modes[goal.id] = selected
 
                 submitted = st.form_submit_button(
                     "この条件で計画生成を続行",
@@ -208,9 +230,9 @@ if active_attempt is not None:
                         )
 
                     if result.succeeded:
-                        st.success(
-                            "学習計画を作成しました。"
-                        )
+                        st.session_state[
+                            f"plan-generation-flash-{participant_id}"
+                        ] = "学習計画を作成しました。"
                         st.rerun()
 
                     else:
@@ -228,9 +250,16 @@ if active_attempt is not None:
 
 
     else:
+        stage_labels = {
+            AttemptStage.FEASIBILITY: "学習条件を確認しています。",
+            AttemptStage.AI_PLANNING: "学習内容の配分を考えています。",
+            AttemptStage.SCHEDULING: "学習する日時を調整しています。",
+        }
         st.info(
-            "現在、計画生成処理が進行中です。"
-            f" 処理段階: {active_attempt.stage.value}"
+            stage_labels.get(
+                active_attempt.stage,
+                "学習計画を作成しています。",
+            )
         )
 
 try:
@@ -251,42 +280,21 @@ except Exception:
     st.stop()
 
 
-st.subheader(
-    "計画を更新"
-)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    if st.button(
-        "今すぐ再計画",
-        type="primary",
-        disabled=(
-            active_attempt is not None
-            or (version_status.active_plan is None and version_status.next_plan is None)
-        ),
-    ):
-        request_plan_generation(PlanOperationType.REPLAN_NOW)
-
-with col2:
-    if st.button(
-        "明日から再計画",
-        disabled=(
-            active_attempt is not None
-            or (version_status.active_plan is None and version_status.next_plan is None)
-        ),
-    ):
-        request_plan_generation(PlanOperationType.REPLAN_TOMORROW)
-
-
 plan = version_status.active_plan
 
-if plan is None and version_status.next_plan is not None:
-    plan = version_status.next_plan
-    st.info(
-        "これから適用される学習計画があります。"
-    )
-
+if version_status.next_plan is not None:
+    if plan is None:
+        plan = version_status.next_plan
+        st.info(
+            "これから適用される学習計画があります。"
+            f" 適用開始：{format_datetime(plan.effective_from)}。"
+            "開始前の計画は今日から利用できる計画とは異なります。"
+        )
+    else:
+        st.info(
+            "次の学習計画は"
+            f"{format_datetime(version_status.next_plan.effective_from)}から適用されます。"
+        )
     if version_status.next_has_changes:
         st.warning(
             "適用予定の計画は古い設定で"
@@ -295,12 +303,66 @@ if plan is None and version_status.next_plan is not None:
         )
 
 if plan is None:
-    st.info(
-        "現在利用できる学習計画はありません。"
+    st.subheader("学習計画を作成")
+    st.write(
+        "学習対象・学習方針・学習できる時間をもとに、7日間の予定を作成します。"
+        "目標の登録は任意です。"
     )
+    try:
+        active_targets = study_target_repository.list_active_by_participant(
+            participant_id
+        )
+        policies = LearningPolicyRepository(db_path).list_by_participant(
+            participant_id
+        )
+        availability_repository = AvailabilityRepository(db_path)
+        weekly_times = availability_repository.list_available_times(
+            participant_id
+        )
+        extra_times = availability_repository.list_extra_available_times(
+            participant_id
+        )
+    except (sqlite3.Error, ValueError):
+        logger.exception("Failed to check plan setup readiness")
+        st.error("計画作成に必要な設定を確認できませんでした。")
+        st.stop()
+
+    policy_target_ids = {
+        policy.study_target_id for policy in policies
+    }
+    has_target_and_policy = bool(active_targets) and all(
+        target.id in policy_target_ids for target in active_targets
+    )
+    has_available_time_config = has_available_time(
+        weekly_times,
+        extra_times,
+        now=now,
+    )
+    if not has_target_and_policy:
+        st.warning(
+            "計画を作成するには、有効な学習対象と学習方針が必要です。"
+        )
+        if st.button(
+            "学習対象と学習方針を設定する",
+            key="plan-setup-targets",
+            type="primary",
+        ):
+            navigate_to_settings("targets")
+    if not has_available_time_config:
+        st.warning(
+            "学習できる時間が設定されていません。毎週の時間、または日付指定の追加時間を設定してください。"
+        )
+        if st.button(
+            "学習できる時間を設定する",
+            key="plan-setup-availability",
+        ):
+            navigate_to_settings("time")
+
+    if not has_target_and_policy or not has_available_time_config:
+        st.stop()
 
     if st.button(
-        "最初の学習計画を作る",
+        "学習計画を作成する",
         type="primary",
         disabled=(
             version_status.next_plan is not None
@@ -310,6 +372,31 @@ if plan is None:
         request_plan_generation(PlanOperationType.INITIAL)
 
     st.stop()
+
+if version_status.active_plan is not None:
+    st.subheader("現在の学習計画")
+else:
+    st.subheader("適用予定の学習計画")
+
+replan_column_now, replan_column_tomorrow = st.columns(2)
+with replan_column_now:
+    if st.button(
+        "今から再計画",
+        type="primary",
+        disabled=active_attempt is not None,
+        width="stretch",
+    ):
+        request_plan_generation(PlanOperationType.REPLAN_NOW)
+with replan_column_tomorrow:
+    if st.button(
+        "明日から再計画",
+        disabled=active_attempt is not None,
+        width="stretch",
+    ):
+        request_plan_generation(PlanOperationType.REPLAN_TOMORROW)
+st.caption(
+    "「今から」は現在以降の予定を見直し、「明日から」は今日の予定を残して明日以降を見直します。"
+)
 
 
 if (
@@ -390,6 +477,24 @@ st.subheader("7日間の予定")
 WEEKDAY_LABELS = ("月", "火", "水", "木", "金", "土", "日")
 start_date = to_jst(plan.effective_from).date()
 end_date = to_jst(plan.horizon_end - timedelta(microseconds=1)).date()
+summary_items = [
+    item
+    for item in plan_items
+    if not item.is_cancelled
+    and item.study_target_id in targets_by_id
+]
+with st.container(border=True):
+    st.caption(
+        "対象期間："
+        f"{format_datetime(plan.effective_from)}〜"
+        f"{format_datetime(plan.horizon_end)}"
+    )
+    overview = st.columns(2)
+    overview[0].metric("予定件数", f"{len(summary_items)}件")
+    overview[1].metric(
+        "予定時間の合計",
+        f"{sum(item.planned_minutes for item in summary_items)}分",
+    )
 
 for day_offset in range((end_date - start_date).days + 1):
     study_date = start_date + timedelta(days=day_offset)
@@ -402,6 +507,8 @@ for day_offset in range((end_date - start_date).days + 1):
         f"{study_date.month}月{study_date.day}日"
         f"（{WEEKDAY_LABELS[study_date.weekday()]}）"
     )
+    if study_date == now_jst().date():
+        label += "｜今日"
     st.markdown(f"### {label}")
     active_items = [
         item for item in day_items

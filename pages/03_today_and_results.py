@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import streamlit as st
 
 from domain.enums import (
@@ -19,10 +21,12 @@ from repositories.study_result_repository import (
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
+from services.plan_version_status_service import PlanVersionStatusService
 from services.study_result_service import (
     StudyResultService,
 )
 from ui.formatters import (
+    format_datetime,
     format_plan_item_work,
     format_time,
 )
@@ -33,6 +37,8 @@ from ui.navigation import render_navigation
 from ui.runtime import get_db_path
 from ui.session import require_participant
 
+logger = logging.getLogger(__name__)
+
 
 st.set_page_config(
     page_title="今日の学習・実績 | Manasuke",
@@ -40,7 +46,7 @@ st.set_page_config(
     layout="wide",
 )
 
-render_navigation("学習記録")
+render_navigation("今日の学習・記録")
 
 participant_id = require_participant()
 db_path = get_db_path()
@@ -81,36 +87,26 @@ STATUS_LABELS = {
     "やらなかった":
         StudyResultStatus.NOT_DONE,
 }
+RESULT_STATUS_LABELS = {
+    StudyResultStatus.COMPLETED: "完了",
+    StudyResultStatus.PARTIAL: "途中まで",
+    StudyResultStatus.NOT_DONE: "やらなかった",
+}
+result_flash_key = f"study-result-flash-{participant_id}"
+result_flash = st.session_state.pop(result_flash_key, None)
+if result_flash:
+    st.success(result_flash)
+
+
+def navigate_to_plan() -> None:
+    st.switch_page("pages/02_plan.py")
 
 
 def resolve_current_plan():
-    plans = (
-        plan_repository
-        .list_by_participant(
-            participant_id
-        )
+    return PlanVersionStatusService(db_path).get_status(
+        participant_id=participant_id,
+        now=now,
     )
-
-    candidates = [
-        plan
-        for plan in plans
-        if plan.effective_from <= now
-    ]
-
-    if not candidates:
-        return None
-
-    selected = max(
-        candidates,
-        key=lambda plan: (
-            plan.version_no
-        ),
-    )
-
-    if now >= selected.horizon_end:
-        return None
-
-    return selected
 
 
 def get_existing_result(
@@ -347,10 +343,6 @@ def show_material_form(
                 now=now_jst(),
             )
 
-            st.success(
-                "実績を保存しました。"
-            )
-
         else:
             result_service.correct(
                 participant_id=(
@@ -373,13 +365,15 @@ def show_material_form(
                 now=now_jst(),
             )
 
-            st.success(
-                "実績を修正しました。"
-            )
-
+        st.session_state[result_flash_key] = (
+            "学習結果を記録しました。"
+            if existing is None
+            else "学習結果を修正しました。"
+        )
         st.rerun()
 
     except Exception as exc:
+        logger.exception("Failed to save study result")
         st.error(
             user_message_for_exception(
                 exc
@@ -572,22 +566,20 @@ def show_theme_form(
                 **kwargs
             )
 
-            st.success(
-                "実績を保存しました。"
-            )
-
         else:
             result_service.correct(
                 **kwargs
             )
 
-            st.success(
-                "実績を修正しました。"
-            )
-
+        st.session_state[result_flash_key] = (
+            "学習結果を記録しました。"
+            if existing is None
+            else "学習結果を修正しました。"
+        )
         st.rerun()
 
     except Exception as exc:
+        logger.exception("Failed to save study result")
         st.error(
             user_message_for_exception(
                 exc
@@ -598,21 +590,38 @@ def show_theme_form(
 st.title(
     "今日の学習・実績"
 )
-
-st.caption(
-    today.strftime(
-        "%Y年%m月%d日"
-    )
+WEEKDAY_LABELS = ("月", "火", "水", "木", "金", "土", "日")
+st.write(
+    today.strftime("%Y年%m月%d日")
+    + f"（{WEEKDAY_LABELS[today.weekday()]}）"
 )
 
+try:
+    plan_status = resolve_current_plan()
+except Exception:
+    logger.exception("Failed to resolve current plan")
+    st.error("学習計画を確認できませんでした。")
+    st.stop()
 
-plan = resolve_current_plan()
+plan = plan_status.active_plan
+if plan is None and plan_status.next_plan is not None:
+    st.info(
+        "学習計画はありますが、まだ適用開始前です。"
+        f" 開始予定：{format_datetime(plan_status.next_plan.effective_from)}"
+    )
+    st.page_link("pages/02_plan.py", label="学習計画を確認する")
+    st.stop()
 
 if plan is None:
     st.info(
-        "現在利用できる学習計画はありません。"
+        "まだ学習計画がありません。計画を作成すると、ここで今日の予定を確認できます。"
     )
-
+    if st.button(
+        "学習計画を作成する",
+        key="today-no-plan",
+        type="primary",
+    ):
+        navigate_to_plan()
     st.stop()
 
 
@@ -636,6 +645,7 @@ try:
     )
 
 except Exception:
+    logger.exception("Failed to load today's plan items")
     st.error(
         "今日の予定を読み込めませんでした。"
     )
@@ -668,13 +678,52 @@ today_items.sort(
     )
 )
 
+active_today_items = [
+    item for item in today_items if not item.is_cancelled
+]
+cancelled_today_items = [
+    item for item in today_items if item.is_cancelled
+]
+today_results = {
+    item.id: get_existing_result(item.id)
+    for item in active_today_items
+}
+recorded_count = sum(
+    result is not None for result in today_results.values()
+)
+today_planned_minutes = sum(
+    item.planned_minutes for item in active_today_items
+)
 
-if not today_items:
-    st.info(
-        "今日の予定はありません。"
+overview_first_row = st.columns(2)
+with overview_first_row[0].container(border=True):
+    st.metric("今日の予定", f"{len(active_today_items)}件")
+with overview_first_row[1].container(border=True):
+    st.metric("予定時間", f"{today_planned_minutes}分")
+
+overview_second_row = st.columns(2)
+with overview_second_row[0].container(border=True):
+    st.metric("記録済み", f"{recorded_count}件")
+with overview_second_row[1].container(border=True):
+    st.metric(
+        "未記録",
+        f"{len(active_today_items) - recorded_count}件",
+    )
+if active_today_items:
+    st.progress(
+        recorded_count / len(active_today_items),
+        text="記録の入力状況（学習の達成率ではありません）",
     )
 
-    st.stop()
+if not active_today_items:
+    st.info("今日の学習予定はありません。")
+    st.page_link("pages/02_plan.py", label="7日間の学習計画を見る")
+
+if cancelled_today_items:
+    st.caption(
+        f"キャンセル済みの予定：{len(cancelled_today_items)}件"
+        "（予定数・予定時間には含めていません）"
+    )
 
 
 for item in today_items:
@@ -714,39 +763,34 @@ for item in today_items:
 
             continue
 
-        existing = (
-            get_existing_result(
-                item.id
-            )
-        )
+        existing = today_results[item.id]
 
         if existing is None:
-            st.info(
-                "実績: 未入力"
-            )
+            st.caption("記録：未記録")
 
         else:
-            st.success(
-                "実績: "
-                f"{existing.status.value}"
+            st.caption(
+                f"記録：{RESULT_STATUS_LABELS[existing.status]}"
             )
 
-        if (
-            target.kind
-            == StudyTargetKind.MATERIAL
+        form_label = (
+            "記録を修正する"
+            if existing is not None
+            else "学習結果を記録する"
+        )
+        with st.expander(
+            form_label,
+            expanded=existing is None,
         ):
-            show_material_form(
-                item=item,
-                target=target,
-                existing=existing,
-            )
-
-        elif (
-            target.kind
-            == StudyTargetKind.THEME
-        ):
-            show_theme_form(
-                item=item,
-                target=target,
-                existing=existing,
-            )
+            if target.kind == StudyTargetKind.MATERIAL:
+                show_material_form(
+                    item=item,
+                    target=target,
+                    existing=existing,
+                )
+            elif target.kind == StudyTargetKind.THEME:
+                show_theme_form(
+                    item=item,
+                    target=target,
+                    existing=existing,
+                )
