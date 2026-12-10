@@ -30,58 +30,6 @@ from planning.free_slot_builder import (
     frozen=True,
     slots=True,
 )
-class MinimumPolicyRequirement:
-    """
-    PlanValidatorへ渡す、
-    すでにpartial-week補正済みの
-    LearningPolicy minimum requirement。
-
-    required_distinct_days:
-        このPlan horizon内で必要な学習日数。
-
-    minimum_minutes_per_day:
-        1学習日として数えるために必要な最低時間。
-
-    partial-week補正そのものは、
-    PlanValidatorの責務ではない。
-    """
-
-    study_target_id: int
-    required_distinct_days: int
-    minimum_minutes_per_day: int
-
-    def __post_init__(self) -> None:
-        if not (
-            0
-            <= self.required_distinct_days
-            <= 7
-        ):
-            raise DomainValidationError(
-                "required_distinct_days must "
-                "be between 0 and 7"
-            )
-
-        if self.minimum_minutes_per_day < 0:
-            raise DomainValidationError(
-                "minimum_minutes_per_day must "
-                "be non-negative"
-            )
-
-        if (
-            self.minimum_minutes_per_day
-            % 5
-            != 0
-        ):
-            raise DomainValidationError(
-                "minimum_minutes_per_day must "
-                "be a multiple of 5"
-            )
-
-
-@dataclass(
-    frozen=True,
-    slots=True,
-)
 class PlanValidationIssue:
     """
     PlanValidation失敗理由。
@@ -164,9 +112,6 @@ class PlanValidator:
         busy_events: Sequence[
             BusyEvent
         ],
-        minimum_requirements: Sequence[
-            MinimumPolicyRequirement
-        ] = (),
         theme_completed_minutes_by_target: Mapping[
             int,
             int,
@@ -202,18 +147,6 @@ class PlanValidator:
                 "strict_goal_ids contains "
                 "unknown Goal id"
             )
-
-        for requirement in (
-            minimum_requirements
-        ):
-            if (
-                requirement.study_target_id
-                not in targets_by_id
-            ):
-                raise DomainValidationError(
-                    "MinimumPolicyRequirement "
-                    "references unknown StudyTarget"
-                )
 
         theme_completed = dict(
             theme_completed_minutes_by_target
@@ -372,16 +305,6 @@ class PlanValidator:
             ),
             theme_completed_minutes=(
                 theme_completed
-            ),
-            issues=issues,
-        )
-
-        self._validate_minimum_requirements(
-            active_items=(
-                active_items
-            ),
-            requirements=(
-                minimum_requirements
             ),
             issues=issues,
         )
@@ -1352,103 +1275,6 @@ class PlanValidator:
                     ),
                 )
             )
-
-    @staticmethod
-    def _validate_minimum_requirements(
-        *,
-        active_items: Sequence[
-            PlanItem
-        ],
-        requirements: Sequence[
-            MinimumPolicyRequirement
-        ],
-        issues: list[
-            PlanValidationIssue
-        ],
-    ) -> None:
-        minutes_by_target_day: dict[
-            int,
-            dict[
-                object,
-                int,
-            ],
-        ] = {}
-
-        for item in active_items:
-            study_day = to_jst(
-                item.start_at
-            ).date()
-
-            target_days = (
-                minutes_by_target_day
-                .setdefault(
-                    item.study_target_id,
-                    {},
-                )
-            )
-
-            target_days[
-                study_day
-            ] = (
-                target_days.get(
-                    study_day,
-                    0,
-                )
-                + PlanValidator
-                ._duration_minutes(
-                    item
-                )
-            )
-
-        for requirement in requirements:
-            if (
-                requirement
-                .required_distinct_days
-                == 0
-            ):
-                continue
-
-            day_totals = (
-                minutes_by_target_day.get(
-                    requirement
-                    .study_target_id,
-                    {},
-                )
-            )
-
-            qualifying_days = sum(
-                1
-                for minutes
-                in day_totals.values()
-                if (
-                    minutes > 0
-                    and minutes
-                    >= requirement
-                    .minimum_minutes_per_day
-                )
-            )
-
-            if (
-                qualifying_days
-                < requirement
-                .required_distinct_days
-            ):
-                issues.append(
-                    PlanValidationIssue(
-                        code=(
-                            "MINIMUM_POLICY_UNSATISFIED"
-                        ),
-                        message=(
-                            "Plan does not satisfy "
-                            "the required number of "
-                            "minimum study days"
-                        ),
-                        study_target_id=(
-                            requirement
-                            .study_target_id
-                        ),
-                    )
-                )
 
     @staticmethod
     def _duration_minutes(

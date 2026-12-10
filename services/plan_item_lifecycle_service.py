@@ -22,6 +22,9 @@ from domain.models import (
     PlanItem,
     StudyTarget,
 )
+from domain.plan_state import (
+    PlanState,
+)
 from domain.time_rules import ensure_aware
 from planning.attempt_errors import (
     PlanValidationFailedError,
@@ -30,14 +33,10 @@ from planning.plan_item_lifecycle_errors import (
     PlanItemMutationNotAllowedError,
 )
 from planning.plan_validator import (
-    MinimumPolicyRequirement,
     PlanValidator,
 )
 from repositories.plan_item_lifecycle_repository import (
     PlanItemLifecycleRepository,
-)
-from domain.plan_state import (
-    PlanState,
 )
 
 
@@ -72,11 +71,6 @@ class PlanMutationValidationContext:
         BusyEvent,
         ...,
     ]
-
-    minimum_requirements: tuple[
-        MinimumPolicyRequirement,
-        ...,
-    ] = ()
 
     theme_completed_minutes_by_target: (
         dict[int, int] | None
@@ -535,10 +529,6 @@ class PlanItemLifecycleService:
             ),
             busy_events=(
                 context.busy_events
-            ),
-            minimum_requirements=(
-                context
-                .minimum_requirements
             ),
             theme_completed_minutes_by_target=(
                 context

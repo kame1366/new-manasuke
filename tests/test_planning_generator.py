@@ -63,7 +63,6 @@ def context():
                 study_target_id=1,
                 minimum_optional_increment_minutes=10,
                 maximum_optional_minutes=60,
-                normal_target_minutes=90,
                 mandatory_scheduled_minutes=30,
                 best_effort_goal_ids=(),
             ),
@@ -237,6 +236,7 @@ def test_empty_context_does_not_call_api():
 
 def test_payload_includes_goal_workload_and_progress_context():
     from datetime import datetime
+
     from domain.enums import GoalType, UnitType
     from domain.models import Goal, GoalRange, StudyTargetRange
     from domain.time_rules import JST

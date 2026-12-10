@@ -1,8 +1,9 @@
-from datetime import datetime
 import sqlite3
+from datetime import datetime
 
 import pytest
 
+from db.connection import transaction
 from domain.enums import (
     Importance,
     StudyTargetKind,
@@ -133,6 +134,42 @@ def test_policy_can_be_updated(
 
     assert loaded is not None
     assert loaded.normal_minutes == 45
+
+
+def test_policy_upsert_preserves_legacy_time_values(
+    tmp_path,
+):
+    db_path = tmp_path / "test.db"
+    run_migrations(db_path)
+
+    target_id = setup_target(db_path)
+    repository = LearningPolicyRepository(db_path)
+    repository.create(
+        "participant-a",
+        make_policy(
+            target_id,
+            normal_minutes=45,
+        ),
+    )
+
+    with transaction(db_path) as connection:
+        repository.upsert(
+            connection,
+            "participant-a",
+            make_policy(
+                target_id,
+                normal_minutes=0,
+            ),
+        )
+
+    loaded = repository.get_by_study_target(
+        "participant-a",
+        target_id,
+    )
+
+    assert loaded is not None
+    assert loaded.normal_minutes == 45
+    assert loaded.minimum_minutes == 15
 
 
 def test_duplicate_policy_is_rejected(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 
@@ -48,7 +47,7 @@ class OptionalWorkChunkBuilder:
         ],
         learning_policies: Sequence[
             LearningPolicy
-        ],
+        ] = (),
         work_segments: Sequence[
             WorkSegment
         ],
@@ -73,11 +72,6 @@ class OptionalWorkChunkBuilder:
         targets_by_id = {
             target.id: target
             for target in study_targets
-        }
-
-        policies_by_target = {
-            policy.study_target_id: policy
-            for policy in learning_policies
         }
 
         theme_completed = dict(
@@ -141,18 +135,6 @@ class OptionalWorkChunkBuilder:
                     "unknown StudyTarget"
                 )
 
-            policy = (
-                policies_by_target.get(
-                    target.id
-                )
-            )
-
-            if policy is None:
-                raise DomainValidationError(
-                    "LearningPolicy missing "
-                    "for optional allocation"
-                )
-
             target_mandatory = (
                 mandatory_by_target.get(
                     target.id,
@@ -174,7 +156,6 @@ class OptionalWorkChunkBuilder:
                     self
                     ._build_material_optional(
                         target=target,
-                        policy=policy,
                         allocation_minutes=(
                             allocation
                             .optional_extra_minutes
@@ -215,7 +196,6 @@ class OptionalWorkChunkBuilder:
                     self
                     ._build_theme_optional(
                         target=target,
-                        policy=policy,
                         allocation_minutes=(
                             allocation
                             .optional_extra_minutes
@@ -266,7 +246,6 @@ class OptionalWorkChunkBuilder:
         self,
         *,
         target: StudyTarget,
-        policy: LearningPolicy,
         allocation_minutes: int,
         planning_priority_rank: int,
         segments: Sequence[
@@ -377,7 +356,7 @@ class OptionalWorkChunkBuilder:
         )
 
         preferred_minutes = max(
-            policy.normal_minutes,
+            30,
             scheduled_duration_minutes(
                 unit_minutes
             ),
@@ -568,7 +547,6 @@ class OptionalWorkChunkBuilder:
         self,
         *,
         target: StudyTarget,
-        policy: LearningPolicy,
         allocation_minutes: int,
         planning_priority_rank: int,
         segments: Sequence[
@@ -610,7 +588,7 @@ class OptionalWorkChunkBuilder:
                     allocation_minutes
                 ),
                 preferred_minutes=max(
-                    policy.normal_minutes,
+                    30,
                     10,
                 ),
             )

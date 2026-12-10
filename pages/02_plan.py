@@ -14,9 +14,6 @@ from domain.enums import (
 )
 from domain.time_rules import now_jst, to_jst
 from repositories.availability_repository import AvailabilityRepository
-from repositories.learning_policy_repository import (
-    LearningPolicyRepository,
-)
 from repositories.participant_repository import (
     ParticipantRepository,
 )
@@ -29,16 +26,14 @@ from repositories.study_target_repository import (
 from services.plan_generation_application_service import (
     PlanGenerationApplicationService,
 )
-from services.plan_generation_pipeline_service import (
-    MinimumPolicyInfeasibleError,
-)
 from services.plan_version_status_service import (
     PlanVersionStatusService,
 )
 from ui.formatters import (
     format_datetime,
-    format_plan_item_work,
+    format_plan_items_work,
     format_time,
+    group_adjacent_plan_items,
 )
 from ui.messages import (
     user_message_for_exception,
@@ -83,15 +78,6 @@ def request_plan_generation(operation_type):
 
         else:
             st.error("計画を完成できませんでした。条件を見直して、もう一度お試しください。")
-
-    except MinimumPolicyInfeasibleError as exc:
-        logger.warning(
-            "Plan generation minimum policy infeasible: %s",
-            exc,
-        )
-        st.error(
-            user_message_for_exception(exc)
-        )
 
     except Exception as exc:
         logger.exception(
@@ -305,14 +291,11 @@ if version_status.next_plan is not None:
 if plan is None:
     st.subheader("学習計画を作成")
     st.write(
-        "学習対象・学習方針・学習できる時間をもとに、7日間の予定を作成します。"
+        "学習対象・学習できる時間・目標をもとに、7日間の予定を作成します。"
         "目標の登録は任意です。"
     )
     try:
         active_targets = study_target_repository.list_active_by_participant(
-            participant_id
-        )
-        policies = LearningPolicyRepository(db_path).list_by_participant(
             participant_id
         )
         availability_repository = AvailabilityRepository(db_path)
@@ -327,23 +310,18 @@ if plan is None:
         st.error("計画作成に必要な設定を確認できませんでした。")
         st.stop()
 
-    policy_target_ids = {
-        policy.study_target_id for policy in policies
-    }
-    has_target_and_policy = bool(active_targets) and all(
-        target.id in policy_target_ids for target in active_targets
-    )
+    has_active_targets = bool(active_targets)
     has_available_time_config = has_available_time(
         weekly_times,
         extra_times,
         now=now,
     )
-    if not has_target_and_policy:
+    if not has_active_targets:
         st.warning(
-            "計画を作成するには、有効な学習対象と学習方針が必要です。"
+            "計画を作成するには、有効な学習対象が必要です。"
         )
         if st.button(
-            "学習対象と学習方針を設定する",
+            "学習対象を設定する",
             key="plan-setup-targets",
             type="primary",
         ):
@@ -358,7 +336,7 @@ if plan is None:
         ):
             navigate_to_settings("time")
 
-    if not has_target_and_policy or not has_available_time_config:
+    if not has_active_targets or not has_available_time_config:
         st.stop()
 
     if st.button(
@@ -477,11 +455,14 @@ st.subheader("7日間の予定")
 WEEKDAY_LABELS = ("月", "火", "水", "木", "金", "土", "日")
 start_date = to_jst(plan.effective_from).date()
 end_date = to_jst(plan.horizon_end - timedelta(microseconds=1)).date()
-summary_items = [
-    item
-    for item in plan_items
-    if not item.is_cancelled
-    and item.study_target_id in targets_by_id
+summary_groups = [
+    group
+    for day_items in items_by_date.values()
+    for group in group_adjacent_plan_items(
+        day_items
+    )
+    if not group[0].is_cancelled
+    and group[0].study_target_id in targets_by_id
 ]
 with st.container(border=True):
     st.caption(
@@ -490,10 +471,10 @@ with st.container(border=True):
         f"{format_datetime(plan.horizon_end)}"
     )
     overview = st.columns(2)
-    overview[0].metric("予定件数", f"{len(summary_items)}件")
+    overview[0].metric("予定カード", f"{len(summary_groups)}件")
     overview[1].metric(
         "予定時間の合計",
-        f"{sum(item.planned_minutes for item in summary_items)}分",
+        f"{sum(item.planned_minutes for group in summary_groups for item in group)}分",
     )
 
 for day_offset in range((end_date - start_date).days + 1):
@@ -515,14 +496,24 @@ for day_offset in range((end_date - start_date).days + 1):
         if not item.is_cancelled
         and item.study_target_id in targets_by_id
     ]
+    active_groups = [
+        group
+        for group in group_adjacent_plan_items(
+            day_items
+        )
+        if not group[0].is_cancelled
+        and group[0].study_target_id in targets_by_id
+    ]
     total_minutes = sum(item.planned_minutes for item in active_items)
-    st.caption(f"予定：{len(active_items)}件・合計{total_minutes}分")
+    st.caption(f"予定カード：{len(active_groups)}件・合計{total_minutes}分")
 
     if not day_items:
         st.caption("この日の予定はありません。")
         continue
 
-    for item in day_items:
+    for group in group_adjacent_plan_items(day_items):
+        item = group[0]
+        last_item = group[-1]
         target = targets_by_id.get(item.study_target_id)
         if target is None:
             continue
@@ -533,19 +524,31 @@ for day_offset in range((end_date - start_date).days + 1):
             with col_time:
                 st.write(
                     f"**{format_time(item.start_at)}〜"
-                    f"{format_time(item.end_at)}**"
+                    f"{format_time(last_item.end_at)}**"
                 )
 
             with col_work:
-                st.write(format_plan_item_work(item=item, target=target))
-                st.caption(f"{item.planned_minutes}分")
+                st.write(
+                    format_plan_items_work(
+                        items=group,
+                        target=target,
+                    )
+                )
+                st.caption(
+                    f"{sum(entry.planned_minutes for entry in group)}分"
+                )
 
                 if item.is_cancelled:
                     st.warning("キャンセル済み")
-                elif item.origin == PlanItemOrigin.USER_MODIFIED:
-                    st.caption("自分で変更した予定")
-                elif item.origin == PlanItemOrigin.USER_CREATED:
-                    st.caption("自分で追加した予定")
+                else:
+                    origins = {
+                        entry.origin
+                        for entry in group
+                    }
+                    if PlanItemOrigin.USER_MODIFIED in origins:
+                        st.caption("自分で変更した予定")
+                    if PlanItemOrigin.USER_CREATED in origins:
+                        st.caption("自分で追加した予定")
 
 
 if not plan_items:

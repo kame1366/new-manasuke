@@ -14,7 +14,7 @@ class LearningPolicyProposal(
 ):
     """
     OpenAI Structured Outputの
-    StudyTarget 1件分。
+    StudyTarget 1件分の学習メタデータ。
 
     これはAI transport schemaであり、
     最終Domain Modelではない。
@@ -34,27 +34,6 @@ class LearningPolicyProposal(
     )
 
     policy_priority: Importance
-
-    normal_sessions_per_week: int = Field(
-        ge=0,
-        le=7,
-    )
-
-    normal_minutes: int = Field(
-        ge=0,
-        multiple_of=5,
-    )
-
-    minimum_sessions_per_week: int = Field(
-        ge=0,
-        le=7,
-    )
-
-    minimum_minutes: int = Field(
-        ge=0,
-        multiple_of=5,
-    )
-
 
 class LearningPolicyOutput(
     BaseModel

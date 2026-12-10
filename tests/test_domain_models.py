@@ -13,6 +13,10 @@ from domain.enums import (
     StudyTargetKind,
     UnitType,
 )
+from domain.errors import (
+    DomainValidationError,
+    InvalidTimeRangeError,
+)
 from domain.models import (
     AvailableTime,
     BusyEvent,
@@ -27,12 +31,7 @@ from domain.models import (
     StudyTarget,
     StudyTargetRange,
 )
-from domain.errors import (
-    DomainValidationError,
-    InvalidTimeRangeError,
-)
 from domain.time_rules import JST
-
 
 # =========================================================
 # StudyTargetRange
@@ -225,6 +224,19 @@ def test_learning_policy_can_be_created(
     assert learning_policy.normal_minutes == 30
     assert learning_policy.minimum_sessions_per_week == 3
     assert learning_policy.minimum_minutes == 15
+
+
+def test_learning_policy_time_fields_default_to_zero():
+    policy = LearningPolicy(
+        study_target_id=1,
+        purpose="数学学習",
+        policy_priority=Importance.MEDIUM,
+    )
+
+    assert policy.normal_sessions_per_week == 0
+    assert policy.normal_minutes == 0
+    assert policy.minimum_sessions_per_week == 0
+    assert policy.minimum_minutes == 0
 
 
 @pytest.mark.parametrize(

@@ -1,12 +1,11 @@
 import pytest
-
 from pydantic import ValidationError
 
-from domain.enums import Importance
 from ai.learning_policy_models import (
     LearningPolicyOutput,
     LearningPolicyProposal,
 )
+from domain.enums import Importance
 
 
 def valid_policy():
@@ -16,10 +15,6 @@ def valid_policy():
         "policy_priority": (
             Importance.HIGH
         ),
-        "normal_sessions_per_week": 4,
-        "normal_minutes": 30,
-        "minimum_sessions_per_week": 2,
-        "minimum_minutes": 15,
     }
 
 
@@ -40,33 +35,9 @@ def test_valid_learning_policy_proposal():
         == Importance.HIGH
     )
 
-    assert (
-        proposal.normal_minutes
-        == 30
-    )
-
-
-def test_minutes_must_be_multiple_of_five():
+def test_time_budget_fields_are_not_part_of_ai_output():
     payload = valid_policy()
-
-    payload[
-        "normal_minutes"
-    ] = 13
-
-    with pytest.raises(
-        ValidationError
-    ):
-        LearningPolicyProposal(
-            **payload
-        )
-
-
-def test_session_count_cannot_exceed_seven():
-    payload = valid_policy()
-
-    payload[
-        "normal_sessions_per_week"
-    ] = 8
+    payload["normal_minutes"] = 30
 
     with pytest.raises(
         ValidationError

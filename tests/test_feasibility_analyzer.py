@@ -14,7 +14,6 @@ from domain.models import (
 from domain.time_rules import JST
 from planning.feasibility_analyzer import (
     DeadlineFeasibilityAnalyzer,
-    MinimumReservation,
 )
 from planning.work_segment_builder import (
     WorkSegment,
@@ -726,7 +725,7 @@ def test_extra_available_time_increases_projected_capacity():
     )
 
 
-def test_minimum_reservation_consumes_capacity():
+def test_strict_goal_feasibility_counts_goal_work_only():
     analyzer = (
         DeadlineFeasibilityAnalyzer()
     )
@@ -766,30 +765,21 @@ def test_minimum_reservation_consumes_capacity():
         extra_available_times=[],
         busy_events=[],
         fixed_plan_items=[],
-        minimum_reservations=[
-            MinimumReservation(
-                deadline_at=dt(
-                    8,
-                    23,
-                ),
-                minutes=30,
-            )
-        ],
     )
 
     assert (
         result.normalized_required_minutes
-        == 90
+        == 60
     )
 
     assert (
         result.aggregate_shortage_minutes
-        == 30
+        == 0
     )
 
     assert (
         result.strict_set_feasible
-        is False
+        is True
     )
 
     goal_result = (
@@ -803,11 +793,10 @@ def test_minimum_reservation_consumes_capacity():
         == 60
     )
 
-    # ただしminimum 30分ともcapacity競合する。
     assert (
         goal_result
         .individual_shortage_minutes
-        == 30
+        == 0
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 
 import streamlit as st
@@ -275,9 +276,19 @@ archived_goals = [
 ]
 
 policies_by_target = {
-    policy.study_target_id: policy
-    for policy in policies
+    target.id: LearningPolicy.default_for_target(
+        target
+    )
+    for target in active_study_targets
 }
+policies_by_target.update(
+    {
+        policy.study_target_id: policy
+        for policy in policies
+        if policy.study_target_id
+        in policies_by_target
+    }
+)
 
 
 section_tabs = {
@@ -300,8 +311,8 @@ tab_targets, tab_goals, tab_time, tab_archive = st.tabs(
 
 with tab_targets:
     st.caption(
-        "学習する教材やテーマと、普段の学習方針を登録します。"
-        "学習対象は継続して取り組む内容、目標は期限までに達成したいことです。"
+        "学習する教材やテーマを登録します。"
+        "学習時間は、学習できる時間や教材の残り量、目標をもとに計画時に調整します。"
     )
     # =====================================================
     # StudyTarget Creation
@@ -505,15 +516,7 @@ with tab_targets:
 
         st.divider()
 
-        # =================================================
-        # LearningPolicy
-        # =================================================
-
-        st.markdown("#### 3. どれくらい学習するか")
-        st.markdown("### 学習方針")
-        st.caption(
-            "通常は普段目指す頻度・時間、最低ラインは計画で確保する必須の頻度・時間です。"
-        )
+        st.markdown("#### 3. 学習メモ")
 
         purpose = st.text_area(
             "学習する目的",
@@ -537,60 +540,8 @@ with tab_targets:
             key=f"{prefix}_priority",
         )
 
-        st.markdown("**通常の学習**")
-
-        c1, c2 = st.columns(2)
-
-        with c1:
-            normal_days = st.number_input(
-                "通常：週あたりの日数",
-                min_value=1,
-                max_value=7,
-                value=3,
-                step=1,
-                key=f"{prefix}_normal_days",
-            )
-
-        with c2:
-            normal_minutes = st.number_input(
-                "通常：1日あたりの時間（分）",
-                min_value=5,
-                value=30,
-                step=5,
-                key=f"{prefix}_normal_minutes",
-            )
-
-        st.markdown("**最低ライン**")
-
-        c3, c4 = st.columns(2)
-
-        with c3:
-            minimum_days = st.number_input(
-                "最低：週あたりの日数",
-                min_value=1,
-                max_value=7,
-                value=1,
-                step=1,
-                key=f"{prefix}_minimum_days",
-            )
-
-        with c4:
-            minimum_minutes = st.number_input(
-                "最低：1日あたりの時間（分）",
-                min_value=5,
-                value=15,
-                step=5,
-                key=f"{prefix}_minimum_minutes",
-            )
-
-        st.info(
-            "最低ラインは計画生成時の必須条件です。"
-            "利用可能時間が不足すると、"
-            "計画を生成できない場合があります。"
-        )
-
         if st.button(
-            "学習対象と学習方針を登録",
+            "学習対象を登録",
             type="primary",
             key=f"{prefix}_submit",
         ):
@@ -622,10 +573,6 @@ with tab_targets:
                     study_target_id=0,
                     purpose=purpose.strip(),
                     policy_priority=priority,
-                    normal_sessions_per_week=int(normal_days),
-                    normal_minutes=int(normal_minutes),
-                    minimum_sessions_per_week=int(minimum_days),
-                    minimum_minutes=int(minimum_minutes),
                 )
 
                 new_id = (
@@ -701,14 +648,7 @@ with tab_targets:
             if target.note:
                 st.caption(target.note)
 
-            if policy is not None:
-                st.write(f"**学ぶ目的：** {policy.purpose}")
-                st.caption(
-                    f"通常：週{policy.normal_sessions_per_week}日 × "
-                    f"{policy.normal_minutes}分  ｜  "
-                    f"最低ライン：週{policy.minimum_sessions_per_week}日 × "
-                    f"{policy.minimum_minutes}分"
-                )
+            st.write(f"**学ぶ目的：** {policy.purpose}")
 
 
 with tab_goals:
@@ -1058,497 +998,144 @@ with tab_goals:
                 st.caption(goal.note)
 
 
-with tab_targets:
-    with st.expander("✏️ 登録済みの学習対象を編集", expanded=False):
-        # =====================================================
-        # StudyTarget Settings Editor
-        # =====================================================
+with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", expanded=False):
+    # =====================================================
+    # StudyTarget Settings Editor
+    # =====================================================
 
-        st.subheader("登録済み学習対象の編集")
+    st.subheader("登録済み学習対象の編集")
 
-        edit_prefix = f"study_target_edit_{participant_id}"
-        edit_revision_key = f"{edit_prefix}_revision"
-        edit_version_key = f"{edit_prefix}_version"
-        edit_flash_key = f"{edit_prefix}_flash"
+    edit_prefix = f"study_target_edit_{participant_id}"
+    edit_revision_key = f"{edit_prefix}_revision"
+    edit_version_key = f"{edit_prefix}_version"
+    edit_flash_key = f"{edit_prefix}_flash"
 
-        if edit_revision_key not in st.session_state:
-            st.session_state[edit_revision_key] = 0
-
-
-        def reset_target_editor() -> None:
-            st.session_state[edit_revision_key] += 1
-            st.session_state.pop(edit_version_key, None)
-            st.rerun()
+    if edit_revision_key not in st.session_state:
+        st.session_state[edit_revision_key] = 0
 
 
-        edit_flash = st.session_state.pop(
-            edit_flash_key,
-            None,
+    def reset_target_editor() -> None:
+        st.session_state[edit_revision_key] += 1
+        st.session_state.pop(edit_version_key, None)
+        st.rerun()
+
+
+    edit_flash = st.session_state.pop(
+        edit_flash_key,
+        None,
+    )
+
+    if edit_flash:
+        st.success(edit_flash)
+
+    if not active_study_targets:
+        st.info(
+            "編集できる学習対象がありません。"
+            "先に学習対象を登録してください。"
         )
 
-        if edit_flash:
-            st.success(edit_flash)
+    else:
+        selected_target_id = st.selectbox(
+            "編集する学習対象",
+            options=[target.id for target in active_study_targets],
+            format_func=lambda target_id: (
+                targets_by_id[target_id].title
+            ),
+            key=f"{edit_prefix}_selected_target",
+        )
 
-        if not active_study_targets:
-            st.info(
-                "編集できる学習対象がありません。"
-                "先に学習対象を登録してください。"
+        selected_target = targets_by_id[selected_target_id]
+        selected_policy = policies_by_target.get(
+            selected_target_id
+        )
+
+        if selected_policy is None:
+            st.error(
+                "この学習対象にはLearningPolicyがありません。"
+                "編集を続ける前にデータを確認してください。"
             )
 
         else:
-            selected_target_id = st.selectbox(
-                "編集する学習対象",
-                options=[target.id for target in active_study_targets],
-                format_func=lambda target_id: (
-                    targets_by_id[target_id].title
-                ),
-                key=f"{edit_prefix}_selected_target",
-            )
-
-            selected_target = targets_by_id[selected_target_id]
-            selected_policy = policies_by_target.get(
-                selected_target_id
-            )
-
-            if selected_policy is None:
-                st.error(
-                    "この学習対象にはLearningPolicyがありません。"
-                    "編集を続ける前にデータを確認してください。"
-                )
-
-            else:
-                if edit_version_key not in st.session_state:
-                    current_version = ParticipantRepository(
-                        db_path
-                    ).get_planning_data_version(participant_id)
-
-                    if current_version is None:
-                        st.error(
-                            "参加者情報が見つかりません。"
-                        )
-                        st.stop()
-
-                    st.session_state[edit_version_key] = (
-                        current_version
-                    )
-
-                revision = st.session_state[edit_revision_key]
-                form_prefix = (
-                    f"{edit_prefix}_{revision}_"
-                    f"{selected_target_id}"
-                )
-
-                with st.form(key=f"{form_prefix}_form"):
-                    st.markdown("### 基本情報")
-
-                    new_title = st.text_input(
-                        "学習対象名",
-                        value=selected_target.title,
-                        max_chars=200,
-                        key=f"{form_prefix}_title",
-                    )
-
-                    new_note = st.text_area(
-                        "説明・メモ",
-                        value=selected_target.note or "",
-                        key=f"{form_prefix}_note",
-                    )
-
-                    if (
-                        selected_target.kind
-                        == StudyTargetKind.MATERIAL
-                    ):
-                        new_estimate = float(
-                            st.number_input(
-                                "1単位の予想所要時間（分）",
-                                value=float(
-                                    selected_target
-                                    .estimated_minutes_per_unit
-                                    or 1.0
-                                ),
-                                step=0.5,
-                                format="%.2f",
-                                key=f"{form_prefix}_estimate",
-                            )
-                        )
-
-                        st.caption(
-                            "現在位置："
-                            f"{selected_target.next_position}"
-                            "（今回は変更できません）"
-                        )
-
-                    else:
-                        new_estimate = None
-
-                    st.divider()
-                    st.markdown("### 学習方針")
-
-                    new_purpose = st.text_area(
-                        "学習する目的",
-                        value=selected_policy.purpose,
-                        key=f"{form_prefix}_purpose",
-                    )
-
-                    priorities = list(Importance)
-
-                    new_priority = st.selectbox(
-                        "学習の優先度",
-                        options=priorities,
-                        index=priorities.index(
-                            selected_policy.policy_priority
-                        ),
-                        format_func=lambda value: str(
-                            {
-                                "HIGH": "高",
-                                "MEDIUM": "中",
-                                "LOW": "低",
-                            }.get(value.name, value.value)
-                        ),
-                        key=f"{form_prefix}_priority",
-                    )
-
-                    st.markdown("**通常の学習**")
-
-                    col1, col2 = st.columns(2)
-
-                    with col1:
-                        new_normal_days = st.number_input(
-                            "通常：週あたりの日数",
-                            min_value=0,
-                            max_value=7,
-                            value=selected_policy
-                            .normal_sessions_per_week,
-                            step=1,
-                            key=f"{form_prefix}_normal_days",
-                        )
-
-                    with col2:
-                        new_normal_minutes = st.number_input(
-                            "通常：1日あたりの時間（分）",
-                            min_value=0,
-                            value=selected_policy.normal_minutes,
-                            step=5,
-                            key=f"{form_prefix}_normal_minutes",
-                        )
-
-                    st.markdown("**最低ライン**")
-
-                    col3, col4 = st.columns(2)
-
-                    with col3:
-                        new_minimum_days = st.number_input(
-                            "最低：週あたりの日数",
-                            min_value=0,
-                            max_value=7,
-                            value=selected_policy
-                            .minimum_sessions_per_week,
-                            step=1,
-                            key=f"{form_prefix}_minimum_days",
-                        )
-
-                    with col4:
-                        new_minimum_minutes = st.number_input(
-                            "最低：1日あたりの時間（分）",
-                            min_value=0,
-                            value=selected_policy.minimum_minutes,
-                            step=5,
-                            key=f"{form_prefix}_minimum_minutes",
-                        )
-
-                    submitted = st.form_submit_button(
-                        "変更を保存",
-                        type="primary",
-                    )
-
-                if submitted:
-                    try:
-                        updated_policy = LearningPolicy(
-                            study_target_id=selected_target_id,
-                            purpose=new_purpose.strip(),
-                            policy_priority=new_priority,
-                            normal_sessions_per_week=int(
-                                new_normal_days
-                            ),
-                            normal_minutes=int(
-                                new_normal_minutes
-                            ),
-                            minimum_sessions_per_week=int(
-                                new_minimum_days
-                            ),
-                            minimum_minutes=int(
-                                new_minimum_minutes
-                            ),
-                        )
-
-                        target_settings_service.update_settings(
-                            participant_id=participant_id,
-                            study_target_id=selected_target_id,
-                            title=new_title,
-                            note=new_note,
-                            estimated_minutes_per_unit=new_estimate,
-                            policy=updated_policy,
-                            expected_version=st.session_state[
-                                edit_version_key
-                            ],
-                        )
-
-                    except (
-                        ValueError,
-                        DomainValidationError,
-                        StudyTargetSettingsConflictError,
-                    ) as exc:
-                        st.error(str(exc))
-
-                    except Exception:
-                        logging.getLogger(__name__).exception(
-                            "StudyTarget update failed"
-                        )
-                        st.error(
-                            "学習対象の編集に失敗しました。"
-                            "開発ログを確認してください。"
-                        )
-
-                    else:
-                        st.session_state[edit_flash_key] = (
-                            "学習対象と学習方針を更新しました。"
-                        )
-                        reset_target_editor()
-
-                if st.button(
-                    "変更を破棄して最新情報を読み込む",
-                    key=f"{edit_prefix}_reload",
-                ):
-                    reset_target_editor()
-
-
-
-with tab_goals:
-    with st.expander("✏️ 登録済みの目標を編集", expanded=False):
-        # =====================================================
-        # Goal Editor
-        # =====================================================
-
-        st.subheader("登録済み目標の編集")
-
-        goal_edit_prefix = f"goal_edit_{participant_id}"
-        goal_edit_version_key = f"{goal_edit_prefix}_version"
-        goal_edit_revision_key = f"{goal_edit_prefix}_revision"
-        goal_edit_flash_key = f"{goal_edit_prefix}_flash"
-
-        if goal_edit_revision_key not in st.session_state:
-            st.session_state[goal_edit_revision_key] = 0
-
-
-        def reset_goal_editor(message: str | None = None) -> None:
-            st.session_state[goal_edit_revision_key] += 1
-            st.session_state.pop(goal_edit_version_key, None)
-
-            if message:
-                st.session_state[goal_edit_flash_key] = message
-
-            st.rerun()
-
-
-        edit_flash = st.session_state.pop(
-            goal_edit_flash_key, None
-        )
-
-        if edit_flash:
-            st.success(edit_flash)
-
-
-        if not active_goals:
-            st.info("編集可能な目標はありません。")
-
-        else:
-            if goal_edit_version_key not in st.session_state:
-                version = ParticipantRepository(
+            if edit_version_key not in st.session_state:
+                current_version = ParticipantRepository(
                     db_path
                 ).get_planning_data_version(participant_id)
 
-                if version is None:
-                    st.error("参加者情報が見つかりません。")
+                if current_version is None:
+                    st.error(
+                        "参加者情報が見つかりません。"
+                    )
                     st.stop()
 
-                st.session_state[goal_edit_version_key] = version
-
-            goals_by_id_for_edit = {
-                goal.id: goal
-                for goal in active_goals
-            }
-
-            selected_goal_id = st.selectbox(
-                "編集する目標",
-                options=list(goals_by_id_for_edit),
-                format_func=lambda goal_id: (
-                    goals_by_id_for_edit[goal_id].title
-                ),
-                key=f"{goal_edit_prefix}_selected",
-            )
-
-            selected_goal = goals_by_id_for_edit[
-                selected_goal_id
-            ]
-
-            selected_target = targets_by_id[
-                selected_goal.study_target_id
-            ]
-
-            revision = st.session_state[
-                goal_edit_revision_key
-            ]
-
-            prefix = (
-                f"{goal_edit_prefix}_{revision}_"
-                f"{selected_goal_id}"
-            )
-
-            with st.expander(
-                "目標の内容を編集",
-                expanded=True,
-            ):
-                st.caption(
-                    f"学習対象：{selected_target.title}"
-                    "（変更不可）"
+                st.session_state[edit_version_key] = (
+                    current_version
                 )
+
+            revision = st.session_state[edit_revision_key]
+            form_prefix = (
+                f"{edit_prefix}_{revision}_"
+                f"{selected_target_id}"
+            )
+
+            with st.form(key=f"{form_prefix}_form"):
+                st.markdown("### 基本情報")
 
                 new_title = st.text_input(
-                    "目標名",
-                    value=selected_goal.title,
+                    "学習対象名",
+                    value=selected_target.title,
                     max_chars=200,
-                    key=f"{prefix}_title",
+                    key=f"{form_prefix}_title",
                 )
 
-                goal_types = list(GoalType)
-
-                new_goal_type = st.selectbox(
-                    "目標の種類",
-                    options=goal_types,
-                    index=goal_types.index(
-                        selected_goal.goal_type
-                    ),
-                    format_func=lambda value: str(
-                        {
-                            "TEST": "テスト",
-                            "ASSIGNMENT": "課題",
-                            "CERTIFICATION": "資格試験",
-                            "PERSONAL": "個人的な目標",
-                            "OTHER": "その他",
-                        }.get(value.name, value.value)
-                    ),
-                    key=f"{prefix}_type",
+                new_note = st.text_area(
+                    "説明・メモ",
+                    value=selected_target.note or "",
+                    key=f"{form_prefix}_note",
                 )
-
-                requested_ranges = []
-                edited_rows = []
-                new_target_minutes = None
 
                 if (
                     selected_target.kind
                     == StudyTargetKind.MATERIAL
                 ):
-                    st.markdown("**目標範囲**")
-
-                    initial_ranges = [
-                        {
-                            "開始位置": r.start_position,
-                            "終了位置": r.end_position,
-                        }
-                        for r in selected_goal.ranges
-                    ]
-
-                    edited_rows = st.data_editor(
-                        initial_ranges,
-                        num_rows="dynamic",
-                        hide_index=True,
-                        width="stretch",
-                        column_config={
-                            "開始位置": st.column_config.NumberColumn(
-                                "開始位置",
-                                min_value=1,
-                                step=1,
-                                required=True,
+                    new_estimate = float(
+                        st.number_input(
+                            "1単位の予想所要時間（分）",
+                            value=float(
+                                selected_target
+                                .estimated_minutes_per_unit
+                                or 1.0
                             ),
-                            "終了位置": st.column_config.NumberColumn(
-                                "終了位置",
-                                min_value=1,
-                                step=1,
-                                required=True,
-                            ),
-                        },
-                        key=f"{prefix}_ranges",
+                            step=0.5,
+                            format="%.2f",
+                            key=f"{form_prefix}_estimate",
+                        )
                     )
 
                     st.caption(
-                        "教材の登録範囲："
-                        + "、".join(
-                            f"{r.start_position}〜{r.end_position}"
-                            for r in sorted(
-                                selected_target.ranges,
-                                key=lambda x: x.sequence_no,
-                            )
-                        )
+                        "現在位置："
+                        f"{selected_target.next_position}"
+                        "（今回は変更できません）"
                     )
 
                 else:
-                    new_target_minutes = int(
-                        st.number_input(
-                            "目標学習時間（分）",
-                            min_value=5,
-                            value=int(
-                                selected_goal.target_minutes or 180
-                            ),
-                            step=5,
-                            key=f"{prefix}_minutes",
-                        )
-                    )
+                    new_estimate = None
 
                 st.divider()
-                st.markdown("**達成期限**")
+                st.markdown("### 学習メモ")
 
-                deadline_local = (
-                    selected_goal.deadline_at.astimezone(JST)
+                new_purpose = st.text_area(
+                    "学習する目的",
+                    value=selected_policy.purpose,
+                    key=f"{form_prefix}_purpose",
                 )
-
-                if selected_goal.deadline_is_date_only:
-                    initial_date = (
-                        deadline_local - timedelta(days=1)
-                    ).date()
-                else:
-                    initial_date = deadline_local.date()
-
-                new_deadline_date = st.date_input(
-                    "期限の日付",
-                    value=initial_date,
-                    key=f"{prefix}_deadline_date",
-                )
-
-                new_has_exact_time = st.checkbox(
-                    "締切時刻を指定する",
-                    value=not selected_goal.deadline_is_date_only,
-                    key=f"{prefix}_exact_time",
-                )
-
-                new_deadline_clock = None
-
-                if new_has_exact_time:
-                    new_deadline_clock = st.time_input(
-                        "締切時刻",
-                        value=deadline_local.time(),
-                        step=300,
-                        key=f"{prefix}_deadline_time",
-                    )
-
-                st.divider()
 
                 priorities = list(Importance)
 
-                new_importance = st.selectbox(
-                    "重要度",
+                new_priority = st.selectbox(
+                    "学習の優先度",
                     options=priorities,
                     index=priorities.index(
-                        selected_goal.importance
+                        selected_policy.policy_priority
                     ),
                     format_func=lambda value: str(
                         {
@@ -1557,102 +1144,393 @@ with tab_goals:
                             "LOW": "低",
                         }.get(value.name, value.value)
                     ),
-                    key=f"{prefix}_importance",
+                    key=f"{form_prefix}_priority",
                 )
 
-                new_note = st.text_area(
-                    "メモ",
-                    value=selected_goal.note or "",
-                    max_chars=500,
-                    key=f"{prefix}_note",
-                )
-
-                if st.button(
-                    "目標の変更を保存",
+                submitted = st.form_submit_button(
+                    "変更を保存",
                     type="primary",
-                    key=f"{prefix}_save",
-                ):
-                    try:
-                        if (
-                            selected_target.kind
-                            == StudyTargetKind.MATERIAL
-                        ):
-                            for row in edited_rows:
-                                start = row.get("開始位置")
-                                end = row.get("終了位置")
+                )
 
-                                if start is None or end is None:
-                                    raise ValueError(
-                                        "目標範囲の開始・終了を"
-                                        "両方入力してください。"
-                                    )
+            if submitted:
+                try:
+                    updated_policy = replace(
+                        selected_policy,
+                        purpose=new_purpose.strip(),
+                        policy_priority=new_priority,
+                    )
 
-                                requested_ranges.append(
-                                    (int(start), int(end))
-                                )
+                    target_settings_service.update_settings(
+                        participant_id=participant_id,
+                        study_target_id=selected_target_id,
+                        title=new_title,
+                        note=new_note,
+                        estimated_minutes_per_unit=new_estimate,
+                        policy=updated_policy,
+                        expected_version=st.session_state[
+                            edit_version_key
+                        ],
+                    )
 
-                        if new_has_exact_time:
-                            if new_deadline_clock is None:
-                                raise ValueError(
-                                    "期限時刻を入力してください。"
-                                )
-                            deadline_at = datetime.combine(
-                                new_deadline_date,
-                                new_deadline_clock,
-                                tzinfo=JST,
-                            )
-                        else:
-                            deadline_at = datetime.combine(
-                                new_deadline_date
-                                + timedelta(days=1),
-                                time(0, 0),
-                                tzinfo=JST,
-                            )
+                except (
+                    ValueError,
+                    DomainValidationError,
+                    StudyTargetSettingsConflictError,
+                ) as exc:
+                    st.error(str(exc))
 
-                        goal_settings_service.update(
-                            participant_id=participant_id,
-                            goal_id=selected_goal_id,
-                            goal_type=new_goal_type,
-                            title=new_title,
-                            deadline_at=deadline_at,
-                            deadline_is_date_only=(
-                                not new_has_exact_time
-                            ),
-                            importance=new_importance,
-                            requested_ranges=requested_ranges,
-                            target_minutes=new_target_minutes,
-                            note=new_note,
-                            expected_version=st.session_state[
-                                goal_edit_version_key
-                            ],
-                        )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "StudyTarget update failed"
+                    )
+                    st.error(
+                        "学習対象の編集に失敗しました。"
+                        "開発ログを確認してください。"
+                    )
 
-                    except (
-                        ValueError,
-                        DomainValidationError,
-                        GoalSettingsConflictError,
-                    ) as exc:
-                        st.error(str(exc))
-
-                    except Exception:
-                        logging.getLogger(__name__).exception(
-                            "Goal update failed"
-                        )
-                        st.error(
-                            "目標の更新に失敗しました。"
-                            "開発ログを確認してください。"
-                        )
-
-                    else:
-                        reset_goal_editor(
-                            "目標を更新しました。"
-                        )
+                else:
+                    st.session_state[edit_flash_key] = (
+                        "学習対象と学習方針を更新しました。"
+                    )
+                    reset_target_editor()
 
             if st.button(
-                "目標の最新情報を再読み込み",
-                key=f"{goal_edit_prefix}_reload",
+                "変更を破棄して最新情報を読み込む",
+                key=f"{edit_prefix}_reload",
             ):
-                reset_goal_editor()
+                reset_target_editor()
+
+
+
+with tab_goals, st.expander("✏️ 登録済みの目標を編集", expanded=False):
+    # =====================================================
+    # Goal Editor
+    # =====================================================
+
+    st.subheader("登録済み目標の編集")
+
+    goal_edit_prefix = f"goal_edit_{participant_id}"
+    goal_edit_version_key = f"{goal_edit_prefix}_version"
+    goal_edit_revision_key = f"{goal_edit_prefix}_revision"
+    goal_edit_flash_key = f"{goal_edit_prefix}_flash"
+
+    if goal_edit_revision_key not in st.session_state:
+        st.session_state[goal_edit_revision_key] = 0
+
+
+    def reset_goal_editor(message: str | None = None) -> None:
+        st.session_state[goal_edit_revision_key] += 1
+        st.session_state.pop(goal_edit_version_key, None)
+
+        if message:
+            st.session_state[goal_edit_flash_key] = message
+
+        st.rerun()
+
+
+    edit_flash = st.session_state.pop(
+        goal_edit_flash_key, None
+    )
+
+    if edit_flash:
+        st.success(edit_flash)
+
+
+    if not active_goals:
+        st.info("編集可能な目標はありません。")
+
+    else:
+        if goal_edit_version_key not in st.session_state:
+            version = ParticipantRepository(
+                db_path
+            ).get_planning_data_version(participant_id)
+
+            if version is None:
+                st.error("参加者情報が見つかりません。")
+                st.stop()
+
+            st.session_state[goal_edit_version_key] = version
+
+        goals_by_id_for_edit = {
+            goal.id: goal
+            for goal in active_goals
+        }
+
+        selected_goal_id = st.selectbox(
+            "編集する目標",
+            options=list(goals_by_id_for_edit),
+            format_func=lambda goal_id: (
+                goals_by_id_for_edit[goal_id].title
+            ),
+            key=f"{goal_edit_prefix}_selected",
+        )
+
+        selected_goal = goals_by_id_for_edit[
+            selected_goal_id
+        ]
+
+        selected_target = targets_by_id[
+            selected_goal.study_target_id
+        ]
+
+        revision = st.session_state[
+            goal_edit_revision_key
+        ]
+
+        prefix = (
+            f"{goal_edit_prefix}_{revision}_"
+            f"{selected_goal_id}"
+        )
+
+        with st.expander(
+            "目標の内容を編集",
+            expanded=True,
+        ):
+            st.caption(
+                f"学習対象：{selected_target.title}"
+                "（変更不可）"
+            )
+
+            new_title = st.text_input(
+                "目標名",
+                value=selected_goal.title,
+                max_chars=200,
+                key=f"{prefix}_title",
+            )
+
+            goal_types = list(GoalType)
+
+            new_goal_type = st.selectbox(
+                "目標の種類",
+                options=goal_types,
+                index=goal_types.index(
+                    selected_goal.goal_type
+                ),
+                format_func=lambda value: str(
+                    {
+                        "TEST": "テスト",
+                        "ASSIGNMENT": "課題",
+                        "CERTIFICATION": "資格試験",
+                        "PERSONAL": "個人的な目標",
+                        "OTHER": "その他",
+                    }.get(value.name, value.value)
+                ),
+                key=f"{prefix}_type",
+            )
+
+            requested_ranges = []
+            edited_rows = []
+            new_target_minutes = None
+
+            if (
+                selected_target.kind
+                == StudyTargetKind.MATERIAL
+            ):
+                st.markdown("**目標範囲**")
+
+                initial_ranges = [
+                    {
+                        "開始位置": r.start_position,
+                        "終了位置": r.end_position,
+                    }
+                    for r in selected_goal.ranges
+                ]
+
+                edited_rows = st.data_editor(
+                    initial_ranges,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "開始位置": st.column_config.NumberColumn(
+                            "開始位置",
+                            min_value=1,
+                            step=1,
+                            required=True,
+                        ),
+                        "終了位置": st.column_config.NumberColumn(
+                            "終了位置",
+                            min_value=1,
+                            step=1,
+                            required=True,
+                        ),
+                    },
+                    key=f"{prefix}_ranges",
+                )
+
+                st.caption(
+                    "教材の登録範囲："
+                    + "、".join(
+                        f"{r.start_position}〜{r.end_position}"
+                        for r in sorted(
+                            selected_target.ranges,
+                            key=lambda x: x.sequence_no,
+                        )
+                    )
+                )
+
+            else:
+                new_target_minutes = int(
+                    st.number_input(
+                        "目標学習時間（分）",
+                        min_value=5,
+                        value=int(
+                            selected_goal.target_minutes or 180
+                        ),
+                        step=5,
+                        key=f"{prefix}_minutes",
+                    )
+                )
+
+            st.divider()
+            st.markdown("**達成期限**")
+
+            deadline_local = (
+                selected_goal.deadline_at.astimezone(JST)
+            )
+
+            if selected_goal.deadline_is_date_only:
+                initial_date = (
+                    deadline_local - timedelta(days=1)
+                ).date()
+            else:
+                initial_date = deadline_local.date()
+
+            new_deadline_date = st.date_input(
+                "期限の日付",
+                value=initial_date,
+                key=f"{prefix}_deadline_date",
+            )
+
+            new_has_exact_time = st.checkbox(
+                "締切時刻を指定する",
+                value=not selected_goal.deadline_is_date_only,
+                key=f"{prefix}_exact_time",
+            )
+
+            new_deadline_clock = None
+
+            if new_has_exact_time:
+                new_deadline_clock = st.time_input(
+                    "締切時刻",
+                    value=deadline_local.time(),
+                    step=300,
+                    key=f"{prefix}_deadline_time",
+                )
+
+            st.divider()
+
+            priorities = list(Importance)
+
+            new_importance = st.selectbox(
+                "重要度",
+                options=priorities,
+                index=priorities.index(
+                    selected_goal.importance
+                ),
+                format_func=lambda value: str(
+                    {
+                        "HIGH": "高",
+                        "MEDIUM": "中",
+                        "LOW": "低",
+                    }.get(value.name, value.value)
+                ),
+                key=f"{prefix}_importance",
+            )
+
+            new_note = st.text_area(
+                "メモ",
+                value=selected_goal.note or "",
+                max_chars=500,
+                key=f"{prefix}_note",
+            )
+
+            if st.button(
+                "目標の変更を保存",
+                type="primary",
+                key=f"{prefix}_save",
+            ):
+                try:
+                    if (
+                        selected_target.kind
+                        == StudyTargetKind.MATERIAL
+                    ):
+                        for row in edited_rows:
+                            start = row.get("開始位置")
+                            end = row.get("終了位置")
+
+                            if start is None or end is None:
+                                raise ValueError(
+                                    "目標範囲の開始・終了を"
+                                    "両方入力してください。"
+                                )
+
+                            requested_ranges.append(
+                                (int(start), int(end))
+                            )
+
+                    if new_has_exact_time:
+                        if new_deadline_clock is None:
+                            raise ValueError(
+                                "期限時刻を入力してください。"
+                            )
+                        deadline_at = datetime.combine(
+                            new_deadline_date,
+                            new_deadline_clock,
+                            tzinfo=JST,
+                        )
+                    else:
+                        deadline_at = datetime.combine(
+                            new_deadline_date
+                            + timedelta(days=1),
+                            time(0, 0),
+                            tzinfo=JST,
+                        )
+
+                    goal_settings_service.update(
+                        participant_id=participant_id,
+                        goal_id=selected_goal_id,
+                        goal_type=new_goal_type,
+                        title=new_title,
+                        deadline_at=deadline_at,
+                        deadline_is_date_only=(
+                            not new_has_exact_time
+                        ),
+                        importance=new_importance,
+                        requested_ranges=requested_ranges,
+                        target_minutes=new_target_minutes,
+                        note=new_note,
+                        expected_version=st.session_state[
+                            goal_edit_version_key
+                        ],
+                    )
+
+                except (
+                    ValueError,
+                    DomainValidationError,
+                    GoalSettingsConflictError,
+                ) as exc:
+                    st.error(str(exc))
+
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Goal update failed"
+                    )
+                    st.error(
+                        "目標の更新に失敗しました。"
+                        "開発ログを確認してください。"
+                    )
+
+                else:
+                    reset_goal_editor(
+                        "目標を更新しました。"
+                    )
+
+        if st.button(
+            "目標の最新情報を再読み込み",
+            key=f"{goal_edit_prefix}_reload",
+        ):
+            reset_goal_editor()
 
 
 with tab_archive:
@@ -2063,23 +1941,22 @@ with tab_time:
         gap="large",
     )
 
-    with overview_column:
-        with st.container(border=True):
-            st.markdown("**曜日ごとの時間帯**")
+    with overview_column, st.container(border=True):
+        st.markdown("**曜日ごとの時間帯**")
 
-            for weekday, slots_for_day in weekly_by_day.items():
-                slot_text = (
-                    "、".join(
-                        f"{format_minute_of_day(slot.start_minute_of_day)}〜"
-                        f"{format_minute_of_day(slot.end_minute_of_day)}"
-                        for slot in slots_for_day
-                    )
-                    if slots_for_day
-                    else "未設定"
+        for weekday, slots_for_day in weekly_by_day.items():
+            slot_text = (
+                "、".join(
+                    f"{format_minute_of_day(slot.start_minute_of_day)}〜"
+                    f"{format_minute_of_day(slot.end_minute_of_day)}"
+                    for slot in slots_for_day
                 )
-                st.markdown(
-                    f"**{WEEKDAY_LABELS[weekday]}曜日**　{slot_text}"
-                )
+                if slots_for_day
+                else "未設定"
+            )
+            st.markdown(
+                f"**{WEEKDAY_LABELS[weekday]}曜日**　{slot_text}"
+            )
 
     with editor_column:
         day = st.selectbox(

@@ -52,7 +52,6 @@ def context():
                 study_target_id=1,
                 minimum_optional_increment_minutes=10,
                 maximum_optional_minutes=60,
-                normal_target_minutes=60,
                 mandatory_scheduled_minutes=0,
                 best_effort_goal_ids=(),
             ),

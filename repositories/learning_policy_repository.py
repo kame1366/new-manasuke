@@ -149,14 +149,6 @@ class LearningPolicyRepository:
                 purpose = excluded.purpose,
                 policy_priority =
                     excluded.policy_priority,
-                normal_sessions_per_week =
-                    excluded.normal_sessions_per_week,
-                normal_minutes =
-                    excluded.normal_minutes,
-                minimum_sessions_per_week =
-                    excluded.minimum_sessions_per_week,
-                minimum_minutes =
-                    excluded.minimum_minutes,
                 updated_at =
                     excluded.updated_at
             """,

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
 from openai import OpenAI
@@ -17,7 +16,6 @@ from ai.errors import (
 )
 from ai.planning_generator import PlanningGenerator
 from ai.planning_models import (
-    PlanningAllocation,
     PlanningOutput,
 )
 from ai.planning_output_validator import (
@@ -26,6 +24,7 @@ from ai.planning_output_validator import (
 from config import get_settings
 from domain.enums import (
     AttemptStage,
+    AttemptStatus,
     GoalMode,
     PlanOperationType,
     StudyTargetKind,
@@ -56,7 +55,6 @@ from planning.attempt_errors import (
 from planning.feasibility_analyzer import (
     DeadlineFeasibilityAnalyzer,
     FeasibilityResult,
-    MinimumReservation,
 )
 from planning.free_slot_builder import (
     FreeSlot,
@@ -76,9 +74,6 @@ from planning.optional_work_chunk_builder import (
 from planning.placement_engine import (
     PlacementEngine,
     ScheduledChunk,
-)
-from planning.plan_validator import (
-    MinimumPolicyRequirement,
 )
 from planning.replan_rules import (
     CarryForwardPlanItem,
@@ -104,6 +99,9 @@ from repositories.goal_repository import GoalRepository
 from repositories.learning_policy_repository import (
     LearningPolicyRepository,
 )
+from repositories.participant_repository import (
+    ParticipantRepository,
+)
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
 )
@@ -125,17 +123,6 @@ from services.planning_ai_service import (
 )
 from services.study_result_service import (
     StudyResultService,
-)
-
-from domain.enums import AttemptStatus
-
-from repositories.participant_repository import (
-    ParticipantRepository,
-)
-
-
-ERROR_MINIMUM_POLICY_INFEASIBLE = (
-    "MINIMUM_POLICY_INFEASIBLE"
 )
 
 ERROR_SCHEDULING_FAILED = (
@@ -161,12 +148,6 @@ ERROR_AI_OUTPUT_INVALID = (
 ERROR_SCHEDULING_RETRY = (
     "SCHEDULING_RETRY"
 )
-
-
-class MinimumPolicyInfeasibleError(
-    RuntimeError
-):
-    pass
 
 
 class SchedulingFailedError(
@@ -309,13 +290,12 @@ class PlanGenerationPipelineService:
     7. STRICT/BEST_EFFORT decision
     8. mandatory WorkChunk
     9. mandatory placement
-    10. minimum policy preflight
-    11. optional allocation context
-    12. AI②
-    13. optional WorkChunk
-    14. Scheduler
-    15. PlanValidator
-    16. atomic final save
+    10. optional allocation context
+    11. AI②
+    12. optional WorkChunk
+    13. Scheduler
+    14. PlanValidator
+    15. atomic final save
     """
 
     def __init__(
@@ -581,14 +561,6 @@ class PlanGenerationPipelineService:
                     now=now,
                 )
             )
-
-        # LearningPolicyはAttempt開始前に
-        # 完成している必要がある。
-        #
-        # AI①を呼ぶなら、Attempt開始前。
-        self._assert_learning_policies_complete(
-            participant_id
-        )
 
         effective_from = (
             self._replan_rules
@@ -987,22 +959,23 @@ class PlanGenerationPipelineService:
         now: datetime,
     ) -> PlanGenerationPipelineResult:
 
-        policies_by_target = {
-            policy.study_target_id:
-            policy
-
-            for policy
-            in prepared
-            .source
-            .learning_policies
-        }
-
         preferred_chunk_minutes = {
-            target_id:
-            policy.normal_minutes
+            target.id: max(
+                30,
+                scheduled_duration_minutes(
+                    target.estimated_minutes_per_unit
+                )
+                if (
+                    target.kind
+                    == StudyTargetKind.MATERIAL
+                    and target.estimated_minutes_per_unit
+                    is not None
+                )
+                else 0,
+            )
 
-            for target_id, policy
-            in policies_by_target.items()
+            for target
+            in prepared.source.study_targets
         }
 
         # ------------------------------------------
@@ -1143,77 +1116,6 @@ class PlanGenerationPipelineService:
                 diagnostic
             )
 
-        # ------------------------------------------
-        # LearningPolicy minimum
-        # ------------------------------------------
-
-        minimum_requirements = (
-            self
-            ._build_minimum_requirements(
-                study_targets=(
-                    prepared
-                    .source
-                    .study_targets
-                ),
-                learning_policies=(
-                    prepared
-                    .source
-                    .learning_policies
-                ),
-                free_slots=(
-                    prepared.free_slots
-                ),
-                carried_items=(
-                    prepared.carried_items
-                ),
-            )
-        )
-
-        (
-            minimum_chunks,
-            minimum_placements,
-            remaining_slots,
-        ) = (
-            self
-            ._place_minimum_policy_chunks(
-                source=(
-                    prepared.source
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                work_segments=(
-                    prepared.work_segments
-                ),
-                carried_items=(
-                    prepared.carried_items
-                ),
-                reserved_chunks=(
-                    reserved_chunks
-                ),
-                existing_mandatory_chunks=(
-                    tuple(
-                        mandatory_chunks
-                    )
-                ),
-                existing_placements=(
-                    mandatory_schedule
-                    .placements
-                ),
-                free_slots=(
-                    mandatory_schedule
-                    .remaining_slots
-                ),
-                minimum_requirements=(
-                    minimum_requirements
-                ),
-                effective_from=(
-                    prepared
-                    .effective_from
-                ),
-            )
-        )
-
         all_mandatory_chunks = (
             tuple(
                 reserved_chunks
@@ -1221,9 +1123,10 @@ class PlanGenerationPipelineService:
             + tuple(
                 mandatory_chunks
             )
-            + tuple(
-                minimum_chunks
-            )
+        )
+
+        remaining_slots = (
+            mandatory_schedule.remaining_slots
         )
 
         # ------------------------------------------
@@ -1331,9 +1234,6 @@ class PlanGenerationPipelineService:
                         .placements
                     )
                     + tuple(
-                        minimum_placements
-                    )
-                    + tuple(
                         optional_placements
                     )
                 ),
@@ -1399,9 +1299,6 @@ class PlanGenerationPipelineService:
                 carried_items=(
                     prepared
                     .carried_items
-                ),
-                minimum_requirements=(
-                    minimum_requirements
                 ),
                 theme_completed_minutes_by_target=(
                     prepared
@@ -1578,8 +1475,8 @@ class PlanGenerationPipelineService:
 
         # LearningPolicyにarchived_atはない。
         # 有効なStudyTargetに対応するものだけ使用する。
-        learning_policies = tuple(
-            policy
+        policies_by_target = {
+            policy.study_target_id: policy
             for policy in (
                 self._learning_policy_repository
                 .list_by_participant(
@@ -1587,6 +1484,17 @@ class PlanGenerationPipelineService:
                 )
             )
             if policy.study_target_id in active_target_ids
+        }
+
+        learning_policies = tuple(
+            (
+                policies_by_target[target.id]
+                if target.id in policies_by_target
+                else LearningPolicy.default_for_target(
+                    target
+                )
+            )
+            for target in study_targets
         )
 
         weekly_available_times = tuple(
@@ -1626,18 +1534,6 @@ class PlanGenerationPipelineService:
             if target_id in active_target_ids
         }
 
-        target_ids = {
-            target.id
-            for target
-            in study_targets
-        }
-
-        policy_ids = {
-            policy.study_target_id
-            for policy
-            in learning_policies
-        }
-
         invalid_goal_ids = [
             goal.id
             for goal in goals
@@ -1648,25 +1544,6 @@ class PlanGenerationPipelineService:
             raise SourceDataIncompleteError(
                 "Active Goals reference inactive StudyTargets: "
                 f"{invalid_goal_ids}"
-            )
-
-        if target_ids != policy_ids:
-            missing = sorted(
-                target_ids
-                - policy_ids
-            )
-
-            extra = sorted(
-                policy_ids
-                - target_ids
-            )
-
-            raise (
-                SourceDataIncompleteError(
-                    "LearningPolicy mismatch; "
-                    f"missing={missing}, "
-                    f"extra={extra}"
-                )
             )
 
         return _SourceData(
@@ -1701,38 +1578,6 @@ class PlanGenerationPipelineService:
         prepared: _PreparedContext,
         strict_goal_ids: set[int],
     ) -> FeasibilityResult:
-
-        minimum_reservations = (
-            self
-            ._build_minimum_reservations(
-                study_targets=(
-                    prepared
-                    .source
-                    .study_targets
-                ),
-                learning_policies=(
-                    prepared
-                    .source
-                    .learning_policies
-                ),
-                work_segments=(
-                    prepared
-                    .work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                free_slots=(
-                    prepared.free_slots
-                ),
-                carried_items=(
-                    prepared.carried_items
-                ),
-                horizon_end=(
-                    prepared.horizon_end
-                ),
-            )
-        )
 
         return (
             self
@@ -1772,9 +1617,6 @@ class PlanGenerationPipelineService:
                 ),
                 strict_goal_ids=(
                     strict_goal_ids
-                ),
-                minimum_reservations=(
-                    minimum_reservations
                 ),
             )
         )
@@ -1915,854 +1757,6 @@ class PlanGenerationPipelineService:
             ),
             time.min,
             tzinfo=JST,
-        )
-
-    # =====================================================
-    # LearningPolicy minimum
-    # =====================================================
-
-    def _build_minimum_reservations(
-        self,
-        *,
-        study_targets: Sequence[
-            StudyTarget
-        ],
-        learning_policies: Sequence[
-            LearningPolicy
-        ],
-        work_segments: Sequence[
-            WorkSegment
-        ],
-        strict_goal_ids: set[int],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-        horizon_end: datetime,
-    ) -> tuple[
-        MinimumReservation,
-        ...,
-    ]:
-
-        eligible_days = (
-            self._eligible_days(
-                free_slots=free_slots,
-                carried_items=(
-                    carried_items
-                ),
-            )
-        )
-
-        targets_by_id = {
-            target.id: target
-            for target in study_targets
-        }
-
-        if eligible_days == 0:
-            return ()
-
-        strict_minutes_by_target: dict[
-            int,
-            float,
-        ] = {}
-
-        for segment in work_segments:
-            if (
-                set(
-                    segment
-                    .required_by_goal_ids
-                )
-                & strict_goal_ids
-            ):
-                strict_minutes_by_target[
-                    segment.study_target_id
-                ] = (
-                    strict_minutes_by_target
-                    .get(
-                        segment
-                        .study_target_id,
-                        0.0,
-                    )
-                    + segment
-                    .estimated_minutes
-                )
-
-        carried_minutes_by_target: dict[
-            int,
-            int,
-        ] = {}
-
-        for item in carried_items:
-            carried_minutes_by_target[
-                item.study_target_id
-            ] = (
-                carried_minutes_by_target
-                .get(
-                    item.study_target_id,
-                    0,
-                )
-                + item.planned_minutes
-            )
-
-        additional_minutes = 0
-
-        for policy in learning_policies:
-            target = targets_by_id.get(
-                policy.study_target_id
-            )
-
-            if target is None:
-                raise SourceDataIncompleteError(
-                    "minimum policy "
-                    "references unknown target"
-                )
-
-            if not self._has_remaining_minimum_work(
-                target
-            ):
-                continue
-
-            required_days = (
-                self
-                ._effective_minimum_days(
-                    sessions_per_week=(
-                        policy
-                        .minimum_sessions_per_week
-                    ),
-                    eligible_days=(
-                        eligible_days
-                    ),
-                )
-            )
-
-            required_minutes = (
-                required_days
-                * policy.minimum_minutes
-            )
-
-            strict_minutes = (
-                math.ceil(
-                    strict_minutes_by_target
-                    .get(
-                        policy
-                        .study_target_id,
-                        0.0,
-                    )
-                    - 1e-9
-                )
-            )
-
-            carried_minutes = (
-                carried_minutes_by_target
-                .get(
-                    policy
-                    .study_target_id,
-                    0,
-                )
-            )
-
-            additional_minutes += max(
-                0,
-                required_minutes
-                - strict_minutes
-                - carried_minutes,
-            )
-
-        if additional_minutes <= 0:
-            return ()
-
-        return (
-            MinimumReservation(
-                deadline_at=(
-                    horizon_end
-                ),
-                minutes=(
-                    additional_minutes
-                ),
-            ),
-        )
-
-    def _build_minimum_requirements(
-        self,
-        *,
-        study_targets: Sequence[
-            StudyTarget
-        ],
-        learning_policies: Sequence[
-            LearningPolicy
-        ],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-    ) -> tuple[
-        MinimumPolicyRequirement,
-        ...,
-    ]:
-
-        eligible_days = (
-            self._eligible_days(
-                free_slots=free_slots,
-                carried_items=(
-                    carried_items
-                ),
-            )
-        )
-
-        result: list[
-            MinimumPolicyRequirement
-        ] = []
-
-        targets_by_id = {
-            target.id: target
-            for target in study_targets
-        }
-
-        for policy in sorted(
-            learning_policies,
-            key=lambda value: (
-                value.study_target_id
-            ),
-        ):
-            target = targets_by_id.get(
-                policy.study_target_id
-            )
-
-            if target is None:
-                raise SourceDataIncompleteError(
-                    "minimum policy "
-                    "references unknown target"
-                )
-
-            if not self._has_remaining_minimum_work(
-                target
-            ):
-                continue
-
-            required_days = (
-                self
-                ._effective_minimum_days(
-                    sessions_per_week=(
-                        policy
-                        .minimum_sessions_per_week
-                    ),
-                    eligible_days=(
-                        eligible_days
-                    ),
-                )
-            )
-
-            if (
-                required_days <= 0
-                or policy.minimum_minutes
-                <= 0
-            ):
-                continue
-
-            result.append(
-                MinimumPolicyRequirement(
-                    study_target_id=(
-                        policy
-                        .study_target_id
-                    ),
-                    required_distinct_days=(
-                        required_days
-                    ),
-                    minimum_minutes_per_day=(
-                        policy
-                        .minimum_minutes
-                    ),
-                )
-            )
-
-        return tuple(
-            result
-        )
-
-    @staticmethod
-    def _has_remaining_minimum_work(
-        target: StudyTarget,
-    ) -> bool:
-        if target.kind != StudyTargetKind.MATERIAL:
-            return True
-
-        if not target.ranges:
-            return False
-
-        if target.next_position is None:
-            raise SourceDataIncompleteError(
-                "Material StudyTarget "
-                "requires next_position"
-            )
-
-        final_range = max(
-            target.ranges,
-            key=lambda value: value.sequence_no,
-        )
-
-        return (
-            target.next_position
-            != final_range.end_position + 1
-        )
-
-    @staticmethod
-    def _eligible_days(
-        *,
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-    ) -> int:
-
-        days = {
-            to_jst(
-                slot.start_at
-            ).date()
-            for slot in free_slots
-        }
-
-        days.update(
-            to_jst(
-                item.start_at
-            ).date()
-            for item
-            in carried_items
-        )
-
-        return min(
-            7,
-            len(days),
-        )
-
-    @staticmethod
-    def _effective_minimum_days(
-        *,
-        sessions_per_week: int,
-        eligible_days: int,
-    ) -> int:
-        """
-        ceil(
-            minimum_sessions_per_week
-            * eligible_days
-            / 7
-        )
-        """
-
-        if (
-            sessions_per_week <= 0
-            or eligible_days <= 0
-        ):
-            return 0
-
-        value = math.ceil(
-            sessions_per_week
-            * eligible_days
-            / 7
-        )
-
-        return min(
-            eligible_days,
-            value,
-        )
-
-    # =====================================================
-    # Minimum placement preflight
-    # =====================================================
-
-    def _place_minimum_policy_chunks(
-        self,
-        *,
-        source: _SourceData,
-        strict_goal_ids: set[int],
-        work_segments: Sequence[
-            WorkSegment
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-        reserved_chunks: Sequence[
-            WorkChunk
-        ],
-        existing_mandatory_chunks: Sequence[
-            WorkChunk
-        ],
-        existing_placements: Sequence[
-            ScheduledChunk
-        ],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        minimum_requirements: Sequence[
-            MinimumPolicyRequirement
-        ],
-        effective_from: datetime,
-    ) -> tuple[
-        tuple[
-            WorkChunk,
-            ...,
-        ],
-        tuple[
-            ScheduledChunk,
-            ...,
-        ],
-        tuple[
-            FreeSlot,
-            ...,
-        ],
-    ]:
-
-        targets_by_id = {
-            target.id: target
-            for target
-            in source.study_targets
-        }
-
-        policies_by_target = {
-            policy.study_target_id:
-            policy
-
-            for policy
-            in source.learning_policies
-        }
-
-        minutes_by_target_day: dict[
-            tuple[
-                int,
-                date,
-            ],
-            int,
-        ] = {}
-
-        # すでにSTRICT workで
-        # minimumを満たす日を数える。
-        for placement in (
-            existing_placements
-        ):
-            key = (
-                placement
-                .chunk
-                .study_target_id,
-                to_jst(
-                    placement.start_at
-                ).date(),
-            )
-
-            minutes_by_target_day[
-                key
-            ] = (
-                minutes_by_target_day
-                .get(
-                    key,
-                    0,
-                )
-                + placement
-                .chunk
-                .scheduled_duration_minutes
-            )
-
-        # USER_MODIFIED固定予定も
-        # minimumへ寄与できる。
-        for item in carried_items:
-            key = (
-                item.study_target_id,
-                to_jst(
-                    item.start_at
-                ).date(),
-            )
-
-            minutes_by_target_day[
-                key
-            ] = (
-                minutes_by_target_day
-                .get(
-                    key,
-                    0,
-                )
-                + item.planned_minutes
-            )
-
-        remaining_slots = tuple(
-            free_slots
-        )
-
-        built_chunks: list[
-            WorkChunk
-        ] = []
-
-        placements: list[
-            ScheduledChunk
-        ] = []
-
-        exclusion_chunks: list[
-            WorkChunk
-        ] = [
-            *reserved_chunks,
-            *existing_mandatory_chunks,
-        ]
-
-        for requirement in sorted(
-            minimum_requirements,
-            key=lambda value: (
-                value.study_target_id
-            ),
-        ):
-            target = targets_by_id.get(
-                requirement
-                .study_target_id
-            )
-
-            policy = policies_by_target.get(
-                requirement
-                .study_target_id
-            )
-
-            if (
-                target is None
-                or policy is None
-            ):
-                raise (
-                    SourceDataIncompleteError(
-                        "minimum policy "
-                        "references unknown target"
-                    )
-                )
-
-            qualifying_days = {
-                day
-
-                for (
-                    target_id,
-                    day,
-                ), minutes
-                in (
-                    minutes_by_target_day
-                    .items()
-                )
-
-                if (
-                    target_id
-                    == requirement
-                    .study_target_id
-
-                    and minutes
-                    >= requirement
-                    .minimum_minutes_per_day
-                )
-            }
-
-            while (
-                len(
-                    qualifying_days
-                )
-                < requirement
-                .required_distinct_days
-            ):
-                chunk = (
-                    self
-                    ._build_one_minimum_chunk(
-                        target=target,
-                        policy=policy,
-                        source=source,
-                        strict_goal_ids=(
-                            strict_goal_ids
-                        ),
-                        work_segments=(
-                            work_segments
-                        ),
-                        mandatory_chunks=(
-                            tuple(
-                                exclusion_chunks
-                            )
-                        ),
-                        effective_from=(
-                            effective_from
-                        ),
-                        ordinal=(
-                            len(
-                                built_chunks
-                            )
-                        ),
-                    )
-                )
-
-                chunk = (
-                    self
-                    ._apply_reserved_precedence(
-                        chunks=[
-                            chunk
-                        ],
-                        carried_items=(
-                            carried_items
-                        ),
-                    )[0]
-                )
-
-                outcome = (
-                    self
-                    ._placement_engine
-                    .place_chunk(
-                        chunk=chunk,
-                        free_slots=(
-                            remaining_slots
-                        ),
-                        used_study_days=(
-                            frozenset(
-                                qualifying_days
-                            )
-                        ),
-                        additional_not_before=None,
-                        prefer_new_study_day=True,
-                    )
-                )
-
-                if (
-                    outcome.placement
-                    is None
-                ):
-                    raise (
-                        MinimumPolicyInfeasibleError(
-                            "LearningPolicy "
-                            "minimum cannot "
-                            "be placed"
-                        )
-                    )
-
-                placement_day = (
-                    to_jst(
-                        outcome
-                        .placement
-                        .start_at
-                    ).date()
-                )
-
-                # PlacementEngineが
-                # unused dayを見つけられず
-                # used dayへfallbackした場合。
-                if (
-                    placement_day
-                    in qualifying_days
-                ):
-                    raise (
-                        MinimumPolicyInfeasibleError(
-                            "LearningPolicy "
-                            "requires another "
-                            "distinct study day"
-                        )
-                    )
-
-                built_chunks.append(
-                    chunk
-                )
-
-                exclusion_chunks.append(
-                    chunk
-                )
-
-                placements.append(
-                    outcome.placement
-                )
-
-                remaining_slots = (
-                    outcome
-                    .remaining_slots
-                )
-
-                key = (
-                    requirement
-                    .study_target_id,
-                    placement_day,
-                )
-
-                minutes_by_target_day[
-                    key
-                ] = (
-                    minutes_by_target_day
-                    .get(
-                        key,
-                        0,
-                    )
-                    + chunk
-                    .scheduled_duration_minutes
-                )
-
-                if (
-                    minutes_by_target_day[
-                        key
-                    ]
-                    >= requirement
-                    .minimum_minutes_per_day
-                ):
-                    qualifying_days.add(
-                        placement_day
-                    )
-
-        return (
-            tuple(
-                built_chunks
-            ),
-            tuple(
-                placements
-            ),
-            tuple(
-                remaining_slots
-            ),
-        )
-
-    def _build_one_minimum_chunk(
-        self,
-        *,
-        target: StudyTarget,
-        policy: LearningPolicy,
-        source: _SourceData,
-        strict_goal_ids: set[int],
-        work_segments: Sequence[
-            WorkSegment
-        ],
-        mandatory_chunks: Sequence[
-            WorkChunk
-        ],
-        effective_from: datetime,
-        ordinal: int,
-    ) -> WorkChunk:
-
-        minimum_increment = 10
-
-        if (
-            target.kind
-            == StudyTargetKind.MATERIAL
-        ):
-            unit_minutes = (
-                target
-                .estimated_minutes_per_unit
-            )
-
-            if (
-                unit_minutes is None
-                or unit_minutes <= 0
-            ):
-                raise (
-                    SourceDataIncompleteError(
-                        "Material StudyTarget "
-                        "requires "
-                        "estimated_minutes_per_unit"
-                    )
-                )
-
-            minimum_increment = (
-                scheduled_duration_minutes(
-                    unit_minutes
-                )
-            )
-
-        budget = max(
-            policy.minimum_minutes,
-            minimum_increment,
-        )
-
-        budget = (
-            int(
-                math.ceil(
-                    budget / 5
-                )
-            )
-            * 5
-        )
-
-        # OptionalWorkChunkBuilderの
-        # ordered-work生成ロジックを
-        # Hard minimumにも再利用する。
-        synthetic_output = (
-            PlanningOutput(
-                allocations=[
-                    PlanningAllocation(
-                        study_target_id=(
-                            target.id
-                        ),
-                        optional_extra_minutes=(
-                            budget
-                        ),
-                        planning_priority_rank=1,
-                        reason=(
-                            "minimum policy "
-                            "hard requirement"
-                        ),
-                    )
-                ]
-            )
-        )
-
-        chunks = (
-            self
-            ._optional_work_chunk_builder
-            .build(
-                output=(
-                    synthetic_output
-                ),
-                study_targets=(
-                    source.study_targets
-                ),
-                learning_policies=(
-                    source
-                    .learning_policies
-                ),
-                work_segments=(
-                    work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                best_effort_goal_ids=set(),
-                mandatory_chunks=(
-                    mandatory_chunks
-                ),
-                not_before=(
-                    effective_from
-                ),
-                theme_completed_minutes_by_target=(
-                    source
-                    .theme_completed_minutes_by_target
-                ),
-            )
-        )
-
-        if not chunks:
-            raise (
-                MinimumPolicyInfeasibleError(
-                    "no physical work remains "
-                    f"for StudyTarget "
-                    f"{target.id}"
-                )
-            )
-
-        # minimum sessionは
-        # 1 study-dayに載せる必要がある。
-        #
-        # MVPでは1 chunkにできないケースは
-        # preflight失敗とする。
-        if len(chunks) != 1:
-            raise (
-                MinimumPolicyInfeasibleError(
-                    "minimum policy session "
-                    "was split into multiple "
-                    "WorkChunks"
-                )
-            )
-
-        return replace(
-            chunks[0],
-            chunk_id=(
-                f"{target.id}:"
-                f"MIN:"
-                f"{ordinal:04d}"
-            ),
-            mandatory=True,
-            planning_priority_rank=None,
         )
 
     # =====================================================
@@ -3869,69 +2863,6 @@ class PlanGenerationPipelineService:
     # Helpers
     # =====================================================
 
-    def _assert_learning_policies_complete(
-        self,
-        participant_id: str,
-    ) -> None:
-
-
-        study_targets = (
-            self._study_target_repository
-            .list_active_by_participant(
-                participant_id
-            )
-        )
-
-        target_ids = {
-            target.id
-            for target in study_targets
-        }
-
-        # アーカイブ済み教材のPolicyは照合対象外
-        policies = [
-            policy
-            for policy in (
-                self._learning_policy_repository
-                .list_by_participant(
-                    participant_id
-                )
-            )
-            if policy.study_target_id in target_ids
-        ]
-
-
-        target_ids = {
-            target.id
-            for target
-            in study_targets
-        }
-
-        policy_ids = {
-            policy.study_target_id
-            for policy
-            in policies
-        }
-
-        if target_ids != policy_ids:
-            missing = sorted(
-                target_ids
-                - policy_ids
-            )
-
-            extra = sorted(
-                policy_ids
-                - target_ids
-            )
-
-            raise (
-                SourceDataIncompleteError(
-                    "LearningPolicy must "
-                    "exist before Plan "
-                    "generation; "
-                    f"missing={missing}, "
-                    f"extra={extra}"
-                )
-            )
 
     def _safe_fail_attempt(
         self,
@@ -3999,14 +2930,6 @@ class PlanGenerationPipelineService:
     def _error_type(
         exc: Exception,
     ) -> str:
-
-        if isinstance(
-            exc,
-            MinimumPolicyInfeasibleError,
-        ):
-            return (
-                ERROR_MINIMUM_POLICY_INFEASIBLE
-            )
 
         if isinstance(
             exc,
@@ -4147,7 +3070,7 @@ class PlanGenerationPipelineService:
             ),
         ):
             lines.append(
-                (
+
                     f"- id={chunk.chunk_id}"
                     f", target="
                     f"{chunk.study_target_id}"
@@ -4166,7 +3089,7 @@ class PlanGenerationPipelineService:
                     f"{chunk.range_end}"
                     f", required_by_goals="
                     f"{chunk.required_by_goal_ids}"
-                )
+
             )
 
         lines.append(
@@ -4193,12 +3116,12 @@ class PlanGenerationPipelineService:
             )
 
             lines.append(
-                (
+
                     f"- {slot.start_at.isoformat()}"
                     " -> "
                     f"{slot.end_at.isoformat()}"
                     f" ({duration} min)"
-                )
+
             )
 
         if (
@@ -4269,12 +3192,12 @@ class PlanGenerationPipelineService:
                 > largest_slot
             ):
                 lines.append(
-                    (
+
                         "At least one mandatory "
                         "WorkChunk is larger than "
                         "every available FreeSlot. "
                         "WorkChunk splitting is required."
-                    )
+
                 )
 
         return "\n".join(

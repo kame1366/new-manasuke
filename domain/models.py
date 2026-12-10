@@ -1,21 +1,23 @@
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 
-
 from domain.enums import (
-    StudyTargetKind,
-    UnitType,
+    AttemptStage,
+    AttemptStatus,
     GoalType,
     Importance,
-    StudyResultStatus,
-    PlanOperationType,
-    AttemptStatus,
-    AttemptStage,
     PlanItemOrigin,
+    PlanOperationType,
+    StudyResultStatus,
+    StudyTargetKind,
+    UnitType,
 )
-from domain.errors import DomainValidationError, InvalidTimeRangeError, InvalidMaterialRangeError
-from domain.time_rules import to_jst, ensure_aware
-from domain.time_rules import ensure_aware
+from domain.errors import (
+    DomainValidationError,
+    InvalidMaterialRangeError,
+    InvalidTimeRangeError,
+)
+from domain.time_rules import ensure_aware, to_jst
 
 
 @dataclass(frozen=True)
@@ -106,10 +108,21 @@ class LearningPolicy:
     study_target_id: int
     purpose: str
     policy_priority: Importance
-    normal_sessions_per_week: int
-    normal_minutes: int
-    minimum_sessions_per_week: int
-    minimum_minutes: int
+    normal_sessions_per_week: int = 0
+    normal_minutes: int = 0
+    minimum_sessions_per_week: int = 0
+    minimum_minutes: int = 0
+
+    @classmethod
+    def default_for_target(
+        cls,
+        target: StudyTarget,
+    ) -> "LearningPolicy":
+        return cls(
+            study_target_id=target.id,
+            purpose=target.title,
+            policy_priority=Importance.MEDIUM,
+        )
 
     def __post_init__(self) -> None:
         if not self.purpose.strip():

@@ -250,6 +250,36 @@ def test_theme_35_minutes_does_not_create_five_minute_chunk():
     ) == 35
 
 
+def test_legacy_normal_duration_does_not_change_optional_chunking():
+    builder = OptionalWorkChunkBuilder()
+    output = PlanningOutput(
+        allocations=[
+            PlanningAllocation(
+                study_target_id=2,
+                optional_extra_minutes=35,
+                planning_priority_rank=1,
+                reason="追加",
+            )
+        ]
+    )
+
+    def build_chunks(normal_minutes: int):
+        return builder.build(
+            output=output,
+            study_targets=[theme_target()],
+            learning_policies=[
+                policy(2, normal_minutes)
+            ],
+            work_segments=[],
+            strict_goal_ids=set(),
+            best_effort_goal_ids=set(),
+            mandatory_chunks=[],
+            not_before=dt(11),
+        )
+
+    assert build_chunks(5) == build_chunks(120)
+
+
 def test_zero_optional_allocation_creates_no_chunks():
     builder = (
         OptionalWorkChunkBuilder()

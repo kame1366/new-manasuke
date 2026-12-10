@@ -131,16 +131,6 @@ def main() -> None:
             "-",
             policy.study_target_id,
             policy.policy_priority.value,
-            (
-                f"normal="
-                f"{policy.normal_sessions_per_week}"
-                f"x{policy.normal_minutes}min"
-            ),
-            (
-                f"minimum="
-                f"{policy.minimum_sessions_per_week}"
-                f"x{policy.minimum_minutes}min"
-            ),
             policy.purpose,
         )
 

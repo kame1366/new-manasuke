@@ -19,7 +19,6 @@ from domain.errors import (
     DomainValidationError,
 )
 from domain.models import (
-    AvailableTime,
     Goal,
     LearningPolicy,
     StudyTarget,
@@ -30,9 +29,6 @@ from domain.time_rules import (
 from repositories.ai_interaction_repository import (
     AI_OPERATION_LEARNING_POLICY,
     AIInteractionRepository,
-)
-from repositories.availability_repository import (
-    AvailabilityRepository,
 )
 from repositories.goal_repository import (
     GoalRepository,
@@ -46,7 +42,6 @@ from repositories.participant_repository import (
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
-
 
 logger = logging.getLogger(
     __name__
@@ -76,9 +71,6 @@ class LearningPolicyGeneratorProtocol(
         ],
         goals: list[
             Goal
-        ],
-        available_times: list[
-            AvailableTime
         ],
         reference_time: datetime,
     ) -> LearningPolicyOutput:
@@ -140,12 +132,6 @@ class LearningPolicyGenerationService:
 
         self._goal_repository = (
             GoalRepository(
-                self._db_path
-            )
-        )
-
-        self._availability_repository = (
-            AvailabilityRepository(
                 self._db_path
             )
         )
@@ -223,13 +209,6 @@ class LearningPolicyGenerationService:
             )
         )
 
-        available_times = (
-            self._availability_repository
-            .list_available_times(
-                normalized_participant_id
-            )
-        )
-
         # 複数Repository read中に
         # Source Dataが変わっていないか確認。
         source_version_after_read = (
@@ -275,9 +254,6 @@ class LearningPolicyGenerationService:
                         study_targets
                     ),
                     goals=goals,
-                    available_times=(
-                        available_times
-                    ),
                     reference_time=(
                         effective_reference_time
                     ),
@@ -493,22 +469,6 @@ class LearningPolicyGenerationService:
                         policy_priority=(
                             proposal
                             .policy_priority
-                        ),
-                        normal_sessions_per_week=(
-                            proposal
-                            .normal_sessions_per_week
-                        ),
-                        normal_minutes=(
-                            proposal
-                            .normal_minutes
-                        ),
-                        minimum_sessions_per_week=(
-                            proposal
-                            .minimum_sessions_per_week
-                        ),
-                        minimum_minutes=(
-                            proposal
-                            .minimum_minutes
                         ),
                     )
                 )

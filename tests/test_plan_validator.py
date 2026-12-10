@@ -19,7 +19,6 @@ from domain.models import (
 )
 from domain.time_rules import JST
 from planning.plan_validator import (
-    MinimumPolicyRequirement,
     PlanValidator,
 )
 
@@ -185,7 +184,6 @@ def validate(
     goals=None,
     strict_goal_ids=None,
     busy_events=None,
-    minimum_requirements=(),
     theme_completed=None,
 ):
     validator = PlanValidator()
@@ -224,9 +222,6 @@ def validate(
             busy_events
             if busy_events is not None
             else []
-        ),
-        minimum_requirements=(
-            minimum_requirements
         ),
         theme_completed_minutes_by_target=(
             theme_completed
@@ -761,7 +756,7 @@ def test_theme_completed_minutes_reduce_remaining_requirement():
     assert result.is_valid is True
 
 
-def test_minimum_policy_requires_distinct_study_days():
+def test_plan_does_not_require_legacy_minimum_study_days():
     result = validate(
         items=[
             theme_item(
@@ -776,68 +771,13 @@ def test_minimum_policy_requires_distinct_study_days():
                     30,
                 ),
             ),
-            theme_item(
-                item_id=2,
-                start_at=dt(
-                    10,
-                    18,
-                ),
-                end_at=dt(
-                    10,
-                    18,
-                    30,
-                ),
-            ),
         ],
         targets=[
             theme_target()
-        ],
-        minimum_requirements=[
-            MinimumPolicyRequirement(
-                study_target_id=2,
-                required_distinct_days=2,
-                minimum_minutes_per_day=30,
-            )
         ],
     )
 
     assert result.is_valid is True
-
-
-def test_minimum_policy_fails_when_only_one_day_qualifies():
-    result = validate(
-        items=[
-            theme_item(
-                item_id=1,
-                start_at=dt(
-                    9,
-                    18,
-                ),
-                end_at=dt(
-                    9,
-                    18,
-                    30,
-                ),
-            )
-        ],
-        targets=[
-            theme_target()
-        ],
-        minimum_requirements=[
-            MinimumPolicyRequirement(
-                study_target_id=2,
-                required_distinct_days=2,
-                minimum_minutes_per_day=30,
-            )
-        ],
-    )
-
-    assert result.is_valid is False
-
-    assert (
-        "MINIMUM_POLICY_UNSATISFIED"
-        in result.issue_codes
-    )
 
 
 def test_cancelled_item_does_not_participate_in_plan_validation():

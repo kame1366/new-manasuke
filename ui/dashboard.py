@@ -11,7 +11,6 @@ from domain.models import PlanItem
 from domain.time_rules import to_jst
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
-from repositories.learning_policy_repository import LearningPolicyRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -81,7 +80,6 @@ def render_dashboard(
     today = to_jst(now).date()
     targets_repository = StudyTargetRepository(db_path)
     goals_repository = GoalRepository(db_path)
-    policies_repository = LearningPolicyRepository(db_path)
     availability_repository = AvailabilityRepository(db_path)
     plans_repository = PlanRepository(db_path)
     results_repository = StudyResultRepository(db_path)
@@ -91,9 +89,6 @@ def render_dashboard(
             participant_id
         )
         goals = goals_repository.list_active_by_participant(
-            participant_id
-        )
-        policies = policies_repository.list_by_participant(
             participant_id
         )
         weekly_times = availability_repository.list_available_times(
@@ -117,12 +112,6 @@ def render_dashboard(
         st.error("ホーム画面の情報を読み込めませんでした。時間をおいて再度お試しください。")
         return
 
-    policies_by_target = {
-        policy.study_target_id: policy for policy in policies
-    }
-    policies_ready = bool(targets) and all(
-        target.id in policies_by_target for target in targets
-    )
     availability_ready = has_available_time(
         weekly_times,
         extra_times,
@@ -167,12 +156,12 @@ def render_dashboard(
             "必要な設定を確認し、準備ができたら学習計画を作成しましょう。"
             "目標の登録は任意です。各項目はいつでも見直せます。"
         )
-        first_step_ready = bool(targets) and policies_ready
+        first_step_ready = bool(targets)
         first_row = st.columns(2)
         with first_row[0]:
             _setup_step(
                 number=1,
-                title="学習対象と学習方針",
+                title="学習対象",
                 status=(
                     "設定済み"
                     if first_step_ready
@@ -225,15 +214,6 @@ def render_dashboard(
             type="primary",
         ):
             _navigate_to_settings("targets", participant_id)
-    elif not policies_ready:
-        st.warning("学習方針を確認してください。学習計画の作成に必要な設定が不足しています。")
-        if st.button(
-            "学習方針を確認する",
-            key="dashboard-missing-policy",
-            type="primary",
-        ):
-            _navigate_to_settings("targets", participant_id)
-
     if not availability_ready:
         st.info("学習できる時間がまだ登録されていません。曜日ごとの時間、または日付指定の時間を設定できます。")
         if st.button(

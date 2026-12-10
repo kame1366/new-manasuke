@@ -68,7 +68,6 @@ class FakeGenerator:
         *,
         study_targets,
         goals,
-        available_times,
         reference_time,
     ):
         self.calls += 1
@@ -164,10 +163,6 @@ def make_output(
                 policy_priority=(
                     Importance.HIGH
                 ),
-                normal_sessions_per_week=4,
-                normal_minutes=30,
-                minimum_sessions_per_week=2,
-                minimum_minutes=15,
             ),
             LearningPolicyProposal(
                 study_target_id=(
@@ -179,10 +174,6 @@ def make_output(
                 policy_priority=(
                     Importance.MEDIUM
                 ),
-                normal_sessions_per_week=3,
-                normal_minutes=30,
-                minimum_sessions_per_week=1,
-                minimum_minutes=15,
             ),
         ]
     )
@@ -408,10 +399,6 @@ def test_missing_policy_is_rejected_and_nothing_is_saved(
                     policy_priority=(
                         Importance.HIGH
                     ),
-                    normal_sessions_per_week=4,
-                    normal_minutes=30,
-                    minimum_sessions_per_week=2,
-                    minimum_minutes=15,
                 )
             ]
         )

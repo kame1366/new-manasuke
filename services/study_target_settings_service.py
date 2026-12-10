@@ -3,21 +3,19 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from db.connection import transaction
 from domain.enums import StudyTargetKind
-from domain.models import StudyTarget, LearningPolicy
-from repositories.study_target_repository import (
-    StudyTargetRepository,
-)
+from domain.models import LearningPolicy, StudyTarget
+from domain.time_rules import UTC, to_db_utc
 from repositories.learning_policy_repository import (
     LearningPolicyRepository,
 )
-
-from datetime import datetime
-
-from domain.time_rules import UTC, to_db_utc
+from repositories.study_target_repository import (
+    StudyTargetRepository,
+)
 
 
 class StudyTargetSettingsConflictError(RuntimeError):
@@ -48,15 +46,6 @@ class StudyTargetSettingsService:
 
         if not policy.purpose.strip():
             raise ValueError("学習目的を入力してください。")
-
-        if (
-            policy.minimum_sessions_per_week
-            > policy.normal_sessions_per_week
-            or policy.minimum_minutes > policy.normal_minutes
-        ):
-            raise ValueError(
-                "最低ラインは通常ライン以下にしてください。"
-            )
 
         if target.kind == StudyTargetKind.MATERIAL:
             if not target.ranges:
@@ -216,15 +205,6 @@ class StudyTargetSettingsService:
         ):
             raise ValueError(
                 "学習方針と学習対象のIDが一致しません。"
-            )
-
-        if (
-            policy.minimum_sessions_per_week
-            > policy.normal_sessions_per_week
-            or policy.minimum_minutes > policy.normal_minutes
-        ):
-            raise ValueError(
-                "最低ラインは通常ライン以下にしてください。"
             )
 
         if expected_version < 0:

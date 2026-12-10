@@ -34,38 +34,6 @@ from planning.work_segment_builder import (
     frozen=True,
     slots=True,
 )
-class MinimumReservation:
-    """
-    Goal deadline capacityから事前に予約すべき
-    LearningPolicy minimum等の追加Hard capacity。
-
-    WorkSegmentと重複する分を二重計上しないよう、
-    呼び出し側で「追加で必要な物理capacity」のみ
-    渡すこと。
-
-    LearningPolicy minimumそのものの構築ロジックは
-    minimum preflight側の責務とする。
-    """
-
-    deadline_at: datetime
-    minutes: int
-
-    def __post_init__(self) -> None:
-        ensure_aware(
-            self.deadline_at
-        )
-
-        if self.minutes < 0:
-            raise DomainValidationError(
-                "MinimumReservation minutes "
-                "must be non-negative"
-            )
-
-
-@dataclass(
-    frozen=True,
-    slots=True,
-)
 class GoalFeasibilityResult:
     goal_id: int
 
@@ -75,8 +43,7 @@ class GoalFeasibilityResult:
     # prerequisiteを含む。
     estimated_required_minutes: int
 
-    # minimum reservationもcapacity競合として
-    # 考慮した不足量。
+    # Goal単体の必要workに対する不足量。
     individual_shortage_minutes: int
 
     projected_capacity_minutes: int
@@ -169,9 +136,6 @@ class DeadlineFeasibilityAnalyzer:
         ],
         strict_goal_ids: Set[int]
         | None = None,
-        minimum_reservations: Sequence[
-            MinimumReservation
-        ] = (),
     ) -> FeasibilityResult:
         ensure_aware(
             effective_from
@@ -217,17 +181,6 @@ class DeadlineFeasibilityAnalyzer:
             for goal_id, goal
             in goals_by_id.items()
         }
-
-        normalized_reservations = tuple(
-            MinimumReservation(
-                deadline_at=to_jst(
-                    reservation.deadline_at
-                ),
-                minutes=reservation.minutes,
-            )
-            for reservation
-            in minimum_reservations
-        )
 
         capacity_cache: dict[
             datetime,
@@ -278,9 +231,6 @@ class DeadlineFeasibilityAnalyzer:
                 work_segments=(
                     work_segments
                 ),
-                minimum_reservations=(
-                    normalized_reservations
-                ),
                 projected_capacity=(
                     projected_capacity
                 ),
@@ -317,9 +267,6 @@ class DeadlineFeasibilityAnalyzer:
                     ),
                     work_segments=(
                         work_segments
-                    ),
-                    minimum_reservations=(
-                        normalized_reservations
                     ),
                 )
             )
@@ -488,9 +435,6 @@ class DeadlineFeasibilityAnalyzer:
         work_segments: Sequence[
             WorkSegment
         ],
-        minimum_reservations: Sequence[
-            MinimumReservation
-        ],
         projected_capacity,
     ) -> GoalFeasibilityResult:
         goal_work_float = sum(
@@ -509,27 +453,14 @@ class DeadlineFeasibilityAnalyzer:
             )
         )
 
-        minimum_reservation_minutes = sum(
-            reservation.minutes
-            for reservation
-            in minimum_reservations
-            if (
-                reservation.deadline_at
-                <= deadline
-            )
-        )
-
         capacity = projected_capacity(
             deadline
         )
 
         shortage = max(
             0,
-            (
-                goal_work_minutes
-                + minimum_reservation_minutes
-                - capacity
-            ),
+            goal_work_minutes
+            - capacity,
         )
 
         return GoalFeasibilityResult(
@@ -559,9 +490,6 @@ class DeadlineFeasibilityAnalyzer:
         ],
         work_segments: Sequence[
             WorkSegment
-        ],
-        minimum_reservations: Sequence[
-            MinimumReservation
         ],
     ) -> int:
         required_float = 0.0
@@ -602,20 +530,7 @@ class DeadlineFeasibilityAnalyzer:
             )
         )
 
-        minimum_minutes = sum(
-            reservation.minutes
-            for reservation
-            in minimum_reservations
-            if (
-                reservation.deadline_at
-                <= deadline
-            )
-        )
-
-        return (
-            required_minutes
-            + minimum_minutes
-        )
+        return required_minutes
 
     def _project_capacity(
         self,

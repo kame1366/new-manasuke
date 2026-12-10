@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -20,9 +19,9 @@ from planning.work_chunk_builder import (
 )
 from planning.work_segment_builder import WorkSegment
 
-
 TIME_GRID_MINUTES = 5
 THEME_MINIMUM_OPTIONAL_MINUTES = 10
+OPTIONAL_CHUNK_PREFERENCE_MINUTES = 30
 
 
 @dataclass(
@@ -40,7 +39,6 @@ class OptionalAllocationBounds:
     minimum_optional_increment_minutes: int
     maximum_optional_minutes: int
 
-    normal_target_minutes: int
     mandatory_scheduled_minutes: int
 
     best_effort_goal_ids: tuple[int, ...]
@@ -84,12 +82,6 @@ class OptionalAllocationBounds:
             raise DomainValidationError(
                 "maximum_optional_minutes "
                 "must be a multiple of 5"
-            )
-
-        if self.normal_target_minutes < 0:
-            raise DomainValidationError(
-                "normal_target_minutes "
-                "must be non-negative"
             )
 
         if self.mandatory_scheduled_minutes < 0:
@@ -217,7 +209,7 @@ class OptionalAllocationContextBuilder:
         ],
         learning_policies: Sequence[
             LearningPolicy
-        ],
+        ] = (),
         work_segments: Sequence[
             WorkSegment
         ],
@@ -288,33 +280,6 @@ class OptionalAllocationContextBuilder:
                 "unknown Goal"
             )
 
-        policies_by_target = {
-            policy.study_target_id: policy
-            for policy in learning_policies
-        }
-
-        if len(
-            policies_by_target
-        ) != len(
-            learning_policies
-        ):
-            raise DomainValidationError(
-                "duplicate LearningPolicy "
-                "for StudyTarget"
-            )
-
-        missing_policy_ids = (
-            set(targets_by_id)
-            - set(policies_by_target)
-        )
-
-        if missing_policy_ids:
-            raise DomainValidationError(
-                "LearningPolicy missing for "
-                f"StudyTarget IDs: "
-                f"{sorted(missing_policy_ids)}"
-            )
-
         theme_completed = dict(
             theme_completed_minutes_by_target
             or {}
@@ -377,19 +342,6 @@ class OptionalAllocationContextBuilder:
                     )
                 )
 
-        segments_by_target: dict[
-            int,
-            list[WorkSegment],
-        ] = {}
-
-        for segment in work_segments:
-            segments_by_target.setdefault(
-                segment.study_target_id,
-                [],
-            ).append(
-                segment
-            )
-
         goals_by_target: dict[
             int,
             list[Goal],
@@ -407,30 +359,22 @@ class OptionalAllocationContextBuilder:
             OptionalAllocationBounds
         ] = []
 
+        raw_soft_capacity = self._floor_to_grid(
+            sum(
+                slot.duration_minutes
+                for slot in remaining_free_slots
+            )
+        )
+
         for target in sorted(
             study_targets,
             key=lambda item: item.id,
         ):
-            policy = policies_by_target[
-                target.id
-            ]
-
             mandatory_minutes = (
                 mandatory_minutes_by_target.get(
                     target.id,
                     0,
                 )
-            )
-
-            normal_target_minutes = (
-                policy.normal_sessions_per_week
-                * policy.normal_minutes
-            )
-
-            normal_remaining = max(
-                0,
-                normal_target_minutes
-                - mandatory_minutes,
             )
 
             target_best_effort_goal_ids = tuple(
@@ -442,13 +386,6 @@ class OptionalAllocationContextBuilder:
                     )
                     if goal.id
                     in best_effort_goal_ids
-                )
-            )
-
-            target_segments = (
-                segments_by_target.get(
-                    target.id,
-                    []
                 )
             )
 
@@ -478,40 +415,17 @@ class OptionalAllocationContextBuilder:
                             mandatory_positions
                         ),
                         preferred_minutes=max(
-                            policy.normal_minutes,
+                            OPTIONAL_CHUNK_PREFERENCE_MINUTES,
                             minimum_increment,
                         ),
                     )
-                )
-
-                best_effort_capacity = (
-                    self
-                    ._material_best_effort_capacity(
-                        target=target,
-                        segments=target_segments,
-                        strict_goal_ids=(
-                            strict_goal_ids
-                        ),
-                        best_effort_goal_ids=(
-                            best_effort_goal_ids
-                        ),
-                        mandatory_positions=(
-                            mandatory_positions
-                        ),
-                        preferred_minutes=max(
-                            policy.normal_minutes,
-                            minimum_increment,
-                        ),
-                    )
-                )
-
-                desired_maximum = max(
-                    normal_remaining,
-                    best_effort_capacity,
                 )
 
                 maximum_optional = min(
-                    desired_maximum,
+                    self._capacity_in_slots(
+                        remaining_free_slots,
+                        minimum_increment,
+                    ),
                     physical_remaining,
                 )
 
@@ -521,24 +435,6 @@ class OptionalAllocationContextBuilder:
             ):
                 minimum_increment = (
                     THEME_MINIMUM_OPTIONAL_MINUTES
-                )
-
-                best_effort_capacity = (
-                    self
-                    ._theme_best_effort_capacity(
-                        segments=target_segments,
-                        strict_goal_ids=(
-                            strict_goal_ids
-                        ),
-                        best_effort_goal_ids=(
-                            best_effort_goal_ids
-                        ),
-                    )
-                )
-
-                desired_maximum = max(
-                    normal_remaining,
-                    best_effort_capacity,
                 )
 
                 target_minutes_values = [
@@ -572,7 +468,10 @@ class OptionalAllocationContextBuilder:
                     )
 
                     maximum_optional = min(
-                        desired_maximum,
+                        self._capacity_in_slots(
+                            remaining_free_slots,
+                            minimum_increment,
+                        ),
                         self._floor_to_grid(
                             remaining_target_minutes
                         ),
@@ -580,7 +479,10 @@ class OptionalAllocationContextBuilder:
 
                 else:
                     maximum_optional = (
-                        desired_maximum
+                        self._capacity_in_slots(
+                            remaining_free_slots,
+                            minimum_increment,
+                        )
                     )
 
             else:
@@ -612,9 +514,6 @@ class OptionalAllocationContextBuilder:
                     maximum_optional_minutes=(
                         maximum_optional
                     ),
-                    normal_target_minutes=(
-                        normal_target_minutes
-                    ),
                     mandatory_scheduled_minutes=(
                         mandatory_minutes
                     ),
@@ -623,11 +522,6 @@ class OptionalAllocationContextBuilder:
                     ),
                 )
             )
-
-        raw_soft_capacity = sum(
-            slot.duration_minutes
-            for slot in remaining_free_slots
-        )
 
         useful_optional_capacity = sum(
             bound.maximum_optional_minutes
@@ -711,6 +605,23 @@ class OptionalAllocationContextBuilder:
             unit_minutes
         )
 
+    @classmethod
+    def _capacity_in_slots(
+        cls,
+        slots: Sequence[FreeSlot],
+        minimum_chunk_minutes: int,
+    ) -> int:
+        return cls._floor_to_grid(
+            sum(
+                slot.duration_minutes
+                for slot in slots
+                if (
+                    slot.duration_minutes
+                    >= minimum_chunk_minutes
+                )
+            )
+        )
+
     def _material_remaining_capacity(
         self,
         *,
@@ -737,125 +648,6 @@ class OptionalAllocationContextBuilder:
             preferred_minutes=(
                 preferred_minutes
             ),
-        )
-
-    def _material_best_effort_capacity(
-        self,
-        *,
-        target: StudyTarget,
-        segments: Sequence[
-            WorkSegment
-        ],
-        strict_goal_ids: set[int],
-        best_effort_goal_ids: set[int],
-        mandatory_positions: set[int],
-        preferred_minutes: int,
-    ) -> int:
-        positions: set[int] = set()
-
-        for segment in segments:
-            if (
-                segment.kind
-                != StudyTargetKind.MATERIAL
-            ):
-                continue
-
-            segment_goal_ids = set(
-                segment.required_by_goal_ids
-            )
-
-            if (
-                segment_goal_ids
-                & strict_goal_ids
-            ):
-                # shared STRICT/BEST workは
-                # mandatory側ですでに配置される。
-                continue
-
-            if not (
-                segment_goal_ids
-                & best_effort_goal_ids
-            ):
-                continue
-
-            if (
-                segment.range_start is None
-                or segment.range_end is None
-            ):
-                raise DomainValidationError(
-                    "MATERIAL WorkSegment "
-                    "requires range"
-                )
-
-            positions.update(
-                range(
-                    segment.range_start,
-                    segment.range_end + 1,
-                )
-            )
-
-        positions.difference_update(
-            mandatory_positions
-        )
-
-        return self._canonical_material_cost(
-            target=target,
-            positions=sorted(
-                positions
-            ),
-            preferred_minutes=(
-                preferred_minutes
-            ),
-        )
-
-    @staticmethod
-    def _theme_best_effort_capacity(
-        *,
-        segments: Sequence[
-            WorkSegment
-        ],
-        strict_goal_ids: set[int],
-        best_effort_goal_ids: set[int],
-    ) -> int:
-        minutes = 0.0
-
-        for segment in segments:
-            if (
-                segment.kind
-                != StudyTargetKind.THEME
-            ):
-                continue
-
-            segment_goal_ids = set(
-                segment.required_by_goal_ids
-            )
-
-            if (
-                segment_goal_ids
-                & strict_goal_ids
-            ):
-                continue
-
-            if not (
-                segment_goal_ids
-                & best_effort_goal_ids
-            ):
-                continue
-
-            minutes += (
-                segment.estimated_minutes
-            )
-
-        return (
-            OptionalAllocationContextBuilder
-            ._floor_to_grid(
-                int(
-                    math.floor(
-                        minutes
-                        + 1e-9
-                    )
-                )
-            )
         )
 
     @staticmethod

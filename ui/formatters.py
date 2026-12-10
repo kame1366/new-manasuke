@@ -1,22 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 
-from domain.plan_state import (
-    PlanState,
-)
 from domain.enums import (
+    Importance,
     StudyTargetKind,
     UnitType,
-    Importance,
 )
 from domain.models import (
     Goal,
     PlanItem,
     StudyTarget,
 )
+from domain.plan_state import (
+    PlanState,
+)
 from domain.time_rules import to_jst
-
 
 PLAN_STATE_LABELS = {
     PlanState.CURRENT:
@@ -113,10 +113,118 @@ def format_plan_item_work(
             return target.title
 
         unit_label = format_unit_type(target.unit_type)
+        position_label = (
+            str(item.range_start)
+            if item.range_start == item.range_end
+            else (
+                f"{item.range_start}〜"
+                f"{item.range_end}"
+            )
+        )
 
         return (
             f"{target.title} "
-            f"{unit_label}{item.range_start}〜{item.range_end}"
+            f"{unit_label}{position_label}"
         )
 
     return target.title
+
+
+def group_adjacent_plan_items(
+    items: Sequence[PlanItem],
+) -> list[tuple[PlanItem, ...]]:
+    """Same-day items for one target become one display card only if adjacent."""
+    ordered_items = sorted(
+        items,
+        key=lambda item: (
+            item.start_at,
+            item.id,
+        ),
+    )
+
+    groups: list[list[PlanItem]] = []
+
+    for item in ordered_items:
+        if groups:
+            previous = groups[-1][-1]
+            can_group = (
+                not item.is_cancelled
+                and not previous.is_cancelled
+                and item.study_target_id
+                == previous.study_target_id
+                and to_jst(item.start_at).date()
+                == to_jst(previous.start_at).date()
+            )
+            if can_group:
+                groups[-1].append(item)
+                continue
+
+        groups.append([item])
+
+    return [
+        tuple(group)
+        for group in groups
+    ]
+
+
+def format_plan_items_work(
+    *,
+    items: Sequence[PlanItem],
+    target: StudyTarget,
+) -> str:
+    if not items:
+        raise ValueError(
+            "items must not be empty"
+        )
+
+    if len(items) == 1:
+        return format_plan_item_work(
+            item=items[0],
+            target=target,
+        )
+
+    if target.kind != StudyTargetKind.MATERIAL:
+        return target.title
+
+    ranges: list[list[int]] = []
+
+    for item in items:
+        if (
+            item.range_start is None
+            or item.range_end is None
+        ):
+            return target.title
+
+        if (
+            ranges
+            and item.range_start
+            <= ranges[-1][1] + 1
+        ):
+            ranges[-1][1] = max(
+                ranges[-1][1],
+                item.range_end,
+            )
+        else:
+            ranges.append(
+                [
+                    item.range_start,
+                    item.range_end,
+                ]
+            )
+
+    unit_label = format_unit_type(
+        target.unit_type
+    )
+    position_labels = [
+        (
+            str(start)
+            if start == end
+            else f"{start}〜{end}"
+        )
+        for start, end in ranges
+    ]
+
+    return (
+        f"{target.title} "
+        f"{unit_label}{'、'.join(position_labels)}"
+    )

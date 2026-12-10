@@ -18,7 +18,6 @@ from ai.learning_policy_models import (
     LearningPolicyOutput,
 )
 from domain.models import (
-    AvailableTime,
     Goal,
     StudyTarget,
 )
@@ -27,17 +26,16 @@ from domain.time_rules import (
     to_jst,
 )
 
-
 LEARNING_POLICY_PROMPT_VERSION = (
-    "learning-policy-v1"
+    "learning-policy-v2-descriptors"
 )
 
 
 LEARNING_POLICY_INSTRUCTIONS = """
 You are the Learning Policy Generator for Manasuke.
 
-Your only responsibility is to propose one weekly LearningPolicy
-for every StudyTarget provided in the input.
+Your only responsibility is to propose brief learning context
+and a soft priority for every StudyTarget provided in the input.
 
 Important rules:
 
@@ -54,7 +52,6 @@ Important rules:
    - deadlines,
    - Goals,
    - study results,
-   - available time.
 
 4. Do not create a concrete calendar schedule.
    Do not decide exact dates or clock times.
@@ -66,24 +63,18 @@ Important rules:
 6. policy_priority is a soft learning-policy priority.
    It does not modify or replace Goal.importance.
 
-7. normal_sessions_per_week and minimum_sessions_per_week
-   must each be integers from 0 through 7.
-
-8. normal_minutes and minimum_minutes must be non-negative
-   multiples of 5.
-
-9. "normal" represents a useful ordinary weekly learning rhythm.
-   "minimum" represents a conservative fallback floor.
-
-10. purpose must be short and practical.
+7. purpose must be short and practical.
     Base it on the supplied StudyTarget and Goals.
     Do not use exaggerated motivational language.
 
-11. Do not optimize or decide whether a Goal should be abandoned.
+8. Do not optimize or decide whether a Goal should be abandoned.
     STRICT/BEST_EFFORT decisions are outside your responsibility.
 
-12. Hard scheduling, deadline feasibility, prerequisite calculations,
+9. Hard scheduling, deadline feasibility, prerequisite calculations,
     and exact work ranges are performed later by deterministic Python.
+
+10. Do not assign learning frequency, duration, or time budgets.
+    Weekly availability is not part of this decision.
 """.strip()
 
 
@@ -147,9 +138,6 @@ class LearningPolicyGenerator:
         goals: Sequence[
             Goal
         ],
-        available_times: Sequence[
-            AvailableTime
-        ],
         reference_time: datetime,
     ) -> LearningPolicyOutput:
         ensure_aware(
@@ -165,9 +153,6 @@ class LearningPolicyGenerator:
         payload = self._build_input_payload(
             study_targets=study_targets,
             goals=goals,
-            available_times=(
-                available_times
-            ),
             reference_time=(
                 reference_time
             ),
@@ -259,9 +244,6 @@ class LearningPolicyGenerator:
         goals: Sequence[
             Goal
         ],
-        available_times: Sequence[
-            AvailableTime
-        ],
         reference_time: datetime,
     ) -> dict[str, Any]:
         target_ids = {
@@ -278,45 +260,12 @@ class LearningPolicyGenerator:
             )
         ]
 
-        weekly_available_minutes = sum(
-            (
-                available
-                .end_minute_of_day
-                - available
-                .start_minute_of_day
-            )
-            for available
-            in available_times
-        )
-
         return {
             "reference_time_jst": (
                 to_jst(
                     reference_time
                 ).isoformat()
             ),
-
-            "weekly_available_minutes": (
-                weekly_available_minutes
-            ),
-
-            "weekly_available_times": [
-                {
-                    "weekday": (
-                        available.weekday
-                    ),
-                    "start_minute_of_day": (
-                        available
-                        .start_minute_of_day
-                    ),
-                    "end_minute_of_day": (
-                        available
-                        .end_minute_of_day
-                    ),
-                }
-                for available
-                in available_times
-            ],
 
             "study_targets": [
                 LearningPolicyGenerator

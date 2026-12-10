@@ -45,7 +45,6 @@ from planning.placement_engine import (
     ScheduledChunk,
 )
 from planning.plan_validator import (
-    MinimumPolicyRequirement,
     PlanValidator,
 )
 from planning.replan_rules import CarryForwardPlanItem
@@ -59,7 +58,6 @@ from repositories.plan_generation_checkpoint_repository import (
 from repositories.plan_repository import (
     PlanRepository,
 )
-
 
 ERROR_PLAN_VALIDATION_FAILED = (
     "PLAN_VALIDATION_FAILED"
@@ -242,9 +240,6 @@ class PlanGenerationAttemptService:
         carried_items: Sequence[
             CarryForwardPlanItem
         ] = (),
-        minimum_requirements: Sequence[
-            MinimumPolicyRequirement
-        ] = (),
         theme_completed_minutes_by_target: Mapping[
             int,
             int,
@@ -403,9 +398,6 @@ class PlanGenerationAttemptService:
                 ),
                 busy_events=(
                     busy_events
-                ),
-                minimum_requirements=(
-                    minimum_requirements
                 ),
                 theme_completed_minutes_by_target=(
                     theme_completed_minutes_by_target

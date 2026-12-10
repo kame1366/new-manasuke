@@ -20,7 +20,6 @@ from domain.enums import (
     StudyTargetKind,
 )
 from domain.models import (
-    AvailableTime,
     StudyTarget,
 )
 from domain.time_rules import JST
@@ -81,10 +80,6 @@ def output() -> LearningPolicyOutput:
                 policy_priority=(
                     Importance.HIGH
                 ),
-                normal_sessions_per_week=4,
-                normal_minutes=30,
-                minimum_sessions_per_week=2,
-                minimum_minutes=15,
             )
         ]
     )
@@ -105,13 +100,6 @@ def test_generator_uses_responses_parse():
             target()
         ],
         goals=[],
-        available_times=[
-            AvailableTime(
-                weekday=0,
-                start_minute_of_day=1080,
-                end_minute_of_day=1200,
-            )
-        ],
         reference_time=datetime(
             2026,
             10,
@@ -163,13 +151,6 @@ def test_generator_input_contains_source_data():
             target()
         ],
         goals=[],
-        available_times=[
-            AvailableTime(
-                weekday=0,
-                start_minute_of_day=1080,
-                end_minute_of_day=1200,
-            )
-        ],
         reference_time=datetime(
             2026,
             10,
@@ -204,12 +185,8 @@ def test_generator_input_contains_source_data():
         == "英作文"
     )
 
-    assert (
-        payload[
-            "weekly_available_minutes"
-        ]
-        == 120
-    )
+    assert "weekly_available_minutes" not in payload
+    assert "weekly_available_times" not in payload
 
 
 def test_generator_instructions_protect_source_data():
@@ -225,6 +202,10 @@ def test_generator_instructions_protect_source_data():
 
     assert (
         "exact dates or clock times"
+        in LEARNING_POLICY_INSTRUCTIONS
+    )
+    assert (
+        "Do not assign learning frequency"
         in LEARNING_POLICY_INSTRUCTIONS
     )
 
@@ -251,7 +232,6 @@ def test_generator_rejects_missing_parsed_output():
                 target()
             ],
             goals=[],
-            available_times=[],
             reference_time=datetime(
                 2026,
                 10,
@@ -280,7 +260,6 @@ def test_generator_rejects_empty_targets():
         generator.generate(
             study_targets=[],
             goals=[],
-            available_times=[],
             reference_time=datetime(
                 2026,
                 10,

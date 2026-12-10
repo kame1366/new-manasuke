@@ -24,9 +24,8 @@ from planning.optional_allocation import (
     PlanningAIContext,
 )
 
-
 PLANNING_PROMPT_VERSION = (
-    "planning-generator-v2-context"
+    "planning-generator-v3-dynamic-allocation"
 )
 
 
@@ -69,7 +68,8 @@ Rules:
 9. Prefer BEST_EFFORT Goal contribution where relevant,
    but do not assume every remaining minute must be allocated.
 
-10. normal learning targets are soft targets, not Hard constraints.
+10. Daily learning allocation is a soft objective, not a Hard constraint.
+    No user-provided weekly frequency or duration is an allocation limit.
 
 11. daily_remaining_capacity is reference information only.
     Do not treat each daily value as a guaranteed hard allocation.
@@ -285,9 +285,13 @@ class PlanningGenerator:
                 bound.study_target_id
             ]
 
-            policy = policies_by_target[
+            policy = policies_by_target.get(
                 bound.study_target_id
-            ]
+            )
+            if policy is None:
+                policy = LearningPolicy.default_for_target(
+                    target
+                )
 
             optional_bounds.append(
                 {
@@ -315,17 +319,6 @@ class PlanningGenerator:
                         policy
                         .policy_priority
                         .value
-                    ),
-                    "normal_sessions_per_week": (
-                        policy
-                        .normal_sessions_per_week
-                    ),
-                    "normal_minutes": (
-                        policy.normal_minutes
-                    ),
-                    "normal_target_minutes": (
-                        bound
-                        .normal_target_minutes
                     ),
                     "mandatory_scheduled_minutes": (
                         bound
