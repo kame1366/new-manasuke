@@ -64,7 +64,7 @@ def user_message_for_exception(
     ):
         return (
             "この予定にはすでに実績があります。"
-            "修正機能を利用してください。"
+            "学習結果の記録は1回のみです。"
         )
 
     if isinstance(

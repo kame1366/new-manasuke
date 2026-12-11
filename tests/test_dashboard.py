@@ -1,7 +1,7 @@
 import sqlite3
-from datetime import timedelta
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import streamlit as st
@@ -197,7 +197,7 @@ def test_today_summary_renders_four_metrics(
     ]
 
 
-def test_material_result_form_handles_single_position_range(
+def test_material_result_card_is_hidden_after_recording(
     monkeypatch,
     tmp_path,
 ):
@@ -234,7 +234,11 @@ def test_material_result_form_handles_single_position_range(
     _insert_active_plan(db_path, participant_id)
 
     now = now_jst()
-    start_at = now - timedelta(minutes=15)
+    start_at = now.replace(
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
     end_at = start_at + timedelta(minutes=30)
     with sqlite3.connect(db_path) as connection:
         plan_id = connection.execute(
@@ -291,6 +295,29 @@ def test_material_result_form_handles_single_position_range(
         "完了",
         "やらなかった",
     ]
+    assert any(
+        element.value
+        == "一度記録するとカードは非表示になり、記録を修正できません。"
+        for element in app.caption
+    )
+
+    app.radio[0].set_value("完了")
+    next(
+        button
+        for button in app.button
+        if button.label == "実績を保存"
+    ).click().run()
+
+    assert not app.exception
+    assert not app.radio
+    assert not any(
+        button.label == "記録を修正する"
+        for button in app.button
+    )
+    assert any(
+        element.value == "今日の学習予定はすべて記録済みです。"
+        for element in app.success
+    )
 
 
 @pytest.mark.parametrize(
@@ -335,6 +362,58 @@ def test_page_titles_have_no_intro_caption(
     assert intro_caption not in {
         element.value for element in app.caption
     }
+
+
+def test_study_target_creation_uses_latest_planning_version(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        st,
+        "page_link",
+        Mock(),
+    )
+    db_path = tmp_path / "study-target-version.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / "01_learning_settings.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    assert not app.exception
+    version_key = f"study_target_create_{participant_id}_version"
+    assert app.session_state[version_key] == 0
+
+    # Simulate another page changing planning data while this page is inactive.
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            UPDATE participants
+            SET planning_data_version = planning_data_version + 1
+            WHERE id = ?
+            """,
+            (participant_id,),
+        )
+
+    prefix = f"study_target_create_{participant_id}_0"
+    app.text_input(key=f"{prefix}_title").set_value("英作文練習").run()
+    app.button(key=f"{prefix}_submit").click().run()
+
+    assert not app.exception
+    assert any(
+        target.title == "英作文練習"
+        for target in StudyTargetRepository(db_path).list_by_participant(
+            participant_id
+        )
+    )
 
 
 def test_weekly_availability_editor_can_add_a_time_slot(

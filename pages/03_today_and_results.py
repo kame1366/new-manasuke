@@ -87,11 +87,6 @@ STATUS_LABELS = {
     "やらなかった":
         StudyResultStatus.NOT_DONE,
 }
-RESULT_STATUS_LABELS = {
-    StudyResultStatus.COMPLETED: "完了",
-    StudyResultStatus.PARTIAL: "途中まで",
-    StudyResultStatus.NOT_DONE: "やらなかった",
-}
 result_flash_key = f"study-result-flash-{participant_id}"
 result_flash = st.session_state.pop(result_flash_key, None)
 if result_flash:
@@ -128,8 +123,6 @@ def get_existing_result(
 def show_material_form(
     *,
     item,
-    target,
-    existing,
 ) -> None:
     form_key = (
         f"material-result-{item.id}"
@@ -155,30 +148,10 @@ def show_material_form(
                 or can_mark_partial
             )
         )
-        default_index = None
-
-        if existing is not None:
-            existing_label = next(
-                (
-                    label
-                    for label, option_status
-                    in STATUS_LABELS.items()
-                    if option_status
-                    == existing.status
-                ),
-                None,
-            )
-            if existing_label in status_options:
-                default_index = (
-                    status_options.index(
-                        existing_label
-                    )
-                )
-
         label = st.radio(
             "結果",
             options=status_options,
-            index=default_index,
+            index=None,
             horizontal=True,
             key=(
                 f"material-status-"
@@ -208,21 +181,6 @@ def show_material_form(
                     item.range_end - 1
                 )
 
-                default_value = (
-                    item.range_start
-                )
-
-                if (
-                    existing is not None
-                    and existing
-                    .actual_end_position
-                    is not None
-                ):
-                    default_value = (
-                        existing
-                        .actual_end_position
-                    )
-
                 actual_end_position = (
                     st.number_input(
                         "最後に完了した位置",
@@ -232,15 +190,7 @@ def show_material_form(
                         max_value=(
                             max_partial
                         ),
-                        value=(
-                            min(
-                                max(
-                                    default_value,
-                                    item.range_start,
-                                ),
-                                max_partial,
-                            )
-                        ),
+                        value=item.range_start,
                         step=1,
                         key=(
                             "material-partial-"
@@ -253,39 +203,11 @@ def show_material_form(
             status
             == StudyResultStatus.COMPLETED
         ):
-            default_completed = (
-                item.range_end
-                if (
-                    item.range_end
-                    is not None
-                )
-                else 1
-            )
-
-            if (
-                existing is not None
-                and existing
-                .actual_end_position
-                is not None
-            ):
-                default_completed = (
-                    existing
-                    .actual_end_position
-                )
+            default_completed = item.range_end or 1
 
             advanced = st.checkbox(
                 "予定より先まで進んだ",
-                value=(
-                    existing is not None
-                    and item.range_end
-                    is not None
-                    and existing
-                    .actual_end_position
-                    is not None
-                    and existing
-                    .actual_end_position
-                    > item.range_end
-                ),
+                value=False,
                 key=(
                     "material-advanced-"
                     f"{item.id}"
@@ -315,17 +237,14 @@ def show_material_form(
                     )
                 )
 
-        button_label = (
-            "実績を修正"
-            if existing is not None
-            else "実績を保存"
+        st.caption(
+            "一度記録するとカードは非表示になり、"
+            "記録を修正できません。"
         )
-
         submitted = (
             st.form_submit_button(
-                button_label,
+                "実績を保存",
                 type="primary",
-                # disabled=status is None,
             )
         )
 
@@ -333,55 +252,18 @@ def show_material_form(
         return
 
     try:
-        if existing is None:
-            result_service.record(
-                participant_id=(
-                    participant_id
-                ),
-                plan_item_id=(
-                    item.id
-                ),
-                status=status,
-                actual_end_position=(
-                    int(
-                        actual_end_position
-                    )
-                    if (
-                        actual_end_position
-                        is not None
-                    )
-                    else None
-                ),
-                now=now_jst(),
-            )
-
-        else:
-            result_service.correct(
-                participant_id=(
-                    participant_id
-                ),
-                plan_item_id=(
-                    item.id
-                ),
-                status=status,
-                actual_end_position=(
-                    int(
-                        actual_end_position
-                    )
-                    if (
-                        actual_end_position
-                        is not None
-                    )
-                    else None
-                ),
-                now=now_jst(),
-            )
-
-        st.session_state[result_flash_key] = (
-            "学習結果を記録しました。"
-            if existing is None
-            else "学習結果を修正しました。"
+        result_service.record(
+            participant_id=participant_id,
+            plan_item_id=item.id,
+            status=status,
+            actual_end_position=(
+                int(actual_end_position)
+                if actual_end_position is not None
+                else None
+            ),
+            now=now_jst(),
         )
+        st.session_state[result_flash_key] = "学習結果を記録しました。"
         st.rerun()
 
     except Exception as exc:
@@ -396,8 +278,6 @@ def show_material_form(
 def show_theme_form(
     *,
     item,
-    target,
-    existing,
 ) -> None:
     form_key = (
         f"theme-result-{item.id}"
@@ -407,30 +287,10 @@ def show_theme_form(
         form_key,
         border=False,
     ):
-        default_index = None
-
-        if existing is not None:
-            if (
-                existing.status
-                == StudyResultStatus
-                .COMPLETED
-            ):
-                default_index = 0
-
-            elif (
-                existing.status
-                == StudyResultStatus
-                .PARTIAL
-            ):
-                default_index = 1
-
-            else:
-                default_index = 2
-
         label = st.radio(
             "結果",
             options=tuple(STATUS_LABELS.keys()),
-            index=default_index,
+            index=None,
             horizontal=True,
             key=(
                 f"theme-status-{item.id}"
@@ -442,25 +302,12 @@ def show_theme_form(
         else:
             status = STATUS_LABELS[label]
 
-        actual_minutes_default = (
-            item.planned_minutes
-        )
-
-        if (
-            existing is not None
-            and existing.actual_minutes
-            is not None
-        ):
-            actual_minutes_default = (
-                existing.actual_minutes
-            )
-
         actual_minutes = (
             st.number_input(
                 "実際に取り組んだ時間（分）",
                 min_value=0,
                 value=int(
-                    actual_minutes_default
+                    item.planned_minutes
                 ),
                 step=5,
                 key=(
@@ -476,26 +323,12 @@ def show_theme_form(
             "長く感じた",
         )
 
-        feeling_index = 0
-
-        if (
-            existing is not None
-            and existing.time_feeling
-            in feeling_options
-        ):
-            feeling_index = (
-                feeling_options.index(
-                    existing.time_feeling
-                )
-            )
-
         time_feeling = (
             st.selectbox(
                 "時間の感覚",
                 options=(
                     feeling_options
                 ),
-                index=feeling_index,
                 key=(
                     "theme-feeling-"
                     f"{item.id}"
@@ -505,32 +338,21 @@ def show_theme_form(
 
         memo = st.text_area(
             "メモ（任意）",
-            value=(
-                existing.memo
-                if (
-                    existing is not None
-                    and existing.memo
-                    is not None
-                )
-                else ""
-            ),
+            value="",
             key=(
                 "theme-memo-"
                 f"{item.id}"
             ),
         )
 
-        button_label = (
-            "実績を修正"
-            if existing is not None
-            else "実績を保存"
+        st.caption(
+            "一度記録するとカードは非表示になり、"
+            "記録を修正できません。"
         )
-
         submitted = (
             st.form_submit_button(
-                button_label,
+                "実績を保存",
                 type="primary",
-                # disabled=status is None,
             )
         )
 
@@ -571,21 +393,8 @@ def show_theme_form(
                 now_jst(),
         }
 
-        if existing is None:
-            result_service.record(
-                **kwargs
-            )
-
-        else:
-            result_service.correct(
-                **kwargs
-            )
-
-        st.session_state[result_flash_key] = (
-            "学習結果を記録しました。"
-            if existing is None
-            else "学習結果を修正しました。"
-        )
+        result_service.record(**kwargs)
+        st.session_state[result_flash_key] = "学習結果を記録しました。"
         st.rerun()
 
     except Exception as exc:
@@ -728,6 +537,8 @@ if active_today_items:
 if not active_today_items:
     st.info("今日の学習予定はありません。")
     st.page_link("pages/02_plan.py", label="7日間の学習計画を見る")
+elif recorded_count == len(active_today_items):
+    st.success("今日の学習予定はすべて記録済みです。")
 
 if cancelled_today_items:
     st.caption(
@@ -737,6 +548,12 @@ if cancelled_today_items:
 
 
 for item in today_items:
+    if (
+        not item.is_cancelled
+        and today_results[item.id] is not None
+    ):
+        continue
+
     target = targets_by_id.get(
         item.study_target_id
     )
@@ -773,36 +590,11 @@ for item in today_items:
 
             continue
 
-        existing = today_results[item.id]
-
-        if existing is None:
-            st.caption("記録：未記録")
-
-        else:
-            st.caption(
-                f"記録：{RESULT_STATUS_LABELS[existing.status]}"
+        if target.kind == StudyTargetKind.MATERIAL:
+            show_material_form(
+                item=item,
             )
-
-        open_key = f"study-result-open-{item.id}"
-        is_open = st.session_state.get(open_key, existing is None)
-        if existing is not None and st.button(
-            "記録を修正する",
-            key=f"{open_key}-toggle",
-            use_container_width=True,
-        ):
-            is_open = not is_open
-            st.session_state[open_key] = is_open
-            st.rerun()
-        if is_open:
-            if target.kind == StudyTargetKind.MATERIAL:
-                show_material_form(
-                    item=item,
-                    target=target,
-                    existing=existing,
-                )
-            elif target.kind == StudyTargetKind.THEME:
-                show_theme_form(
-                    item=item,
-                    target=target,
-                    existing=existing,
-                )
+        elif target.kind == StudyTargetKind.THEME:
+            show_theme_form(
+                item=item,
+            )

@@ -603,13 +603,19 @@ with tab_targets:
                     policy_priority=priority,
                 )
 
+                current_version = ParticipantRepository(
+                    db_path
+                ).get_planning_data_version(participant_id)
+                if current_version is None:
+                    raise RuntimeError(
+                        "参加者情報が見つかりません。"
+                    )
+
                 new_id = (
                     target_settings_service.create_with_policy(
                         target=target,
                         policy=policy,
-                        expected_version=st.session_state[
-                            version_key
-                        ],
+                        expected_version=current_version,
                     )
                 )
 
