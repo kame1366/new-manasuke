@@ -2,7 +2,6 @@
 import ast
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,10 +23,24 @@ def test_plan_generation_invoked_only_inside_helper():
 
 def test_settings_are_grouped_into_tabs():
     source = (ROOT / "pages" / "01_learning_settings.py").read_text(encoding="utf-8")
-    assert "tab_targets, tab_goals, tab_time, tab_archive = st.tabs(" in source
-    for section in ("with tab_targets:", "with tab_goals:",
-                    "with tab_time:", "with tab_archive:"):
+    assert "tab_targets, tab_time, tab_archive = st.tabs(" in source
+    assert '"goals": "目標"' not in source
+    assert "達成期限を設定する" in source
+    for section in ("with tab_targets:", "with tab_time:", "with tab_archive:"):
         assert section in source
+
+
+def test_learning_target_form_has_no_per_target_time_policy_fields():
+    source = (ROOT / "pages" / "01_learning_settings.py").read_text(encoding="utf-8")
+    assert "普段の学習時間（分/回）" not in source
+    assert "最低学習時間（分/回）" not in source
+    assert "学習頻度（回/週）" not in source
+
+
+def test_reflection_form_omits_record_toggle_and_placeholder_choice():
+    source = (ROOT / "pages" / "03_today_and_results.py").read_text(encoding="utf-8")
+    assert "学習結果を記録する" not in source
+    assert "選択してください" not in source
 
 
 def test_goal_decision_list_excludes_archived_goals():

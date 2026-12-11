@@ -136,33 +136,48 @@ def show_material_form(
     )
 
     with st.form(
-        form_key
+        form_key,
+        border=False,
     ):
-        default_index = 0
+        can_mark_partial = (
+            item.range_start is not None
+            and item.range_end is not None
+            and item.range_start
+            < item.range_end
+        )
+        status_options = tuple(
+            label
+            for label, option_status
+            in STATUS_LABELS.items()
+            if (
+                option_status
+                != StudyResultStatus.PARTIAL
+                or can_mark_partial
+            )
+        )
+        default_index = None
 
         if existing is not None:
-            if (
-                existing.status
-                == StudyResultStatus
-                .COMPLETED
-            ):
-                default_index = 0
-
-            elif (
-                existing.status
-                == StudyResultStatus
-                .PARTIAL
-            ):
-                default_index = 1
-
-            else:
-                default_index = 2
+            existing_label = next(
+                (
+                    label
+                    for label, option_status
+                    in STATUS_LABELS.items()
+                    if option_status
+                    == existing.status
+                ),
+                None,
+            )
+            if existing_label in status_options:
+                default_index = (
+                    status_options.index(
+                        existing_label
+                    )
+                )
 
         label = st.radio(
             "結果",
-            options=tuple(
-                STATUS_LABELS.keys()
-            ),
+            options=status_options,
             index=default_index,
             horizontal=True,
             key=(
@@ -171,11 +186,10 @@ def show_material_form(
             ),
         )
 
-        status = (
-            STATUS_LABELS[
-                label
-            ]
-        )
+        if label is None:
+            status = None
+        else:
+            status = STATUS_LABELS[label]
 
         actual_end_position = None
 
@@ -183,13 +197,10 @@ def show_material_form(
             status
             == StudyResultStatus.PARTIAL
         ):
-            if (
-                item.range_start is None
-                or item.range_end is None
-            ):
+            if not can_mark_partial:
                 st.error(
-                    "この予定には教材範囲が"
-                    "設定されていません。"
+                    "この教材範囲では"
+                    "「途中まで」を記録できません。"
                 )
 
             else:
@@ -314,6 +325,7 @@ def show_material_form(
             st.form_submit_button(
                 button_label,
                 type="primary",
+                # disabled=status is None,
             )
         )
 
@@ -392,9 +404,10 @@ def show_theme_form(
     )
 
     with st.form(
-        form_key
+        form_key,
+        border=False,
     ):
-        default_index = 0
+        default_index = None
 
         if existing is not None:
             if (
@@ -416,9 +429,7 @@ def show_theme_form(
 
         label = st.radio(
             "結果",
-            options=tuple(
-                STATUS_LABELS.keys()
-            ),
+            options=tuple(STATUS_LABELS.keys()),
             index=default_index,
             horizontal=True,
             key=(
@@ -426,11 +437,10 @@ def show_theme_form(
             ),
         )
 
-        status = (
-            STATUS_LABELS[
-                label
-            ]
-        )
+        if label is None:
+            status = None
+        else:
+            status = STATUS_LABELS[label]
 
         actual_minutes_default = (
             item.planned_minutes
@@ -461,7 +471,6 @@ def show_theme_form(
         )
 
         feeling_options = (
-            "",
             "短く感じた",
             "ちょうどよかった",
             "長く感じた",
@@ -521,6 +530,7 @@ def show_theme_form(
             st.form_submit_button(
                 button_label,
                 type="primary",
+                # disabled=status is None,
             )
         )
 
@@ -773,15 +783,17 @@ for item in today_items:
                 f"記録：{RESULT_STATUS_LABELS[existing.status]}"
             )
 
-        form_label = (
-            "記録を修正する"
-            if existing is not None
-            else "学習結果を記録する"
-        )
-        with st.expander(
-            form_label,
-            expanded=existing is None,
+        open_key = f"study-result-open-{item.id}"
+        is_open = st.session_state.get(open_key, existing is None)
+        if existing is not None and st.button(
+            "記録を修正する",
+            key=f"{open_key}-toggle",
+            use_container_width=True,
         ):
+            is_open = not is_open
+            st.session_state[open_key] = is_open
+            st.rerun()
+        if is_open:
             if target.kind == StudyTargetKind.MATERIAL:
                 show_material_form(
                     item=item,

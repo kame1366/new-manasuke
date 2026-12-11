@@ -56,11 +56,6 @@ class WorkSegment:
                 "WorkSegment estimated_minutes must be positive"
             )
 
-        if not self.required_by_goal_ids:
-            raise DomainValidationError(
-                "WorkSegment must be required by at least one Goal"
-            )
-
         required_set = set(
             self.required_by_goal_ids
         )
@@ -231,9 +226,6 @@ class WorkSegmentBuilder:
                 [],
             )
 
-            if not target_goals:
-                continue
-
             if target.kind == StudyTargetKind.MATERIAL:
                 segments.extend(
                     self._build_material_segments(
@@ -393,6 +385,30 @@ class WorkSegmentBuilder:
             positions
         ):
             return []
+
+        if not goals:
+            range_start = positions[current_index]
+            range_end = positions[-1]
+            unit_count = range_end - range_start + 1
+            estimate = (
+                float(unit_count)
+                * float(
+                    target.estimated_minutes_per_unit
+                )
+            )
+            if estimate <= 0:
+                return []
+            return [
+                WorkSegment(
+                    study_target_id=target.id,
+                    kind=StudyTargetKind.MATERIAL,
+                    estimated_minutes=estimate,
+                    required_by_goal_ids=(),
+                    direct_goal_ids=(),
+                    range_start=range_start,
+                    range_end=range_end,
+                )
+            ]
 
         required_by: list[
             set[int]
@@ -685,6 +701,21 @@ class WorkSegmentBuilder:
         goals: Sequence[Goal],
         completed_minutes: int,
     ) -> list[WorkSegment]:
+        if not goals:
+            start = max(completed_minutes, 0)
+            end = start + 30
+            return [
+                WorkSegment(
+                    study_target_id=target.id,
+                    kind=StudyTargetKind.THEME,
+                    theme_minute_start=start,
+                    theme_minute_end=end,
+                    estimated_minutes=30.0,
+                    required_by_goal_ids=(),
+                    direct_goal_ids=(),
+                )
+            ]
+
         quantified_goals: list[
             Goal
         ] = []

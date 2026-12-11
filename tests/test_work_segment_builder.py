@@ -127,6 +127,34 @@ def theme_goal(
     )
 
 
+def test_goalless_material_target_still_creates_work_segment():
+    builder = WorkSegmentBuilder()
+    segments = builder.build(
+        study_targets=[material_target(next_position=20)],
+        goals=[],
+    )
+
+    assert len(segments) == 1
+    assert segments[0].study_target_id == 1
+    assert segments[0].range_start == 20
+    assert segments[0].range_end == 100
+    assert segments[0].required_by_goal_ids == ()
+
+
+def test_goalless_theme_target_still_creates_work_segment():
+    builder = WorkSegmentBuilder()
+    segments = builder.build(
+        study_targets=[theme_target()],
+        goals=[],
+        theme_completed_minutes_by_target={2: 10},
+    )
+
+    assert len(segments) == 1
+    assert segments[0].study_target_id == 2
+    assert segments[0].theme_minute_start == 10
+    assert segments[0].theme_minute_end == 40
+
+
 def test_material_goal_creates_prerequisite_and_direct_segments():
     builder = WorkSegmentBuilder()
 

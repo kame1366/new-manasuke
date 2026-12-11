@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from domain.enums import (
     AttemptStage,
@@ -51,6 +51,7 @@ class StudyTarget:
     ranges: list[StudyTargetRange] = field(default_factory=list)
 
     archived_at: datetime | None = None
+    deadline_date: date | None = None
 
     def __post_init__(self):
         if not self.title.strip():

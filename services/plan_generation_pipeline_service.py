@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
@@ -1035,6 +1036,42 @@ class PlanGenerationPipelineService:
                     .effective_from
                 ),
             )
+        )
+
+        policy_chunks = (
+            self
+            ._build_learning_policy_minimum_chunks(
+                study_targets=(
+                    prepared
+                    .source
+                    .study_targets
+                ),
+                learning_policies=(
+                    prepared
+                    .source
+                    .learning_policies
+                ),
+                theme_completed_minutes_by_target=(
+                    prepared
+                    .source
+                    .theme_completed_minutes_by_target
+                ),
+                effective_from=(
+                    prepared
+                    .effective_from
+                ),
+                horizon_end=(
+                    prepared
+                    .horizon_end
+                ),
+                existing_mandatory_chunks=(
+                    mandatory_chunks
+                ),
+            )
+        )
+        mandatory_chunks = (
+            tuple(mandatory_chunks)
+            + tuple(policy_chunks)
         )
 
         # reserved USER_MODIFIEDと
@@ -3203,6 +3240,156 @@ class PlanGenerationPipelineService:
         return "\n".join(
             lines
         )
+
+    def _build_learning_policy_minimum_chunks(
+        self,
+        *,
+        study_targets: Sequence[StudyTarget],
+        learning_policies: Sequence[LearningPolicy],
+        theme_completed_minutes_by_target: Mapping[int, int],
+        effective_from: datetime,
+        horizon_end: datetime,
+        existing_mandatory_chunks: Sequence[WorkChunk],
+    ) -> list[WorkChunk]:
+        """LearningPolicyの最低条件をPython側のHard workとして構築する。"""
+        ensure_aware(effective_from)
+        ensure_aware(horizon_end)
+
+        policies_by_target = {
+            policy.study_target_id: policy
+            for policy in learning_policies
+        }
+
+        existing_material_ends: dict[int, int] = {}
+        existing_theme_ends: dict[int, int] = {}
+        for chunk in existing_mandatory_chunks:
+            if chunk.kind == StudyTargetKind.MATERIAL:
+                if chunk.range_end is not None:
+                    existing_material_ends[chunk.study_target_id] = max(
+                        existing_material_ends.get(chunk.study_target_id, 0),
+                        chunk.range_end,
+                    )
+            elif (
+                chunk.kind == StudyTargetKind.THEME
+                and chunk.theme_minute_end is not None
+            ):
+                existing_theme_ends[chunk.study_target_id] = max(
+                    existing_theme_ends.get(chunk.study_target_id, 0),
+                    chunk.theme_minute_end,
+                )
+
+        result: list[WorkChunk] = []
+        for target in sorted(study_targets, key=lambda item: item.id):
+            policy = policies_by_target.get(target.id)
+            if policy is None:
+                continue
+            if policy.minimum_sessions_per_week <= 0 or policy.minimum_minutes <= 0:
+                continue
+
+            session_count = min(7, policy.minimum_sessions_per_week)
+            session_minutes = max(
+                10,
+                ((policy.minimum_minutes + 4) // 5) * 5,
+            )
+            total_minutes = session_count * session_minutes
+
+            if target.kind == StudyTargetKind.MATERIAL:
+                estimate = target.estimated_minutes_per_unit
+                if target.next_position is None or target.ranges is None or estimate is None or estimate <= 0:
+                    continue
+
+                path: list[int] = []
+                for target_range in sorted(target.ranges, key=lambda item: item.sequence_no):
+                    path.extend(range(
+                        target_range.start_position,
+                        target_range.end_position + 1,
+                    ))
+                try:
+                    cursor = path.index(target.next_position)
+                except ValueError:
+                    continue
+
+                remaining = path[cursor:]
+                existing_end = existing_material_ends.get(target.id)
+                if existing_end is not None:
+                    remaining = [
+                        position
+                        for position in remaining
+                        if position > existing_end
+                    ]
+
+                if not remaining:
+                    continue
+
+                units_used = 0
+                for session_index in range(session_count):
+                    remaining_minutes = total_minutes - session_index * session_minutes
+                    if remaining_minutes <= 0:
+                        break
+                    unit_count = max(
+                        1,
+                        math.ceil(
+                            session_minutes
+                            / float(estimate)
+                        ),
+                    )
+                    unit_count = max(1, unit_count)
+                    if units_used + unit_count > len(remaining):
+                        unit_count = len(remaining) - units_used
+                    if unit_count <= 0:
+                        break
+
+                    range_start = remaining[units_used]
+                    range_end = remaining[units_used + unit_count - 1]
+                    actual_estimate = unit_count * float(estimate)
+                    actual_duration = max(
+                        10,
+                        ((int(actual_estimate) + 4) // 5) * 5,
+                    )
+                    actual_duration = max(actual_duration, session_minutes)
+
+                    result.append(
+                        WorkChunk(
+                            chunk_id=f"{target.id}:POLICY:{session_index + 1}",
+                            study_target_id=target.id,
+                            kind=StudyTargetKind.MATERIAL,
+                            estimated_minutes=float(actual_estimate),
+                            scheduled_duration_minutes=actual_duration,
+                            sequence_no=1000 + session_index,
+                            mandatory=True,
+                            required_by_goal_ids=(),
+                            not_before=effective_from,
+                            must_finish_before=horizon_end,
+                            range_start=range_start,
+                            range_end=range_end,
+                        )
+                    )
+                    units_used += unit_count
+
+            elif target.kind == StudyTargetKind.THEME:
+                start = theme_completed_minutes_by_target.get(target.id, 0)
+                start = max(start, existing_theme_ends.get(target.id, 0))
+                for session_index in range(session_count):
+                    end = start + session_minutes
+                    result.append(
+                        WorkChunk(
+                            chunk_id=f"{target.id}:POLICY:{session_index + 1}",
+                            study_target_id=target.id,
+                            kind=StudyTargetKind.THEME,
+                            estimated_minutes=float(session_minutes),
+                            scheduled_duration_minutes=session_minutes,
+                            sequence_no=1000 + session_index,
+                            mandatory=True,
+                            required_by_goal_ids=(),
+                            not_before=effective_from,
+                            must_finish_before=horizon_end,
+                            theme_minute_start=start,
+                            theme_minute_end=end,
+                        )
+                    )
+                    start = end
+
+        return result
 
     def _schedule_mandatory_with_repair(
         self,

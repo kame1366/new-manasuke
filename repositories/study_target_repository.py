@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
-from pathlib import Path
 import sqlite3
+from datetime import date, datetime
+from pathlib import Path
 
 from db.connection import connect, transaction
 from domain.enums import StudyTargetKind, UnitType
@@ -80,10 +80,11 @@ class StudyTargetRepository:
                 next_position,
                 estimated_minutes_per_unit,
                 note,
+                deadline_date,
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 participant_id,
@@ -97,6 +98,11 @@ class StudyTargetRepository:
                 target.next_position,
                 target.estimated_minutes_per_unit,
                 target.note,
+                (
+                    target.deadline_date.isoformat()
+                    if target.deadline_date is not None
+                    else None
+                ),
                 now_text,
                 now_text,
             ),
@@ -154,6 +160,7 @@ class StudyTargetRepository:
                     next_position,
                     estimated_minutes_per_unit,
                     note,
+                    deadline_date,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -202,6 +209,7 @@ class StudyTargetRepository:
                     next_position,
                     estimated_minutes_per_unit,
                     note,
+                    deadline_date,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -310,6 +318,11 @@ class StudyTargetRepository:
                 else None
             ),
             note=row["note"],
+            deadline_date=(
+                date.fromisoformat(row["deadline_date"])
+                if row["deadline_date"] is not None
+                else None
+            ),
             ranges=ranges,
             archived_at=(
                 from_db_utc(row["archived_at"])

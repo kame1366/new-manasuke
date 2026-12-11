@@ -40,7 +40,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 6]
+    assert applied == [1, 2, 3, 6, 7]
 
     connection = connect(
         db_path
@@ -93,7 +93,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 6]
+    assert first == [1, 2, 3, 6, 7]
     assert second == []
 
     connection = connect(
@@ -108,7 +108,7 @@ def test_migrations_are_idempotent(
             """
         ).fetchone()[0]
 
-        assert count == 4
+        assert count == 5
 
     finally:
         connection.close()
@@ -157,7 +157,7 @@ def test_account_migration_preserves_existing_participant_data(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [6]
+    assert run_migrations(db_path) == [6, 7]
 
     connection = connect(db_path)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from db.connection import transaction
@@ -183,6 +183,7 @@ class StudyTargetSettingsService:
         study_target_id: int,
         title: str,
         note: str | None,
+        deadline_date: date | None,
         estimated_minutes_per_unit: float | None,
         policy: LearningPolicy,
         expected_version: int,
@@ -275,6 +276,7 @@ class StudyTargetSettingsService:
                 UPDATE study_targets
                 SET title = ?,
                     note = ?,
+                    deadline_date = ?,
                     estimated_minutes_per_unit = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -283,6 +285,11 @@ class StudyTargetSettingsService:
                 (
                     normalized_title,
                     normalized_note,
+                    (
+                        deadline_date.isoformat()
+                        if deadline_date is not None
+                        else None
+                    ),
                     estimate,
                     now_text,
                     study_target_id,

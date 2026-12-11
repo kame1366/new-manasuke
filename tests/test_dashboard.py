@@ -7,9 +7,20 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from domain.models import AvailableTime, ExtraAvailableTime
+from domain.enums import (
+    PlanItemOrigin,
+    StudyTargetKind,
+    UnitType,
+)
+from domain.models import (
+    AvailableTime,
+    ExtraAvailableTime,
+    StudyTarget,
+    StudyTargetRange,
+)
 from domain.time_rules import JST, now_jst, to_db_utc
 from repositories.participant_repository import ParticipantRepository
+from repositories.study_target_repository import StudyTargetRepository
 from scripts.migrate import run_migrations
 from ui.readiness import has_available_time
 from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
@@ -183,6 +194,102 @@ def test_today_summary_renders_four_metrics(
         "0分",
         "0件",
         "0件",
+    ]
+
+
+def test_material_result_form_handles_single_position_range(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        st,
+        "page_link",
+        lambda *args, **kwargs: None,
+    )
+    db_path = tmp_path / "single-position-range.db"
+    run_migrations(db_path)
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(
+        participant_id,
+        now_jst(),
+    )
+    target_id = StudyTargetRepository(db_path).create(
+        StudyTarget(
+            id=0,
+            participant_id=participant_id,
+            kind=StudyTargetKind.MATERIAL,
+            title="数学",
+            unit_type=UnitType.PAGE,
+            next_position=4,
+            estimated_minutes_per_unit=5.0,
+            ranges=[
+                StudyTargetRange(
+                    sequence_no=0,
+                    start_position=4,
+                    end_position=10,
+                )
+            ],
+        )
+    )
+    _insert_active_plan(db_path, participant_id)
+
+    now = now_jst()
+    start_at = now - timedelta(minutes=15)
+    end_at = start_at + timedelta(minutes=30)
+    with sqlite3.connect(db_path) as connection:
+        plan_id = connection.execute(
+            """
+            SELECT id
+            FROM plans
+            WHERE participant_id = ?
+            """,
+            (participant_id,),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            INSERT INTO plan_items (
+                plan_id,
+                study_target_id,
+                start_at,
+                end_at,
+                origin,
+                is_cancelled,
+                cancelled_at,
+                carried_from_plan_item_id,
+                planned_minutes,
+                range_start,
+                range_end,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?)
+            """,
+            (
+                plan_id,
+                target_id,
+                to_db_utc(start_at),
+                to_db_utc(end_at),
+                PlanItemOrigin.SYSTEM_GENERATED.value,
+                30,
+                4,
+                4,
+                to_db_utc(now),
+            ),
+        )
+
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / "03_today_and_results.py"
+    ).run()
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    assert not app.exception
+    assert app.radio[0].options == [
+        "完了",
+        "やらなかった",
     ]
 
 
