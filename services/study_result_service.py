@@ -200,6 +200,7 @@ class StudyResultService:
                     source_planning_data_version=(
                         current_version
                     ),
+                    exclude_plan_item_id=plan_item.id,
                 )
             )
 

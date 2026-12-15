@@ -10,6 +10,7 @@ from domain.enums import (
     AttemptStage,
     GoalMode,
     PlanItemOrigin,
+    PlanningTimeMode,
     PlanOperationType,
 )
 from domain.time_rules import now_jst, to_jst
@@ -29,11 +30,13 @@ from services.plan_generation_application_service import (
 from services.plan_version_status_service import (
     PlanVersionStatusService,
 )
+from ui.chat import render_chat, select_chat_task
 from ui.formatters import (
     format_datetime,
     format_plan_items_work,
     format_time,
     group_adjacent_plan_items,
+    scheduled_remainder_sources,
 )
 from ui.messages import (
     user_message_for_exception,
@@ -55,7 +58,7 @@ def navigate_to_settings(section: str) -> None:
     st.switch_page("pages/01_learning_settings.py")
 
 
-def request_plan_generation(operation_type):
+def request_plan_generation(operation_type: PlanOperationType) -> None:
     try:
         with st.spinner(
             "学習計画を作っています..."
@@ -88,10 +91,32 @@ def request_plan_generation(operation_type):
         )
 
 
+def render_clear_plan() -> None:
+    with st.popover("計画をクリア", icon=":material/delete_sweep:"):
+        st.write("現在の計画と適用予定の計画をクリアします。保存済みの学習実績と学習設定は残ります。")
+        if active_attempt is not None:
+            st.caption("進行中の計画作成も中止します。")
+        if not st.button("クリアを実行", key="clear-study-plans", type="primary"):
+            return
+        try:
+            cleared = plan_repository.clear_plans(participant_id=participant_id, now=now_jst())
+        except sqlite3.Error:
+            logger.exception("Failed to clear study plans")
+            st.error("学習計画をクリアできませんでした。時間をおいてもう一度お試しください。")
+            return
+        st.session_state[f"plan-generation-flash-{participant_id}"] = (
+            "学習計画をクリアしました。"
+            if cleared
+            else "クリアできる学習計画はありません。"
+        )
+        st.rerun()
+
+
 st.set_page_config(
     page_title="学習計画 | Manasuke",
     page_icon="📅",
     layout="wide",
+    initial_sidebar_state="auto",
 )
 
 render_navigation("学習計画")
@@ -99,6 +124,7 @@ render_navigation("学習計画")
 participant_id = require_participant()
 db_path = get_db_path()
 now = now_jst()
+render_chat(participant_id=participant_id, db_path=db_path)
 
 
 plan_repository = PlanRepository(
@@ -294,6 +320,8 @@ if plan is None:
         "学習対象・学習できる時間・目標をもとに、7日間の予定を作成します。"
         "目標の登録は任意です。"
     )
+    if active_attempt is not None:
+        render_clear_plan()
     try:
         active_targets = study_target_repository.list_active_by_participant(
             participant_id
@@ -311,6 +339,8 @@ if plan is None:
         st.stop()
 
     has_active_targets = bool(active_targets)
+    time_settings = participant_repository.get_time_settings(participant_id)
+    time_mode = time_settings.mode if time_settings is not None else None
     has_available_time_config = has_available_time(
         weekly_times,
         extra_times,
@@ -326,7 +356,17 @@ if plan is None:
             type="primary",
         ):
             navigate_to_settings("targets")
-    if not has_available_time_config:
+    if time_mode is None:
+        st.warning("計画を作る前に時間設定モードを選んでください。")
+        if st.button(
+            "時間設定モードを選ぶ",
+            key="plan-setup-time-mode",
+        ):
+            navigate_to_settings("time")
+    if (
+        time_mode == PlanningTimeMode.DETAILED
+        and not has_available_time_config
+    ):
         st.warning(
             "学習できる時間が設定されていません。毎週の時間、または日付指定の追加時間を設定してください。"
         )
@@ -336,7 +376,14 @@ if plan is None:
         ):
             navigate_to_settings("time")
 
-    if not has_active_targets or not has_available_time_config:
+    if (
+        not has_active_targets
+        or time_mode is None
+        or (
+            time_mode == PlanningTimeMode.DETAILED
+            and not has_available_time_config
+        )
+    ):
         st.stop()
 
     if st.button(
@@ -356,25 +403,21 @@ if version_status.active_plan is not None:
 else:
     st.subheader("適用予定の学習計画")
 
-replan_column_now, replan_column_tomorrow = st.columns(2)
-with replan_column_now:
-    if st.button(
-        "今から再計画",
+with st.container(horizontal=True):
+    with st.popover(
+        "再計画",
         type="primary",
+        icon=":material/calendar_month:",
         disabled=active_attempt is not None,
-        width="stretch",
     ):
-        request_plan_generation(PlanOperationType.REPLAN_NOW)
-with replan_column_tomorrow:
-    if st.button(
-        "明日から再計画",
-        disabled=active_attempt is not None,
-        width="stretch",
-    ):
-        request_plan_generation(PlanOperationType.REPLAN_TOMORROW)
-st.caption(
-    "「今から」は現在以降の予定を見直し、「明日から」は今日の予定を残して明日以降を見直します。"
-)
+        start_labels = {
+            PlanOperationType.REPLAN_NOW: "今から（現在以降の予定を見直す）",
+            PlanOperationType.REPLAN_TOMORROW: "明日から（今日の予定を残す）",
+        }
+        operation = st.radio("いつから見直すか", tuple(start_labels), format_func=start_labels.__getitem__)
+        if st.button("再計画を実行", type="primary"):
+            request_plan_generation(operation)
+    render_clear_plan()
 
 
 if (
@@ -388,7 +431,8 @@ if (
         "作成されています。"
         "現在の条件で有効かどうかは"
         "まだ検証されていません。"
-        "再計画をおすすめします。"
+        "保存済みの新設定は、次の明示的な計画更新から適用されます。"
+        "この画面では保存済み計画の形式を維持しています。"
     )
 
 
@@ -430,13 +474,14 @@ items_by_date: dict[
     list,
 ] = {}
 
+moved_sources = scheduled_remainder_sources(plan_items)
 for item in plan_items:
+    if item.id in moved_sources:
+        continue
     local_date = (
-        item.start_at
-        .astimezone(
-            now.tzinfo
-        )
-        .date()
+        item.study_date
+        if item.study_date is not None
+        else to_jst(item.start_at).date()
     )
 
     items_by_date.setdefault(
@@ -472,16 +517,24 @@ with st.container(border=True):
     )
     overview = st.columns(2)
     overview[0].metric("予定カード", f"{len(summary_groups)}件")
-    overview[1].metric(
-        "予定時間の合計",
-        f"{sum(item.planned_minutes for group in summary_groups for item in group)}分",
-    )
+    if plan.time_mode == PlanningTimeMode.DETAILED:
+        overview[1].metric(
+            "予定時間の合計",
+            f"{sum(item.planned_minutes for group in summary_groups for item in group)}分",
+        )
+    else:
+        overview[1].metric("時間設定", "日別の学習量")
 
 for day_offset in range((end_date - start_date).days + 1):
     study_date = start_date + timedelta(days=day_offset)
     day_items = sorted(
         items_by_date.get(study_date, []),
-        key=lambda item: (item.start_at, item.id),
+        key=lambda item: (
+            item.sequence_in_day
+            if item.sequence_in_day is not None
+            else item.start_at,
+            item.id,
+        ),
     )
 
     label = (
@@ -505,7 +558,13 @@ for day_offset in range((end_date - start_date).days + 1):
         and group[0].study_target_id in targets_by_id
     ]
     total_minutes = sum(item.planned_minutes for item in active_items)
-    st.caption(f"予定カード：{len(active_groups)}件・合計{total_minutes}分")
+    st.caption(f"予定カード：{len(active_groups)}件")
+    if (
+        plan.time_mode == PlanningTimeMode.DAILY_TARGET
+        and plan.daily_target_minutes is not None
+        and total_minutes > plan.daily_target_minutes
+    ):
+        st.warning("設定した目安より課題が多めです")
 
     if not day_items:
         st.caption("この日の予定はありません。")
@@ -519,13 +578,15 @@ for day_offset in range((end_date - start_date).days + 1):
             continue
 
         with st.container(border=True):
-            col_time, col_work = st.columns([1, 4])
-
-            with col_time:
-                st.write(
-                    f"**{format_time(item.start_at)}〜"
-                    f"{format_time(last_item.end_at)}**"
-                )
+            if plan.time_mode == PlanningTimeMode.DETAILED:
+                col_time, col_work = st.columns([1, 4])
+                with col_time:
+                    st.write(
+                        f"**{format_time(item.start_at)}〜"
+                        f"{format_time(last_item.end_at)}**"
+                    )
+            else:
+                col_work = st.container()
 
             with col_work:
                 st.write(
@@ -534,9 +595,15 @@ for day_offset in range((end_date - start_date).days + 1):
                         target=target,
                     )
                 )
-                st.caption(
-                    f"{sum(entry.planned_minutes for entry in group)}分"
-                )
+                if plan.time_mode == PlanningTimeMode.DETAILED:
+                    st.caption(
+                        f"{sum(entry.planned_minutes for entry in group)}分"
+                    )
+                if version_status.active_plan is not None and not item.is_cancelled and st.button(
+                    "Manasuke君で記録する",
+                    key=f"plan-item-chat-{item.id}",
+                ):
+                    select_chat_task(participant_id, item.id)
 
                 if item.is_cancelled:
                     st.warning("キャンセル済み")

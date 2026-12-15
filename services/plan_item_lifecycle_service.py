@@ -6,6 +6,7 @@ from dataclasses import (
 )
 from datetime import datetime
 from pathlib import Path
+from sqlite3 import Connection
 
 from domain.enums import (
     PlanItemOrigin,
@@ -104,6 +105,23 @@ class PlanItemLifecycleService:
         self._validator = (
             validator
             or PlanValidator()
+        )
+
+    def schedule_remaining(
+        self,
+        connection: Connection,
+        *,
+        participant_id: str,
+        source: PlanItem,
+        remaining: tuple[PlanItem, ...],
+        now: datetime,
+    ) -> tuple[PlanItem, ...]:
+        # An already-recorded item stays as the original evidence for the StudyResult.
+        return tuple(
+            self._repository.add_remaining_item(
+                connection, participant_id=participant_id, source=source, remaining=item, now=now,
+            )
+            for item in remaining
         )
 
     def edit(

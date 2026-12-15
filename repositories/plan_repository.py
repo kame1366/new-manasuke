@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from db.connection import (
@@ -12,6 +12,7 @@ from domain.enums import (
     AttemptStage,
     AttemptStatus,
     PlanItemOrigin,
+    PlanningTimeMode,
 )
 from domain.errors import (
     DomainValidationError,
@@ -23,15 +24,17 @@ from domain.models import (
 from domain.time_rules import (
     from_db_utc,
     to_db_utc,
+    to_jst,
 )
+from planning.daily_plan_allocator import DailyPlanTask
 from planning.placement_engine import (
     ScheduledChunk,
 )
-from repositories.plan_generation_attempt_repository import (
-    PlanGenerationAttemptRepository,
-)
 from planning.replan_rules import (
     CarryForwardPlanItem,
+)
+from repositories.plan_generation_attempt_repository import (
+    PlanGenerationAttemptRepository,
 )
 
 
@@ -43,6 +46,35 @@ class PlanRepository:
         self._db_path = Path(
             db_path
         )
+
+    def clear_plans(self, *, participant_id: str, now: datetime) -> bool:
+        cleared_at = to_db_utc(now)
+        with transaction(self._db_path) as connection:
+            # Clear all unexpired versions so a superseded plan cannot reappear.
+            cleared = connection.execute(
+                """
+                UPDATE plans
+                SET cleared_at = ?
+                WHERE participant_id = ? AND horizon_end > ? AND cleared_at IS NULL
+                """,
+                (cleared_at, participant_id, cleared_at),
+            )
+            stopped = connection.execute(
+                """
+                UPDATE plan_generation_attempts
+                SET status = ?, updated_at = ?, completed_at = ?, error_type = ?
+                WHERE participant_id = ? AND status = ?
+                """,
+                (
+                    AttemptStatus.ABANDONED.value,
+                    cleared_at,
+                    cleared_at,
+                    "PlanCleared",
+                    participant_id,
+                    AttemptStatus.IN_PROGRESS.value,
+                ),
+            )
+            return cleared.rowcount > 0 or stopped.rowcount > 0
 
     def save_generated_plan_atomic(
         self,
@@ -57,6 +89,8 @@ class PlanRepository:
         carried_items: Sequence[
             CarryForwardPlanItem
         ] = (),
+        time_mode: PlanningTimeMode = PlanningTimeMode.DETAILED,
+        daily_target_minutes: int | None = None,
         now: datetime,
     ) -> Plan:
         with transaction(
@@ -125,9 +159,11 @@ class PlanRepository:
                     created_at,
                     effective_from,
                     horizon_end,
-                    source_planning_data_version
+                    source_planning_data_version,
+                    planning_time_mode,
+                    daily_target_minutes
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     participant_id,
@@ -145,6 +181,8 @@ class PlanRepository:
                         attempt
                         .source_planning_data_version
                     ),
+                    time_mode.value,
+                    daily_target_minutes,
                 ),
             )
 
@@ -404,11 +442,169 @@ class PlanRepository:
                 attempt
                 .source_planning_data_version
             ),
+            time_mode=time_mode,
+            daily_target_minutes=daily_target_minutes,
+        )
+
+    def save_generated_daily_plan_atomic(
+        self,
+        *,
+        participant_id: str,
+        attempt_id: int,
+        effective_from: datetime,
+        horizon_end: datetime,
+        tasks: Sequence[DailyPlanTask],
+        time_mode: PlanningTimeMode,
+        daily_target_minutes: int | None,
+        now: datetime,
+    ) -> Plan:
+        if time_mode == PlanningTimeMode.DETAILED:
+            raise DomainValidationError("daily plan requires a daily time mode")
+        if time_mode == PlanningTimeMode.DAILY_TARGET and (
+            daily_target_minutes is None
+            or daily_target_minutes <= 0
+            or daily_target_minutes % 5 != 0
+        ):
+            raise DomainValidationError("invalid daily target")
+
+        with transaction(self._db_path) as connection:
+            attempt = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                connection,
+                participant_id=participant_id,
+                attempt_id=attempt_id,
+                expected_stage=AttemptStage.SCHEDULING,
+            )
+            PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                connection,
+                participant_id=participant_id,
+                attempt=attempt,
+            )
+            next_version = connection.execute(
+                """
+                SELECT COALESCE(MAX(version_no), 0) + 1 AS next_version_no
+                FROM plans
+                WHERE participant_id = ?
+                """,
+                (participant_id,),
+            ).fetchone()["next_version_no"]
+            cursor = connection.execute(
+                """
+                INSERT INTO plans (
+                    participant_id, version_no, created_at, effective_from,
+                    horizon_end, source_planning_data_version,
+                    planning_time_mode, daily_target_minutes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    participant_id,
+                    int(next_version),
+                    to_db_utc(now),
+                    to_db_utc(effective_from),
+                    to_db_utc(horizon_end),
+                    attempt.source_planning_data_version,
+                    time_mode.value,
+                    daily_target_minutes,
+                ),
+            )
+            plan_id = cursor.lastrowid
+            if plan_id is None:
+                raise RuntimeError("failed to insert daily Plan")
+
+            seen_positions: set[tuple[date, int]] = set()
+            for task in tasks:
+                if not (
+                    to_jst(effective_from).date()
+                    <= task.study_date
+                    < to_jst(horizon_end).date()
+                ):
+                    raise DomainValidationError(
+                        "daily task date is outside the plan horizon"
+                    )
+                position = (task.study_date, task.sequence_in_day)
+                if position in seen_positions:
+                    raise DomainValidationError(
+                        "daily task sequence must be unique per date"
+                    )
+                seen_positions.add(position)
+                if task.planned_minutes <= 0:
+                    raise DomainValidationError(
+                        "daily task estimate must be positive"
+                    )
+                target_exists = connection.execute(
+                    """
+                    SELECT 1 FROM study_targets
+                    WHERE participant_id = ? AND id = ?
+                    """,
+                    (participant_id, task.study_target_id),
+                ).fetchone()
+                if target_exists is None:
+                    raise DomainValidationError(
+                        "daily task references a target outside participant"
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO plan_items (
+                        plan_id, study_target_id, start_at, end_at,
+                        study_date, sequence_in_day, work_description,
+                        origin, is_cancelled, cancelled_at,
+                        carried_from_plan_item_id, planned_minutes,
+                        range_start, range_end, created_at
+                    )
+                    VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?)
+                    """,
+                    (
+                        plan_id,
+                        task.study_target_id,
+                        task.study_date.isoformat(),
+                        task.sequence_in_day,
+                        task.work_description,
+                        PlanItemOrigin.SYSTEM_GENERATED.value,
+                        task.planned_minutes,
+                        task.range_start,
+                        task.range_end,
+                        to_db_utc(now),
+                    ),
+                )
+
+            cursor = connection.execute(
+                """
+                UPDATE plan_generation_attempts
+                SET status = ?, updated_at = ?, completed_at = ?,
+                    error_type = NULL, resulting_plan_id = ?
+                WHERE participant_id = ? AND id = ? AND status = ? AND stage = ?
+                """,
+                (
+                    AttemptStatus.SUCCEEDED.value,
+                    to_db_utc(now),
+                    to_db_utc(now),
+                    plan_id,
+                    participant_id,
+                    attempt_id,
+                    AttemptStatus.IN_PROGRESS.value,
+                    AttemptStage.SCHEDULING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("failed to complete daily Plan attempt")
+
+        return Plan(
+            id=int(plan_id),
+            participant_id=participant_id,
+            version_no=int(next_version),
+            created_at=now,
+            effective_from=effective_from,
+            horizon_end=horizon_end,
+            source_planning_data_version=attempt.source_planning_data_version,
+            time_mode=time_mode,
+            daily_target_minutes=daily_target_minutes,
         )
 
     def list_by_participant(
         self,
         participant_id: str,
+        *,
+        include_cleared: bool = True,
     ) -> list[Plan]:
         connection = connect(
             self._db_path
@@ -424,13 +620,17 @@ class PlanRepository:
                     created_at,
                     effective_from,
                     horizon_end,
-                    source_planning_data_version
+                    source_planning_data_version,
+                    planning_time_mode,
+                    daily_target_minutes
                 FROM plans
                 WHERE participant_id = ?
+                  AND (? OR cleared_at IS NULL)
                 ORDER BY version_no
                 """,
                 (
                     participant_id,
+                    include_cleared,
                 ),
             ).fetchall()
 
@@ -475,6 +675,14 @@ class PlanRepository:
                             "source_planning_data_version"
                         ]
                     ),
+                    time_mode=PlanningTimeMode(
+                        row["planning_time_mode"]
+                    ),
+                    daily_target_minutes=(
+                        int(row["daily_target_minutes"])
+                        if row["daily_target_minutes"] is not None
+                        else None
+                    ),
                 )
                 for row in rows
             ]
@@ -505,6 +713,9 @@ class PlanRepository:
                     pi.study_target_id,
                     pi.start_at,
                     pi.end_at,
+                    pi.study_date,
+                    pi.sequence_in_day,
+                    pi.work_description,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -518,7 +729,8 @@ class PlanRepository:
                 WHERE p.participant_id = ?
                   AND p.id = ?
                 ORDER BY
-                    pi.start_at,
+                    COALESCE(pi.study_date, pi.start_at),
+                    COALESCE(pi.sequence_in_day, 0),
                     pi.id
                 """,
                 (
@@ -540,11 +752,15 @@ class PlanRepository:
                             "study_target_id"
                         ]
                     ),
-                    start_at=from_db_utc(
-                        row["start_at"]
+                    start_at=(
+                        from_db_utc(row["start_at"])
+                        if row["start_at"] is not None
+                        else None
                     ),
-                    end_at=from_db_utc(
-                        row["end_at"]
+                    end_at=(
+                        from_db_utc(row["end_at"])
+                        if row["end_at"] is not None
+                        else None
                     ),
                     origin=PlanItemOrigin(
                         row["origin"]
@@ -582,6 +798,17 @@ class PlanRepository:
                         )
                         else None
                     ),
+                    study_date=(
+                        date.fromisoformat(row["study_date"])
+                        if row["study_date"] is not None
+                        else None
+                    ),
+                    sequence_in_day=(
+                        int(row["sequence_in_day"])
+                        if row["sequence_in_day"] is not None
+                        else None
+                    ),
+                    work_description=row["work_description"],
                     is_cancelled=bool(
                         row[
                             "is_cancelled"

@@ -40,7 +40,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 6, 7]
+    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11]
 
     connection = connect(
         db_path
@@ -93,7 +93,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 6, 7]
+    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11]
     assert second == []
 
     connection = connect(
@@ -108,7 +108,7 @@ def test_migrations_are_idempotent(
             """
         ).fetchone()[0]
 
-        assert count == 5
+        assert count == len(first)
 
     finally:
         connection.close()
@@ -157,7 +157,7 @@ def test_account_migration_preserves_existing_participant_data(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [6, 7]
+    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11]
 
     connection = connect(db_path)
 
@@ -179,6 +179,121 @@ def test_account_migration_preserves_existing_participant_data(
 
     finally:
         connection.close()
+
+
+def test_daily_item_migration_preserves_plan_items_and_result_history(
+    tmp_path,
+):
+    db_path = tmp_path / "legacy-plan.db"
+    legacy_migrations_dir = tmp_path / "legacy_migrations"
+    legacy_migrations_dir.mkdir()
+    for version in (1, 2, 3, 6, 7, 8):
+        migration = next(
+            DEFAULT_MIGRATIONS_DIR.glob(f"{version:03d}_*.sql")
+        )
+        shutil.copyfile(migration, legacy_migrations_dir / migration.name)
+    run_migrations(db_path, legacy_migrations_dir)
+
+    connection = connect(db_path)
+    try:
+        connection.execute(
+            "INSERT INTO participants (id, planning_data_version, created_at) VALUES (?, 0, ?)",
+            ("participant-legacy", "2026-12-01T00:00:00Z"),
+        )
+        connection.execute(
+            """
+            INSERT INTO study_targets (
+                id, participant_id, kind, title, created_at, updated_at
+            ) VALUES (17, 'participant-legacy', 'THEME', '既存テーマ', ?, ?)
+            """,
+            ("2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+        )
+        connection.execute(
+            """
+            INSERT INTO plans (
+                id, participant_id, version_no, created_at, effective_from,
+                horizon_end, source_planning_data_version
+            ) VALUES (23, 'participant-legacy', 1, ?, ?, ?, 0)
+            """,
+            (
+                "2026-12-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "2026-12-08T00:00:00Z",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO plan_items (
+                id, plan_id, study_target_id, start_at, end_at, origin,
+                planned_minutes, created_at
+            ) VALUES (41, 23, 17, ?, ?, 'USER_MODIFIED', 30, ?)
+            """,
+            (
+                "2026-12-02T09:00:00Z",
+                "2026-12-02T09:30:00Z",
+                "2026-12-01T00:00:00Z",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO plan_item_adjustments (
+                id, plan_item_id, adjustment_type, created_at,
+                old_snapshot_json, new_snapshot_json
+            ) VALUES (51, 41, 'MOVE', ?, '{}', '{}')
+            """,
+            ("2026-12-01T01:00:00Z",),
+        )
+        connection.execute(
+            """
+            INSERT INTO study_results (
+                id, participant_id, plan_item_id, study_target_id, status,
+                actual_minutes, created_at, updated_at
+            ) VALUES (61, 'participant-legacy', 41, 17, 'COMPLETED', 25, ?, ?)
+            """,
+            ("2026-12-02T10:00:00Z", "2026-12-02T10:00:00Z"),
+        )
+        connection.execute(
+            """
+            INSERT INTO study_result_revisions (
+                id, study_result_id, revised_at, old_snapshot_json, new_snapshot_json
+            ) VALUES (71, 61, ?, '{}', '{}')
+            """,
+            ("2026-12-03T00:00:00Z",),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert run_migrations(db_path) == [9, 10, 11]
+    connection = connect(db_path)
+    try:
+        item = connection.execute(
+            "SELECT id, start_at, end_at, study_date FROM plan_items WHERE id = 41"
+        ).fetchone()
+        result = connection.execute(
+            "SELECT id, plan_item_id, actual_minutes FROM study_results WHERE id = 61"
+        ).fetchone()
+        adjustment = connection.execute(
+            "SELECT id, plan_item_id FROM plan_item_adjustments WHERE id = 51"
+        ).fetchone()
+        revision = connection.execute(
+            "SELECT id, study_result_id FROM study_result_revisions WHERE id = 71"
+        ).fetchone()
+        foreign_key_issues = connection.execute("PRAGMA foreign_key_check").fetchall()
+
+        assert tuple(item) == (
+            41,
+            "2026-12-02T09:00:00Z",
+            "2026-12-02T09:30:00Z",
+            None,
+        )
+        assert tuple(result) == (61, 41, 25)
+        assert tuple(adjustment) == (51, 41)
+        assert tuple(revision) == (71, 61)
+        assert foreign_key_issues == []
+    finally:
+        connection.close()
+
 
 
 def test_foreign_key_rejects_unknown_participant(

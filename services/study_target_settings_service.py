@@ -17,6 +17,8 @@ from repositories.study_target_repository import (
     StudyTargetRepository,
 )
 
+DEFAULT_ESTIMATED_MINUTES_PER_UNIT = 3.0
+
 
 class StudyTargetSettingsConflictError(RuntimeError):
     pass

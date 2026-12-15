@@ -8,9 +8,11 @@ from db.connection import (
     connect,
     transaction,
 )
+from domain.enums import PlanningTimeMode
 from domain.errors import (
     DomainValidationError,
 )
+from domain.models import ParticipantTimeSettings
 from domain.time_rules import (
     to_db_utc,
 )
@@ -24,6 +26,70 @@ class ParticipantRepository:
         self._db_path = Path(
             db_path
         )
+
+    def get_time_settings(
+        self,
+        participant_id: str,
+    ) -> ParticipantTimeSettings | None:
+        connection = connect(self._db_path)
+        try:
+            row = connection.execute(
+                """
+                SELECT planning_time_mode, daily_target_minutes
+                FROM participants
+                WHERE id = ?
+                """,
+                (participant_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            mode = row["planning_time_mode"]
+            return ParticipantTimeSettings(
+                mode=(PlanningTimeMode(mode) if mode is not None else None),
+                daily_target_minutes=(
+                    int(row["daily_target_minutes"])
+                    if row["daily_target_minutes"] is not None
+                    else None
+                ),
+            )
+        finally:
+            connection.close()
+
+    def save_time_settings(
+        self,
+        *,
+        participant_id: str,
+        mode: PlanningTimeMode,
+        daily_target_minutes: int | None,
+    ) -> None:
+        if not isinstance(mode, PlanningTimeMode):
+            raise DomainValidationError("invalid planning time mode")
+        if daily_target_minutes is not None and (
+            daily_target_minutes <= 0 or daily_target_minutes % 5 != 0
+        ):
+            raise DomainValidationError(
+                "daily_target_minutes must be a positive multiple of 5"
+            )
+        if mode == PlanningTimeMode.DAILY_TARGET and daily_target_minutes is None:
+            raise DomainValidationError(
+                "daily target mode requires daily_target_minutes"
+            )
+
+        with transaction(self._db_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE participants
+                SET planning_time_mode = ?,
+                    daily_target_minutes = COALESCE(?, daily_target_minutes),
+                    planning_data_version = planning_data_version + 1
+                WHERE id = ?
+                """,
+                (mode.value, daily_target_minutes, participant_id),
+            )
+            if cursor.rowcount != 1:
+                raise DomainValidationError(
+                    f"participant not found: {participant_id}"
+                )
 
     def create(
         self,

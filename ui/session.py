@@ -50,6 +50,7 @@ def authenticate(
     if not AccountService(get_db_path()).authenticate(login_id, password):
         return False
 
+    clear_chat_state()
     st.session_state[
         SESSION_AUTHENTICATED
     ] = True
@@ -73,6 +74,7 @@ def register_account(
         login_id,
         password,
     )
+    clear_chat_state()
     st.session_state[SESSION_AUTHENTICATED] = True
     st.session_state[SESSION_PARTICIPANT_ID] = normalized_id
     st.session_state.pop("manasuke_authenticated", None)
@@ -81,6 +83,7 @@ def register_account(
 
 
 def logout() -> None:
+    clear_chat_state()
     st.session_state.pop(
         SESSION_AUTHENTICATED,
         None,
@@ -92,6 +95,12 @@ def logout() -> None:
     )
     st.session_state.pop("manasuke_authenticated", None)
     st.session_state.pop("manasuke_participant_id", None)
+
+
+def clear_chat_state() -> None:
+    for key in list(st.session_state.keys()):
+        if str(key).startswith("manasuke_chat_"):
+            del st.session_state[key]
 
 
 def require_participant() -> str:

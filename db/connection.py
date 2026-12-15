@@ -39,13 +39,15 @@ def connect(
 @contextmanager
 def transaction(
     db_path: str | Path,
+    *,
+    immediate: bool = False,
 ) -> Generator[sqlite3.Connection, None, None]:
     """Open a short-lived transaction."""
 
     connection = connect(db_path)
 
     try:
-        connection.execute("BEGIN")
+        connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield connection
         connection.commit()
 

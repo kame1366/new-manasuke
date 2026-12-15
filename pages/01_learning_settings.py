@@ -6,7 +6,12 @@ from datetime import datetime, time, timedelta
 
 import streamlit as st
 
-from domain.enums import Importance, StudyTargetKind, UnitType
+from domain.enums import (
+    Importance,
+    PlanningTimeMode,
+    StudyTargetKind,
+    UnitType,
+)
 from domain.errors import DomainValidationError
 from domain.models import LearningPolicy, StudyTarget, StudyTargetRange
 from domain.time_rules import JST, now_jst
@@ -32,10 +37,12 @@ from services.study_target_archive_service import (
     StudyTargetArchiveService,
 )
 from services.study_target_settings_service import (
+    DEFAULT_ESTIMATED_MINUTES_PER_UNIT,
     StudyTargetSettingsConflictError,
     StudyTargetSettingsService,
 )
 from services.weekly_availability_service import WeeklyAvailabilityService
+from ui.chat import render_chat
 from ui.formatters import (
     format_datetime,
     format_unit_type,
@@ -48,12 +55,14 @@ st.set_page_config(
     page_title="学習設定 | Manasuke",
     page_icon="⚙️",
     layout="wide",
+    initial_sidebar_state="auto",
 )
 
 render_navigation("学習設定")
 
 participant_id = require_participant()
 db_path = get_db_path()
+render_chat(participant_id=participant_id, db_path=db_path)
 
 
 def refresh_settings_versions_after_save() -> int:
@@ -262,6 +271,9 @@ active_study_targets = [
     for target in study_targets
     if target.archived_at is None
 ]
+participant_time_settings = ParticipantRepository(
+    db_path
+).get_time_settings(participant_id)
 
 archived_study_targets = [
     target
@@ -519,15 +531,23 @@ with tab_targets:
                 )
             )
 
-            estimated_minutes_per_unit = float(
-                st.number_input(
-                    "1単位あたりの予想所要時間（分）",
-                    min_value=0.1,
-                    value=3.0,
-                    step=0.5,
-                    key=f"{prefix}_minutes_per_unit",
+            if (
+                participant_time_settings is not None
+                and participant_time_settings.mode == PlanningTimeMode.DETAILED
+            ):
+                estimated_minutes_per_unit = float(
+                    st.number_input(
+                        "1単位あたりの予想所要時間（分）",
+                        min_value=0.1,
+                        value=DEFAULT_ESTIMATED_MINUTES_PER_UNIT,
+                        step=0.5,
+                        key=f"{prefix}_minutes_per_unit",
+                    )
                 )
-            )
+            else:
+                estimated_minutes_per_unit = (
+                    DEFAULT_ESTIMATED_MINUTES_PER_UNIT
+                )
 
         st.divider()
 
@@ -789,19 +809,28 @@ with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", exp
                     selected_target.kind
                     == StudyTargetKind.MATERIAL
                 ):
-                    new_estimate = float(
-                        st.number_input(
-                            "1単位の予想所要時間（分）",
-                            value=float(
-                                selected_target
-                                .estimated_minutes_per_unit
-                                or 1.0
-                            ),
-                            step=0.5,
-                            format="%.2f",
-                            key=f"{form_prefix}_estimate",
+                    if (
+                        participant_time_settings is not None
+                        and participant_time_settings.mode
+                        == PlanningTimeMode.DETAILED
+                    ):
+                        new_estimate = float(
+                            st.number_input(
+                                "1単位の予想所要時間（分）",
+                                value=float(
+                                    selected_target.estimated_minutes_per_unit
+                                    or DEFAULT_ESTIMATED_MINUTES_PER_UNIT
+                                ),
+                                step=0.5,
+                                format="%.2f",
+                                key=f"{form_prefix}_estimate",
+                            )
                         )
-                    )
+                    else:
+                        new_estimate = (
+                            selected_target.estimated_minutes_per_unit
+                            or DEFAULT_ESTIMATED_MINUTES_PER_UNIT
+                        )
 
                     st.caption(
                         "現在位置："
@@ -1228,6 +1257,99 @@ with tab_archive:
 
 
 with tab_time:
+    st.subheader("計画で時間をどう扱うか")
+    if not active_study_targets:
+        st.info("先に学習対象を登録してください。")
+    else:
+        time_mode_options = list(PlanningTimeMode)
+        current_time_mode = (
+            participant_time_settings.mode
+            if participant_time_settings is not None
+            else None
+        )
+        selected_time_mode = st.radio(
+            "時間設定モード",
+            options=time_mode_options,
+            index=(
+                time_mode_options.index(current_time_mode)
+                if current_time_mode is not None
+                else None
+            ),
+            format_func=lambda value: {
+                PlanningTimeMode.DETAILED: "ちゃんと時間を設定する",
+                PlanningTimeMode.DAILY_TARGET: "1日何時間勉強するかだけ指定する",
+                PlanningTimeMode.UNSPECIFIED: "時間について何も聞かない",
+            }[value],
+            key=f"planning-time-mode-{participant_id}",
+        )
+        st.caption(
+            "参加者に共通して適用されます。保存した変更は、次の計画作成・更新から反映されます。"
+        )
+        if selected_time_mode == PlanningTimeMode.DETAILED:
+            st.write("曜日・日付ごとの利用可能時間を使って、時刻つきで計画します。")
+        elif selected_time_mode == PlanningTimeMode.DAILY_TARGET:
+            previous_daily_target = (
+                participant_time_settings.daily_target_minutes
+                if participant_time_settings is not None
+                else None
+            )
+            daily_target_minutes = int(
+                st.number_input(
+                    "全科目を合わせた1日の学習目安（分）",
+                    min_value=5,
+                    value=previous_daily_target or 60,
+                    step=5,
+                    key=f"planning-daily-target-{participant_id}",
+                )
+            )
+            st.write("日ごとの教材量を配分し、必要な場合だけ目安超過を表示します。")
+        elif selected_time_mode == PlanningTimeMode.UNSPECIFIED:
+            daily_target_minutes = None
+            st.write("時間枠や日次目安を使わず、締切と学習量から日ごとに配分します。")
+        else:
+            daily_target_minutes = None
+
+        if selected_time_mode is None:
+            daily_target_minutes = None
+            st.warning("計画を作る前に時間設定モードを選んでください。")
+        elif st.button(
+            "時間設定を保存",
+            type="primary",
+            key=f"save-planning-time-mode-{participant_id}",
+        ):
+            try:
+                ParticipantRepository(db_path).save_time_settings(
+                    participant_id=participant_id,
+                    mode=selected_time_mode,
+                    daily_target_minutes=(
+                        daily_target_minutes
+                        if selected_time_mode == PlanningTimeMode.DAILY_TARGET
+                        else None
+                    ),
+                )
+                refresh_settings_versions_after_save()
+                st.success("時間設定を保存しました。")
+                st.rerun()
+            except (ValueError, DomainValidationError) as exc:
+                st.error(str(exc))
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Planning time settings save failed"
+                )
+                st.error("時間設定を保存できませんでした。")
+
+    if participant_time_settings is None:
+        st.info("時間帯入力は詳細モードを選んで保存すると表示されます。")
+        st.stop()
+    if participant_time_settings.mode != PlanningTimeMode.DETAILED:
+        st.info(
+            "保存済みの曜日・日付別時間帯は保持されています。"
+            "詳細モードを選ぶと再び編集できます。"
+        )
+        st.stop()
+
+    st.divider()
+
     # =====================================================
     # Weekly Availability Editor
     # =====================================================

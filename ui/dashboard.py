@@ -6,11 +6,10 @@ from pathlib import Path
 
 import streamlit as st
 
-from domain.enums import AttemptStage, StudyResultStatus
+from domain.enums import AttemptStage, PlanningTimeMode, StudyResultStatus
 from domain.models import PlanItem
 from domain.time_rules import to_jst
 from repositories.availability_repository import AvailabilityRepository
-from repositories.goal_repository import GoalRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -18,7 +17,12 @@ from services.plan_generation_application_service import (
     PlanGenerationApplicationService,
 )
 from services.plan_version_status_service import PlanVersionStatusService
-from ui.formatters import format_datetime, format_plan_item_work, format_time
+from ui.formatters import (
+    format_datetime,
+    format_plan_item_work,
+    format_time,
+    scheduled_remainder_sources,
+)
 from ui.navigation import PAGE_TARGETS
 from ui.readiness import has_available_time
 
@@ -79,16 +83,12 @@ def render_dashboard(
 ) -> None:
     today = to_jst(now).date()
     targets_repository = StudyTargetRepository(db_path)
-    goals_repository = GoalRepository(db_path)
     availability_repository = AvailabilityRepository(db_path)
     plans_repository = PlanRepository(db_path)
     results_repository = StudyResultRepository(db_path)
 
     try:
         targets = targets_repository.list_active_by_participant(
-            participant_id
-        )
-        goals = goals_repository.list_active_by_participant(
             participant_id
         )
         weekly_times = availability_repository.list_available_times(
@@ -104,8 +104,9 @@ def render_dashboard(
         active_attempt = PlanGenerationApplicationService(
             db_path=db_path
         ).get_active_attempt(participant_id=participant_id)
-        has_plan_history = bool(
-            plans_repository.list_by_participant(participant_id)
+        plan = status.active_plan or status.next_plan
+        show_setup = not targets or (
+            plan is None and not plans_repository.list_by_participant(participant_id)
         )
     except Exception:
         logger.exception("Failed to load dashboard data")
@@ -117,8 +118,6 @@ def render_dashboard(
         extra_times,
         now=now,
     )
-    plan = status.active_plan or status.next_plan
-
     st.title("ホーム")
     weekday_labels = ("月", "火", "水", "木", "金", "土", "日")
     local_today = to_jst(now)
@@ -150,70 +149,33 @@ def render_dashboard(
                 )
             )
 
-    if not has_plan_history:
+    if show_setup:
         st.subheader("学習を始める準備")
-        st.write(
-            "必要な設定を確認し、準備ができたら学習計画を作成しましょう。"
-            "目標の登録は任意です。各項目はいつでも見直せます。"
-        )
-        first_step_ready = bool(targets)
-        first_row = st.columns(2)
-        with first_row[0]:
+        targets_column, plan_column = st.columns(2)
+        with targets_column:
             _setup_step(
                 number=1,
                 title="学習対象",
-                status=(
-                    "設定済み"
-                    if first_step_ready
-                    else "未設定・確認が必要です"
-                ),
+                status="設定済み" if targets else "未設定・確認が必要です",
                 section="targets",
                 action="学習対象を確認する",
                 participant_id=participant_id,
             )
-        with first_row[1]:
+        with plan_column:
             _setup_step(
                 number=2,
-                title="目標（任意）",
-                status=(
-                    f"設定済み：{len(goals)}件"
-                    if goals
-                    else "任意：まだ設定していません"
-                ),
-                section="goals",
-                action="目標を設定する",
-                participant_id=participant_id,
-            )
-
-        second_row = st.columns(2)
-        with second_row[0]:
-            _setup_step(
-                number=3,
-                title="学習できる時間",
-                status="設定済み" if availability_ready else "未設定",
-                section="time",
-                action="学習できる時間を設定する",
-                participant_id=participant_id,
-            )
-        with second_row[1]:
-            _setup_step(
-                number=4,
                 title="学習計画",
-                status="まだ計画はありません",
+                status=(
+                    "学習対象を設定したあとに計画を見直せます"
+                    if plan is not None
+                    else "まだ計画はありません"
+                ),
                 section="plan",
-                action="学習計画を作成する",
+                action="学習計画を確認する" if plan is not None else "学習計画を作成する",
                 participant_id=participant_id,
             )
         return
 
-    if not targets:
-        st.warning("有効な学習対象がありません。学習対象を追加して計画を見直しましょう。")
-        if st.button(
-            "学習対象を設定する",
-            key="dashboard-missing-target",
-            type="primary",
-        ):
-            _navigate_to_settings("targets", participant_id)
     if not availability_ready:
         st.info("学習できる時間がまだ登録されていません。曜日ごとの時間、または日付指定の時間を設定できます。")
         if st.button(
@@ -253,19 +215,37 @@ def render_dashboard(
                 participant_id=participant_id,
                 plan_id=active_plan.id,
             )
+            moved_sources = scheduled_remainder_sources(plan_items)
             today_items = [
                 item
                 for item in plan_items
-                if to_jst(item.start_at).date() == today
+                if (
+                    item.study_date
+                    if item.study_date is not None
+                    else to_jst(item.start_at).date()
+                ) == today
                 and not item.is_cancelled
             ]
             upcoming_items = sorted(
                 (
                     item
                     for item in plan_items
-                    if not item.is_cancelled and item.end_at > now
+                    if not item.is_cancelled
+                    and item.id not in moved_sources
+                    and (
+                        item.study_date >= today
+                        if item.study_date is not None
+                        else item.end_at > now
+                    )
                 ),
-                key=lambda item: (item.start_at, item.id),
+                key=lambda item: (
+                    item.study_date
+                    if item.study_date is not None
+                    else item.start_at,
+                    item.sequence_in_day
+                    if item.sequence_in_day is not None
+                    else item.id,
+                ),
             )
             today_results = {
                 item.id: results_repository.get_by_plan_item(
@@ -289,7 +269,10 @@ def render_dashboard(
     st.subheader("今日の予定")
     metric_columns = st.columns(3)
     metric_columns[0].metric("予定", f"{len(today_items)}件")
-    metric_columns[1].metric("予定時間", f"{today_minutes}分")
+    if active_plan is None or active_plan.time_mode == PlanningTimeMode.DETAILED:
+        metric_columns[1].metric("予定時間", f"{today_minutes}分")
+    else:
+        metric_columns[1].metric("今日の課題", f"{len(today_items)}件")
     metric_columns[2].metric(
         "記録入力",
         f"{recorded_count}/{len(today_items)}件",
@@ -300,7 +283,15 @@ def render_dashboard(
             text="記録の入力状況（学習の達成率ではありません）",
         )
         targets_by_id = {target.id: target for target in targets}
-        for item in sorted(today_items, key=lambda value: (value.start_at, value.id)):
+        for item in sorted(
+            today_items,
+            key=lambda value: (
+                value.sequence_in_day
+                if value.sequence_in_day is not None
+                else value.start_at,
+                value.id,
+            ),
+        ):
             target = targets_by_id.get(item.study_target_id)
             if target is None:
                 continue
@@ -311,14 +302,21 @@ def render_dashboard(
                 else RESULT_LABELS[result.status]
             )
             with st.container(border=True):
-                st.markdown(
-                    f"**{format_time(item.start_at)}〜{format_time(item.end_at)}｜"
-                    f"{target.title}**"
-                )
-                st.caption(
-                    f"{format_plan_item_work(item=item, target=target)}"
-                    f"　・予定 {item.planned_minutes}分　・記録 {result_label}"
-                )
+                if item.start_at is not None:
+                    st.markdown(
+                        f"**{format_time(item.start_at)}〜{format_time(item.end_at)}｜"
+                        f"{target.title}**"
+                    )
+                    st.caption(
+                        f"{format_plan_item_work(item=item, target=target)}"
+                        f"　・予定 {item.planned_minutes}分　・記録 {result_label}"
+                    )
+                else:
+                    st.markdown(f"**{target.title}**")
+                    st.caption(
+                        f"{format_plan_item_work(item=item, target=target)}"
+                        f"　・記録 {result_label}"
+                    )
     else:
         st.info("今日の学習予定はありません。")
 
@@ -331,7 +329,7 @@ def render_dashboard(
         if next_target is not None:
             st.info(
                 "次に取り組む予定："
-                f"{format_datetime(next_item.start_at)}　"
+                f"{(next_item.study_date.strftime('%m/%d') if next_item.study_date else format_datetime(next_item.start_at))}　"
                 f"{format_plan_item_work(item=next_item, target=next_target)}"
             )
 

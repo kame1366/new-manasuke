@@ -6,6 +6,7 @@ import sqlite3
 import streamlit as st
 
 from domain.time_rules import now_jst
+from ui.chat import render_chat
 from ui.dashboard import render_dashboard
 from ui.navigation import render_navigation
 from ui.runtime import get_db_path
@@ -21,6 +22,7 @@ st.set_page_config(
     page_title="Manasuke",
     page_icon="📚",
     layout="wide",
+    initial_sidebar_state="auto",
 )
 
 if is_authenticated():
@@ -28,6 +30,10 @@ if is_authenticated():
 
 if is_authenticated():
     participant_id = require_participant()
+    render_chat(
+        participant_id=participant_id,
+        db_path=get_db_path(),
+    )
     render_dashboard(
         participant_id=participant_id,
         db_path=get_db_path(),

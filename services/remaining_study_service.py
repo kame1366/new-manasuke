@@ -1,0 +1,577 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
+from math import ceil
+from pathlib import Path
+
+from db.connection import transaction
+from domain.enums import PlanItemOrigin, PlanningTimeMode, StudyResultStatus
+from domain.models import Goal, Plan, PlanItem, StudyResult, StudyTarget
+from domain.time_rules import JST, to_jst
+from planning.free_slot_builder import FreeSlotBuilder
+from repositories.availability_repository import AvailabilityRepository
+from repositories.goal_repository import GoalRepository
+from repositories.participant_repository import ParticipantRepository
+from repositories.plan_item_lifecycle_repository import PlanItemLifecycleRepository
+from repositories.plan_repository import PlanRepository
+from repositories.study_result_repository import StudyResultRepository
+from repositories.study_target_repository import StudyTargetRepository
+from services.plan_item_lifecycle_service import PlanItemLifecycleService
+from services.plan_version_status_service import PlanVersionStatusService
+
+
+class RemainingStudyError(ValueError):
+    """The recorded remainder cannot safely be placed in the selected plan."""
+
+
+def study_date(item: PlanItem) -> date:
+    if item.study_date is not None:
+        return item.study_date
+    assert item.start_at is not None
+    return to_jst(item.start_at).date()
+
+
+def remaining_work(
+    item: PlanItem, target: StudyTarget, result: StudyResult
+) -> PlanItem | None:
+    if result.status == StudyResultStatus.COMPLETED:
+        return None
+    first, last = item.range_start, item.range_end
+    minutes = item.planned_minutes
+    description = item.work_description
+    if first is not None and last is not None:
+        if result.actual_end_position is not None:
+            first = result.actual_end_position + 1
+        if first > last:
+            return None
+        assert item.range_start is not None
+        minutes = ceil(minutes * (last - first + 1) / (last - item.range_start + 1))
+    elif result.status == StudyResultStatus.PARTIAL:
+        minutes = max(1, minutes - (result.actual_minutes or 0))
+        work = description or target.title
+        if not work.endswith("の続き"):
+            description = f"{work}の続き"
+
+    return replace(
+        item,
+        id=0,
+        origin=PlanItemOrigin.USER_CREATED,
+        carried_from_plan_item_id=item.id,
+        planned_minutes=minutes,
+        range_start=first,
+        work_description=description,
+    )
+
+
+@dataclass(frozen=True)
+class RequestedTime:
+    start: time
+    at_or_after: bool = False
+
+
+@dataclass(frozen=True)
+class RemainingPlanChange:
+    participant_id: str
+    plan: Plan
+    next_plan: Plan | None
+    version: int
+    original: PlanItem
+    original_result: StudyResult
+    items_before: tuple[PlanItem, ...]
+    recorded_ids: frozenset[int]
+    today: date
+    destination: date
+    requested_time: RequestedTime | None
+    split_after: int | None
+    replacements: tuple[PlanItem, ...]
+    target: StudyTarget
+    deadlines: tuple[tuple[date, datetime | None], ...]
+    exceeds_daily_target: bool
+    after_goal_deadline: bool
+
+
+@dataclass(frozen=True)
+class _RemainingContext:
+    plan: Plan
+    next_plan: Plan | None
+    version: int
+    original: PlanItem
+    original_result: StudyResult
+    target: StudyTarget
+    work: PlanItem
+    items: tuple[PlanItem, ...]
+    recorded_ids: frozenset[int]
+    today: date
+    end: datetime
+    goals: tuple[Goal, ...]
+    best_effort_ids: set[int]
+    daily_target_minutes: int | None
+
+    @property
+    def outstanding(self) -> list[PlanItem]:
+        return [
+            item
+            for item in self.items
+            if not item.is_cancelled and item.id not in self.recorded_ids
+        ]
+
+
+class RemainingStudyService:
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._plans = PlanRepository(db_path)
+        self._results = StudyResultRepository(db_path)
+
+    def can_continue_today(
+        self,
+        *,
+        participant_id: str,
+        item_id: int,
+        now: datetime,
+        requested_time: RequestedTime | None = None,
+    ) -> bool:
+        context = self._context(participant_id, item_id, now)
+        original = context.original
+        if study_date(original) != context.today:
+            return False
+        if original.study_date is not None:
+            return (
+                self._place(participant_id, context, context.work, context.today, now)
+                is not None
+            )
+        assert original.start_at is not None and original.end_at is not None
+        return (
+            self._place(
+                participant_id,
+                context,
+                context.work,
+                context.today,
+                now,
+                within=(original.start_at, original.end_at),
+                requested_time=requested_time,
+            )
+            is not None
+        )
+
+    def propose(
+        self,
+        *,
+        participant_id: str,
+        item_id: int,
+        now: datetime,
+        destination: date | None = None,
+        split_after: int | None = None,
+        requested_time: RequestedTime | None = None,
+    ) -> RemainingPlanChange:
+        context = self._context(participant_id, item_id, now)
+        work = context.work
+        first_piece = None
+        if split_after is not None:
+            if (
+                work.range_start is None
+                or work.range_end is None
+                or not work.range_start <= split_after < work.range_end
+            ):
+                raise RemainingStudyError("残りの範囲の途中で区切ってね。")
+            total_units = work.range_end - work.range_start + 1
+            first_minutes = max(
+                1,
+                ceil(
+                    work.planned_minutes
+                    * (split_after - work.range_start + 1)
+                    / total_units
+                ),
+            )
+            first_piece = self._place(
+                participant_id,
+                context,
+                replace(work, range_end=split_after, planned_minutes=first_minutes),
+                context.today,
+                now,
+            )
+            if first_piece is None:
+                raise RemainingStudyError(
+                    "今日に前半を入れられる枠が見つからなかったよ。"
+                )
+            work = replace(
+                work,
+                range_start=split_after + 1,
+                planned_minutes=max(1, work.planned_minutes - first_minutes),
+            )
+
+        earliest = (
+            context.today + timedelta(days=1)
+            if destination is None or first_piece
+            else context.today
+        )
+        last_day = to_jst(context.end - timedelta(microseconds=1)).date()
+        if destination is not None:
+            if not earliest <= destination <= last_day:
+                raise RemainingStudyError("現在の計画で使える日付を指定してね。")
+            days = (destination,)
+        else:
+            days = tuple(
+                earliest + timedelta(days=i)
+                for i in range((last_day - earliest).days + 1)
+            )
+
+        candidates = []
+        for day in days:
+            proposed = self._place(
+                participant_id, context, work, day, now, requested_time=requested_time
+            )
+            if proposed is not None:
+                exceeds_target = self._exceeds_daily_target(context, proposed)
+                candidates.append((exceeds_target, day, proposed))
+        if not candidates:
+            raise RemainingStudyError(
+                "教材の順番や締切、空いている時間を守れる予定が見つからなかったよ。別の日も指定できるよ。"
+            )
+
+        last_overload, chosen_day, last_piece = min(
+            candidates, key=lambda value: value[:2]
+        )
+        replacements = (
+            (first_piece, last_piece) if first_piece is not None else (last_piece,)
+        )
+        deadlines = tuple(
+            sorted(
+                {
+                    entry
+                    for task in replacements
+                    for entry in self._deadlines(context, task)
+                },
+                key=lambda entry: (
+                    entry[0],
+                    entry[1] or datetime.combine(entry[0], time.max, JST),
+                ),
+            )
+        )
+        return RemainingPlanChange(
+            participant_id=participant_id,
+            plan=context.plan,
+            next_plan=context.next_plan,
+            version=context.version,
+            original=context.original,
+            original_result=context.original_result,
+            items_before=context.items,
+            recorded_ids=context.recorded_ids,
+            today=context.today,
+            destination=chosen_day,
+            requested_time=requested_time,
+            split_after=split_after,
+            replacements=replacements,
+            target=context.target,
+            deadlines=deadlines,
+            exceeds_daily_target=last_overload
+            or (
+                first_piece is not None
+                and self._exceeds_daily_target(context, first_piece)
+            ),
+            after_goal_deadline=any(
+                self._misses_deadline(task, deadline)
+                for task in replacements
+                for deadline in self._deadlines(context, task)
+            ),
+        )
+
+    def approve(
+        self,
+        *,
+        participant_id: str,
+        change: RemainingPlanChange,
+        now: datetime,
+    ) -> tuple[PlanItem, ...]:
+        if (
+            participant_id != change.participant_id
+            or to_jst(now).date() != change.today
+        ):
+            raise RemainingStudyError(
+                "状況が変わったので、最新の予定から調整し直してね。"
+            )
+        with transaction(self._db_path, immediate=True) as connection:
+            # Hold the write lock while re-reading the plan, settings and results and inserting the new work.
+            current = self.propose(
+                participant_id=participant_id,
+                item_id=change.original.id,
+                now=now,
+                destination=change.destination,
+                split_after=change.split_after,
+                requested_time=change.requested_time,
+            )
+            if current != change:
+                raise RemainingStudyError(
+                    "計画や記録が変わったので、最新の予定から調整し直してね。"
+                )
+            return PlanItemLifecycleService(db_path=self._db_path).schedule_remaining(
+                connection,
+                participant_id=participant_id,
+                source=change.original,
+                remaining=change.replacements,
+                now=now,
+            )
+
+    def _context(
+        self, participant_id: str, item_id: int, now: datetime
+    ) -> _RemainingContext:
+        status = PlanVersionStatusService(self._db_path).get_status(
+            participant_id=participant_id, now=now
+        )
+        plan = status.active_plan
+        today = to_jst(now).date()
+        if plan is None:
+            raise RemainingStudyError("有効な計画が見つからなかったよ。")
+        items = tuple(
+            self._plans.list_items(participant_id=participant_id, plan_id=plan.id)
+        )
+        original = next(
+            (item for item in items if item.id == item_id and not item.is_cancelled),
+            None,
+        )
+        results = self._results.list_plan_results(
+            participant_id=participant_id, plan_id=plan.id
+        )
+        result = results.get(item_id)
+        if original is None or result is None or study_date(original) > today:
+            raise RemainingStudyError("今の計画で調整できる記録が見つからなかったよ。")
+        if any(
+            item.carried_from_plan_item_id == item_id
+            and item.origin == PlanItemOrigin.USER_CREATED
+            and not item.is_cancelled
+            for item in items
+        ):
+            raise RemainingStudyError("この残りの作業はすでに計画に入っているよ。")
+        target = StudyTargetRepository(self._db_path).get_by_id(
+            participant_id=participant_id,
+            study_target_id=original.study_target_id,
+        )
+        if target is None or target.archived_at is not None:
+            raise RemainingStudyError("学習対象が見つからなかったよ。")
+        work = remaining_work(original, target, result)
+        if work is None or (
+            work.range_start is not None and target.next_position != work.range_start
+        ):
+            raise RemainingStudyError(
+                "教材の進み具合が変わったので、今の記録を確認してね。"
+            )
+
+        if (
+            work.range_start is not None
+            and work.range_end is not None
+            and not all(
+                any(
+                    span.start_position <= position <= span.end_position
+                    for span in target.ranges
+                )
+                for position in range(work.range_start, work.range_end + 1)
+            )
+        ):
+            raise RemainingStudyError(
+                "教材の学習範囲が変わったので、今の設定を確認してね。"
+            )
+
+        settings = ParticipantRepository(self._db_path).get_time_settings(
+            participant_id
+        )
+        if settings is not None and settings.mode != plan.time_mode:
+            raise RemainingStudyError(
+                "時間設定の方式が変わっているよ。学習計画の画面で予定を見直してね。"
+            )
+        goal_repo = GoalRepository(self._db_path)
+        return _RemainingContext(
+            plan=plan,
+            next_plan=status.next_plan,
+            version=status.current_version,
+            original=original,
+            original_result=result,
+            target=target,
+            work=work,
+            items=items,
+            recorded_ids=frozenset(results),
+            today=today,
+            end=min(plan.horizon_end, status.next_plan.effective_from)
+            if status.next_plan
+            else plan.horizon_end,
+            goals=tuple(
+                goal
+                for goal in goal_repo.list_active_by_participant(participant_id)
+                if goal.study_target_id == target.id
+            ),
+            best_effort_ids=PlanItemLifecycleRepository(
+                self._db_path
+            ).best_effort_goal_ids(
+                participant_id=participant_id,
+                plan_id=plan.id,
+            ),
+            daily_target_minutes=(
+                settings.daily_target_minutes
+                if settings is not None
+                else plan.daily_target_minutes
+            ),
+        )
+
+    def _place(
+        self,
+        participant_id: str,
+        context: _RemainingContext,
+        work: PlanItem,
+        day: date,
+        now: datetime,
+        *,
+        within: tuple[datetime, datetime] | None = None,
+        requested_time: RequestedTime | None = None,
+    ) -> PlanItem | None:
+        day_start = datetime.combine(day, time.min, JST)
+        day_end = day_start + timedelta(days=1)
+        relevant = [
+            item
+            for item in context.outstanding
+            if item.study_target_id == work.study_target_id
+            and item.range_start is not None
+        ]
+        if work.range_end is not None and any(
+            item.range_start <= work.range_end for item in relevant
+        ):
+            return None
+
+        if context.plan.time_mode == PlanningTimeMode.DETAILED:
+            start, end = max(day_start, now), min(day_end, context.end)
+            preferred = (
+                datetime.combine(day, requested_time.start, JST)
+                if requested_time
+                else None
+            )
+            if preferred is not None:
+                start = max(start, preferred)
+            if relevant:
+                end = min(end, *(item.start_at for item in relevant))
+            if within:
+                start, end = max(start, within[0]), min(end, within[1])
+            if start >= end:
+                return None
+            availability = AvailabilityRepository(self._db_path)
+            slots = FreeSlotBuilder().build(
+                window_start=start,
+                window_end=end,
+                weekly_available_times=availability.list_available_times(
+                    participant_id
+                ),
+                extra_available_times=availability.list_extra_available_times(
+                    participant_id
+                ),
+                busy_events=availability.list_busy_events(participant_id),
+                fixed_plan_items=context.outstanding,
+            )
+            duration = ceil(work.planned_minutes / 5) * 5
+            slot = next(
+                (slot for slot in slots if slot.duration_minutes >= duration), None
+            )
+            if slot is None or (
+                requested_time is not None
+                and not requested_time.at_or_after
+                and slot.start_at != preferred
+            ):
+                return None
+            proposed = replace(
+                work,
+                start_at=slot.start_at,
+                end_at=slot.start_at + timedelta(minutes=duration),
+                planned_minutes=duration,
+            )
+        else:
+            if day_end > context.end or any(
+                study_date(item) < day for item in relevant
+            ):
+                return None
+            following_positions = [
+                item.sequence_in_day for item in relevant if item.study_date == day
+            ]
+            sequence = (
+                min(following_positions)
+                if following_positions
+                else 1
+                + max(
+                    (
+                        item.sequence_in_day
+                        for item in context.items
+                        if item.study_date == day
+                    ),
+                    default=-1,
+                )
+            )
+            if (
+                context.original.study_date == day
+                and sequence <= context.original.sequence_in_day
+            ):
+                return None
+            proposed = replace(work, study_date=day, sequence_in_day=sequence)
+
+        if (
+            context.target.deadline_date is not None
+            and day > context.target.deadline_date
+        ):
+            return None
+        if any(
+            goal.id not in context.best_effort_ids
+            and self._misses_deadline(proposed, self._goal_deadline(goal))
+            for goal in self._relevant_goals(context, proposed)
+        ):
+            return None
+        return proposed
+
+    @staticmethod
+    def _relevant_goals(context: _RemainingContext, work: PlanItem) -> list[Goal]:
+        return [
+            goal
+            for goal in context.goals
+            if work.range_start is None
+            or not goal.ranges
+            or any(
+                span.start_position <= work.range_end
+                and work.range_start <= span.end_position
+                for span in goal.ranges
+            )
+        ]
+
+    def _deadlines(
+        self, context: _RemainingContext, work: PlanItem
+    ) -> set[tuple[date, datetime | None]]:
+        deadlines = {
+            self._goal_deadline(goal) for goal in self._relevant_goals(context, work)
+        }
+        if context.target.deadline_date is not None:
+            deadlines.add((context.target.deadline_date, None))
+        return deadlines
+
+    @staticmethod
+    def _goal_deadline(goal: Goal) -> tuple[date, datetime | None]:
+        deadline = to_jst(goal.deadline_at)
+        if goal.deadline_is_date_only:
+            return (deadline.date() - timedelta(days=1), None)
+        return (deadline.date(), deadline)
+
+    @staticmethod
+    def _misses_deadline(
+        item: PlanItem, deadline: tuple[date, datetime | None]
+    ) -> bool:
+        day, exact = deadline
+        if study_date(item) != day or exact is None:
+            return study_date(item) > day
+        # A daily task has no completion time. Keep it before a strict time-of-day deadline.
+        return item.end_at is None or item.end_at > exact
+
+    @staticmethod
+    def _exceeds_daily_target(context: _RemainingContext, item: PlanItem) -> bool:
+        if (
+            context.plan.time_mode != PlanningTimeMode.DAILY_TARGET
+            or context.daily_target_minutes is None
+        ):
+            return False
+        day = study_date(item)
+        other_planned = sum(
+            task.planned_minutes
+            for task in context.outstanding
+            if study_date(task) == day
+        )
+        return other_planned + item.planned_minutes > context.daily_target_minutes

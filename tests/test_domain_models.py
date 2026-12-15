@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
@@ -597,6 +597,37 @@ def test_plan_item_allows_item_ending_at_midnight():
     )
 
     assert item.planned_minutes == 30
+
+
+def test_plan_item_supports_date_and_order_without_clock_times():
+    item = PlanItem(
+        id=1,
+        plan_id=1,
+        study_target_id=1,
+        start_at=None,
+        end_at=None,
+        origin=PlanItemOrigin.SYSTEM_GENERATED,
+        planned_minutes=30,
+        study_date=date(2026, 10, 3),
+        sequence_in_day=0,
+    )
+
+    assert item.study_date == date(2026, 10, 3)
+    assert item.sequence_in_day == 0
+
+
+def test_plan_item_rejects_partial_clock_or_daily_position():
+    with pytest.raises(DomainValidationError):
+        PlanItem(
+            id=1,
+            plan_id=1,
+            study_target_id=1,
+            start_at=None,
+            end_at=None,
+            origin=PlanItemOrigin.SYSTEM_GENERATED,
+            planned_minutes=30,
+            study_date=date(2026, 10, 3),
+        )
 
 
 # =========================================================

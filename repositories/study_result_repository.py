@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from ai.errors import (
@@ -25,8 +25,10 @@ from domain.models import (
     StudyResult,
 )
 from domain.time_rules import (
+    JST,
     from_db_utc,
     to_db_utc,
+    to_jst,
 )
 from planning.progress_sync import (
     ProgressSyncCandidate,
@@ -34,9 +36,9 @@ from planning.progress_sync import (
 )
 from planning.study_result_errors import (
     StudyResultAlreadyExistsError,
+    StudyResultCorrectionLockedError,
     StudyResultNotFoundError,
 )
-
 
 ADJUSTMENT_PROGRESS_SYNC = (
     "PROGRESS_SYNC"
@@ -55,6 +57,62 @@ class StudyResultRepository:
     # =====================================================
     # Read
     # =====================================================
+
+    def list_plan_results(self, *, participant_id: str, plan_id: int) -> dict[int, StudyResult]:
+        connection = connect(self._db_path)
+        try:
+            rows = connection.execute(
+                """
+                SELECT sr.* FROM study_results AS sr
+                JOIN plan_items AS pi ON pi.id = sr.plan_item_id
+                JOIN plans AS p ON p.id = pi.plan_id
+                WHERE sr.participant_id = ? AND p.participant_id = ? AND p.id = ?
+                """,
+                (participant_id, participant_id, plan_id),
+            ).fetchall()
+            return {row["plan_item_id"]: self._row_to_result(row) for row in rows}
+        finally:
+            connection.close()
+
+    def claim_reflection_offer(
+        self, *, participant_id: str, now: datetime, completed_item_id: int | None = None,
+    ) -> bool:
+        today = to_jst(now).date()
+        start = datetime.combine(today, time.min, JST)
+        now_text = to_db_utc(now)
+        today_text = today.isoformat()
+        with transaction(self._db_path) as connection:
+            cursor = connection.execute(
+                """
+                WITH current_plan AS (
+                    SELECT id, horizon_end FROM plans
+                    WHERE participant_id = ? AND effective_from <= ? AND cleared_at IS NULL
+                    ORDER BY version_no DESC LIMIT 1
+                ), today_tasks AS (
+                    SELECT pi.id, sr.status
+                    FROM current_plan AS p
+                    JOIN plan_items AS pi ON pi.plan_id = p.id
+                    LEFT JOIN study_results AS sr ON sr.plan_item_id = pi.id
+                        AND sr.participant_id = ?
+                    WHERE p.horizon_end > ? AND pi.is_cancelled = 0
+                      AND (pi.study_date = ? OR (pi.start_at >= ? AND pi.start_at < ?))
+                )
+                UPDATE participants SET last_chat_reflection_offer_date = ?
+                WHERE id = ? AND (last_chat_reflection_offer_date IS NULL
+                                  OR last_chat_reflection_offer_date < ?)
+                  AND (? IS NULL OR (
+                      EXISTS (SELECT 1 FROM today_tasks WHERE id = ? AND status = 'COMPLETED')
+                      AND NOT EXISTS (SELECT 1 FROM today_tasks WHERE status IS NOT 'COMPLETED')
+                  ))
+                RETURNING id
+                """,
+                (
+                    participant_id, now_text, participant_id, now_text, today_text,
+                    to_db_utc(start), to_db_utc(start + timedelta(days=1)),
+                    today_text, participant_id, today_text, completed_item_id, completed_item_id,
+                ),
+            )
+            return cursor.fetchone() is not None
 
     def get_plan_item(
         self,
@@ -75,6 +133,9 @@ class StudyResultRepository:
                     pi.study_target_id,
                     pi.start_at,
                     pi.end_at,
+                    pi.study_date,
+                    pi.sequence_in_day,
+                    pi.work_description,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -168,6 +229,8 @@ class StudyResultRepository:
                 """
                 SELECT
                     pi.start_at,
+                    pi.study_date,
+                    pi.sequence_in_day,
                     pi.id
                 FROM plan_items AS pi
                 JOIN plans AS p
@@ -199,18 +262,50 @@ class StudyResultRepository:
                 WHERE sr.participant_id = ?
                   AND sr.study_target_id = ?
                   AND (
-                        pi.start_at > ?
-                        OR (
-                            pi.start_at = ?
-                            AND pi.id > ?
+                    COALESCE(pi.study_date, substr(pi.start_at, 1, 10)) >
+                        COALESCE(?, substr(?, 1, 10))
+                    OR (
+                        COALESCE(pi.study_date, substr(pi.start_at, 1, 10)) =
+                            COALESCE(?, substr(?, 1, 10))
+                        AND COALESCE(
+                            pi.sequence_in_day,
+                            CAST(strftime('%H%M', pi.start_at) AS INTEGER),
+                            0
+                        ) > COALESCE(
+                            ?,
+                            CAST(strftime('%H%M', ?) AS INTEGER),
+                            0
                         )
+                    )
+                    OR (
+                        COALESCE(pi.study_date, substr(pi.start_at, 1, 10)) =
+                            COALESCE(?, substr(?, 1, 10))
+                        AND COALESCE(
+                            pi.sequence_in_day,
+                            CAST(strftime('%H%M', pi.start_at) AS INTEGER),
+                            0
+                        ) = COALESCE(
+                            ?,
+                            CAST(strftime('%H%M', ?) AS INTEGER),
+                            0
+                        )
+                        AND pi.id > ?
+                    )
                   )
                 LIMIT 1
                 """,
                 (
                     participant_id,
                     study_target_id,
+                    current["study_date"],
                     current["start_at"],
+                    current["study_date"],
+                    current["start_at"],
+                    current["sequence_in_day"],
+                    current["start_at"],
+                    current["study_date"],
+                    current["start_at"],
+                    current["sequence_in_day"],
                     current["start_at"],
                     plan_item_id,
                 ),
@@ -253,6 +348,7 @@ class StudyResultRepository:
                 FROM plans
                 WHERE participant_id = ?
                   AND effective_from <= ?
+                  AND cleared_at IS NULL
                 ORDER BY version_no DESC
                 LIMIT 1
                 """,
@@ -286,6 +382,9 @@ class StudyResultRepository:
                     pi.study_target_id,
                     pi.start_at,
                     pi.end_at,
+                    pi.study_date,
+                    pi.sequence_in_day,
+                    pi.work_description,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -302,10 +401,14 @@ class StudyResultRepository:
                   AND st.participant_id = ?
                   AND st.kind = 'MATERIAL'
                   AND pi.is_cancelled = 0
-                  AND sr.id IS NULL
-                  AND pi.start_at <= ?
+                                    AND sr.id IS NULL
+                                    AND (
+                                                (pi.study_date IS NOT NULL AND pi.study_date <= ?)
+                                                OR (pi.start_at IS NOT NULL AND pi.start_at <= ?)
+                                    )
                 ORDER BY
-                    pi.start_at,
+                                        COALESCE(pi.study_date, pi.start_at),
+                                        COALESCE(pi.sequence_in_day, 0),
                     pi.id
                 """,
                 (
@@ -313,6 +416,7 @@ class StudyResultRepository:
                         plan_row["id"]
                     ),
                     participant_id,
+                    to_jst(now).date().isoformat(),
                     to_db_utc(
                         now
                     ),
@@ -340,6 +444,7 @@ class StudyResultRepository:
         study_target_id: int,
         now: datetime,
         source_planning_data_version: int,
+        exclude_plan_item_id: int | None = None,
     ) -> tuple[
         ProgressSyncCandidate,
         ...,
@@ -358,11 +463,14 @@ class StudyResultRepository:
                     created_at,
                     effective_from,
                     horizon_end,
-                    source_planning_data_version
+                    source_planning_data_version,
+                    planning_time_mode,
+                    daily_target_minutes
                 FROM plans
                 WHERE participant_id = ?
                   AND horizon_end > ?
                   AND source_planning_data_version = ?
+                  AND cleared_at IS NULL
                 ORDER BY version_no
                 """,
                 (
@@ -426,6 +534,9 @@ class StudyResultRepository:
                         pi.study_target_id,
                         pi.start_at,
                         pi.end_at,
+                        pi.study_date,
+                        pi.sequence_in_day,
+                        pi.work_description,
                         pi.origin,
                         pi.is_cancelled,
                         pi.cancelled_at,
@@ -437,14 +548,22 @@ class StudyResultRepository:
                     WHERE pi.plan_id = ?
                       AND pi.study_target_id = ?
                       AND pi.is_cancelled = 0
-                      AND pi.start_at > ?
+                      AND pi.id IS NOT ?
+                      AND NOT EXISTS (SELECT 1 FROM study_results WHERE plan_item_id = pi.id)
+                                            AND (
+                                                        (pi.study_date IS NOT NULL AND pi.study_date > ?)
+                                                        OR (pi.start_at IS NOT NULL AND pi.start_at > ?)
+                                            )
                     ORDER BY
-                        pi.start_at,
+                                                COALESCE(pi.study_date, pi.start_at),
+                                                COALESCE(pi.sequence_in_day, 0),
                         pi.id
                     """,
                     (
                         plan.id,
                         study_target_id,
+                        exclude_plan_item_id,
+                        to_jst(now).date().isoformat(),
                         to_db_utc(
                             now
                         ),
@@ -796,6 +915,7 @@ class StudyResultRepository:
                 connection,
                 previous,
             )
+            self._cancel_remaining_after_correction(connection, previous, updated, now=now)
 
             self._insert_revision(
                 connection,
@@ -884,11 +1004,15 @@ class StudyResultRepository:
                 expected_planning_data_version=(
                     expected_planning_data_version
                 ),
+                allow_cleared=True,
             )
 
             self._assert_result_current(
                 connection,
                 previous,
+            )
+            changed_plans = self._cancel_remaining_after_correction(
+                connection, previous, updated, now=now,
             )
 
             self._insert_revision(
@@ -954,7 +1078,7 @@ class StudyResultRepository:
                     participant_id
                 ),
                 decisions=(
-                    sync_decisions
+                    tuple(decision for decision in sync_decisions if decision.plan_id not in changed_plans)
                 ),
                 old_version=(
                     expected_planning_data_version
@@ -970,11 +1094,43 @@ class StudyResultRepository:
     # =====================================================
 
     @staticmethod
+    def _cancel_remaining_after_correction(
+        connection: sqlite3.Connection,
+        previous: StudyResult,
+        updated: StudyResult,
+        *,
+        now: datetime,
+    ) -> set[int]:
+        if (previous.status, previous.actual_end_position, previous.actual_minutes) == (
+            updated.status, updated.actual_end_position, updated.actual_minutes,
+        ):
+            return set()
+        items = connection.execute(
+            """
+            SELECT pi.id, pi.plan_id, sr.id AS result_id
+            FROM plan_items AS pi
+            JOIN plans AS p ON p.id = pi.plan_id
+            LEFT JOIN study_results AS sr ON sr.plan_item_id = pi.id
+            WHERE p.participant_id = ? AND pi.carried_from_plan_item_id = ?
+              AND pi.origin = 'USER_CREATED' AND pi.is_cancelled = 0
+            """,
+            (previous.participant_id, previous.plan_item_id),
+        ).fetchall()
+        if any(item["result_id"] is not None for item in items):
+            raise StudyResultCorrectionLockedError("A result already exists for the scheduled remainder")
+        connection.executemany(
+            "UPDATE plan_items SET is_cancelled = 1, cancelled_at = ? WHERE id = ?",
+            [(to_db_utc(now), item["id"]) for item in items],
+        )
+        return {int(item["plan_id"]) for item in items}
+
+    @staticmethod
     def _assert_plan_item_owned(
         connection: sqlite3.Connection,
         *,
         participant_id: str,
         plan_item_id: int,
+        allow_cleared: bool = False,
     ) -> None:
         row = connection.execute(
             """
@@ -984,10 +1140,12 @@ class StudyResultRepository:
               ON p.id = pi.plan_id
             WHERE p.participant_id = ?
               AND pi.id = ?
+              AND (? OR p.cleared_at IS NULL)
             """,
             (
                 participant_id,
                 plan_item_id,
+                allow_cleared,
             ),
         ).fetchone()
 
@@ -1004,6 +1162,7 @@ class StudyResultRepository:
         plan_item: PlanItem,
         expected_old_next_position: int,
         expected_planning_data_version: int,
+        allow_cleared: bool = False,
     ) -> None:
         participant = connection.execute(
             """
@@ -1069,6 +1228,7 @@ class StudyResultRepository:
             plan_item_id=(
                 plan_item.id
             ),
+            allow_cleared=allow_cleared,
         )
 
     @staticmethod
@@ -1240,6 +1400,7 @@ class StudyResultRepository:
                 WHERE participant_id = ?
                   AND id = ?
                   AND source_planning_data_version = ?
+                  AND cleared_at IS NULL
                 """,
                 (
                     new_version,
@@ -1427,11 +1588,15 @@ class StudyResultRepository:
                     "study_target_id"
                 ]
             ),
-            start_at=from_db_utc(
-                row["start_at"]
+            start_at=(
+                from_db_utc(row["start_at"])
+                if row["start_at"] is not None
+                else None
             ),
-            end_at=from_db_utc(
-                row["end_at"]
+            end_at=(
+                from_db_utc(row["end_at"])
+                if row["end_at"] is not None
+                else None
             ),
             origin=PlanItemOrigin(
                 row["origin"]
@@ -1461,6 +1626,17 @@ class StudyResultRepository:
                 )
                 else None
             ),
+            study_date=(
+                date.fromisoformat(row["study_date"])
+                if row["study_date"] is not None
+                else None
+            ),
+            sequence_in_day=(
+                int(row["sequence_in_day"])
+                if row["sequence_in_day"] is not None
+                else None
+            ),
+            work_description=row["work_description"],
             is_cancelled=bool(
                 row["is_cancelled"]
             ),
@@ -1582,10 +1758,12 @@ class StudyResultRepository:
                 ),
                 "start_at": to_db_utc(
                     item.start_at
-                ),
+                ) if item.start_at is not None else None,
                 "end_at": to_db_utc(
                     item.end_at
-                ),
+                ) if item.end_at is not None else None,
+                "study_date": item.study_date.isoformat() if item.study_date is not None else None,
+                "sequence_in_day": item.sequence_in_day,
                 "origin": (
                     item.origin.value
                 ),

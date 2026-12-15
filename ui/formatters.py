@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 from domain.enums import (
     Importance,
+    PlanItemOrigin,
     StudyTargetKind,
     UnitType,
 )
@@ -40,8 +41,10 @@ PLAN_STATE_LABELS = {
 
 
 def format_datetime(
-    value: datetime,
+    value: datetime | None,
 ) -> str:
+    if value is None:
+        return ""
     local = to_jst(
         value
     )
@@ -52,8 +55,10 @@ def format_datetime(
 
 
 def format_time(
-    value: datetime,
+    value: datetime | None,
 ) -> str:
+    if value is None:
+        return ""
     local = to_jst(
         value
     )
@@ -127,7 +132,15 @@ def format_plan_item_work(
             f"{unit_label}{position_label}"
         )
 
-    return target.title
+    return item.work_description or target.title
+
+
+def scheduled_remainder_sources(items: Sequence[PlanItem]) -> set[int]:
+    return {
+        item.carried_from_plan_item_id for item in items
+        if item.origin == PlanItemOrigin.USER_CREATED and not item.is_cancelled
+        and item.carried_from_plan_item_id is not None
+    }
 
 
 def group_adjacent_plan_items(
@@ -136,10 +149,7 @@ def group_adjacent_plan_items(
     """Same-day items for one target become one display card only if adjacent."""
     ordered_items = sorted(
         items,
-        key=lambda item: (
-            item.start_at,
-            item.id,
-        ),
+        key=_plan_item_sort_key,
     )
 
     groups: list[list[PlanItem]] = []
@@ -150,10 +160,20 @@ def group_adjacent_plan_items(
             can_group = (
                 not item.is_cancelled
                 and not previous.is_cancelled
+                and not (
+                    item.origin == PlanItemOrigin.USER_CREATED and item.carried_from_plan_item_id is not None
+                    or previous.origin == PlanItemOrigin.USER_CREATED and previous.carried_from_plan_item_id is not None
+                )
                 and item.study_target_id
                 == previous.study_target_id
-                and to_jst(item.start_at).date()
-                == to_jst(previous.start_at).date()
+                and _plan_item_study_date(item)
+                == _plan_item_study_date(previous)
+                and (
+                    item.sequence_in_day is None
+                    or previous.sequence_in_day is None
+                    or item.sequence_in_day
+                    == previous.sequence_in_day + 1
+                )
             )
             if can_group:
                 groups[-1].append(item)
@@ -165,6 +185,20 @@ def group_adjacent_plan_items(
         tuple(group)
         for group in groups
     ]
+
+
+def _plan_item_study_date(item: PlanItem):
+    if item.study_date is not None:
+        return item.study_date
+    assert item.start_at is not None
+    return to_jst(item.start_at).date()
+
+
+def _plan_item_sort_key(item: PlanItem):
+    if item.study_date is not None:
+        return (item.study_date, 1, item.sequence_in_day, item.id)
+    assert item.start_at is not None
+    return (to_jst(item.start_at).date(), 0, item.start_at, item.id)
 
 
 def format_plan_items_work(
@@ -184,7 +218,11 @@ def format_plan_items_work(
         )
 
     if target.kind != StudyTargetKind.MATERIAL:
-        return target.title
+        descriptions = list(dict.fromkeys(
+            item.work_description or target.title
+            for item in items
+        ))
+        return "、".join(descriptions)
 
     ranges: list[list[int]] = []
 

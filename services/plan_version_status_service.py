@@ -61,7 +61,8 @@ class PlanVersionStatusService:
             )
 
         plans = self._plans.list_by_participant(
-            participant_id
+            participant_id,
+            include_cleared=False,
         )
 
         # PlanResolverの選択規則に合わせる。

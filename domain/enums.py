@@ -46,6 +46,12 @@ class PlanOperationType(str, Enum):
     REPLAN_TOMORROW = "REPLAN_TOMORROW"
 
 
+class PlanningTimeMode(str, Enum):
+    DETAILED = "DETAILED"
+    DAILY_TARGET = "DAILY_TARGET"
+    UNSPECIFIED = "UNSPECIFIED"
+
+
 class AttemptStatus(str, Enum):
     IN_PROGRESS = "IN_PROGRESS"
     SUCCEEDED = "SUCCEEDED"

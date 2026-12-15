@@ -7,6 +7,7 @@ from domain.enums import (
     GoalType,
     Importance,
     PlanItemOrigin,
+    PlanningTimeMode,
     PlanOperationType,
     StudyResultStatus,
     StudyTargetKind,
@@ -163,6 +164,12 @@ class LearningPolicy:
 
 
 @dataclass(frozen=True)
+class ParticipantTimeSettings:
+    mode: PlanningTimeMode | None
+    daily_target_minutes: int | None = None
+
+
+@dataclass(frozen=True)
 class AvailableTime:
     weekday: int
     start_minute_of_day: int
@@ -221,6 +228,8 @@ class Plan:
     effective_from: datetime
     horizon_end: datetime
     source_planning_data_version: int
+    time_mode: PlanningTimeMode = PlanningTimeMode.DETAILED
+    daily_target_minutes: int | None = None
 
     def __post_init__(self) -> None:
         ensure_aware(self.created_at)
@@ -253,50 +262,79 @@ class PlanItem:
     id: int
     plan_id: int
     study_target_id: int
-    start_at: datetime
-    end_at: datetime
+    start_at: datetime | None
+    end_at: datetime | None
     origin: PlanItemOrigin
     planned_minutes: int
 
     range_start: int | None = None
     range_end: int | None = None
+    study_date: date | None = None
+    sequence_in_day: int | None = None
+    work_description: str | None = None
 
     is_cancelled: bool = False
     cancelled_at: datetime | None = None
     carried_from_plan_item_id: int | None = None
 
     def __post_init__(self) -> None:
-        ensure_aware(self.start_at)
-        ensure_aware(self.end_at)
+        if (self.start_at is None) != (self.end_at is None):
+            raise DomainValidationError(
+                "PlanItem clock times must be provided together"
+            )
+        if (self.study_date is None) != (self.sequence_in_day is None):
+            raise DomainValidationError(
+                "PlanItem daily date and sequence must be provided together"
+            )
+
+        has_clock_times = (
+            self.start_at is not None
+            and self.end_at is not None
+        )
+        has_daily_position = (
+            self.study_date is not None
+            and self.sequence_in_day is not None
+        )
+
+        if has_clock_times == has_daily_position:
+            raise DomainValidationError(
+                "PlanItem requires either clock times or a daily position"
+            )
+
+        if has_clock_times:
+            assert self.start_at is not None
+            assert self.end_at is not None
+            ensure_aware(self.start_at)
+            ensure_aware(self.end_at)
+        elif self.sequence_in_day is not None and self.sequence_in_day < 0:
+            raise DomainValidationError(
+                "sequence_in_day must be non-negative"
+            )
 
         if self.cancelled_at is not None:
             ensure_aware(self.cancelled_at)
 
-        if self.start_at >= self.end_at:
-            raise InvalidTimeRangeError(
-                "PlanItem start_at must be earlier than end_at"
+        if has_clock_times:
+            assert self.start_at is not None
+            assert self.end_at is not None
+            if self.start_at >= self.end_at:
+                raise InvalidTimeRangeError(
+                    "PlanItem start_at must be earlier than end_at"
+                )
+
+            start_jst = to_jst(self.start_at)
+            end_jst = to_jst(self.end_at)
+
+            same_calendar_day = start_jst.date() == end_jst.date()
+            ends_exactly_at_next_midnight = (
+                end_jst.date() == start_jst.date() + timedelta(days=1)
+                and end_jst.time() == time(0, 0)
             )
 
-        start_jst = to_jst(self.start_at)
-        end_jst = to_jst(self.end_at)
-
-        same_calendar_day = (
-            start_jst.date() == end_jst.date()
-        )
-
-        ends_exactly_at_next_midnight = (
-            end_jst.date()
-            == start_jst.date() + timedelta(days=1)
-            and end_jst.time() == time(0, 0)
-        )
-
-        if not (
-            same_calendar_day
-            or ends_exactly_at_next_midnight
-        ):
-            raise InvalidTimeRangeError(
-                "PlanItem must fit within one JST calendar day"
-            )
+            if not (same_calendar_day or ends_exactly_at_next_midnight):
+                raise InvalidTimeRangeError(
+                    "PlanItem must fit within one JST calendar day"
+                )
 
         if self.planned_minutes <= 0:
             raise DomainValidationError(

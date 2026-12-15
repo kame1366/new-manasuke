@@ -152,8 +152,8 @@ class MaterialProgressSyncPlanner:
         items = sorted(
             candidate.future_plan_items,
             key=lambda item: (
-                item.start_at,
-                item.end_at,
+                item.study_date if item.study_date is not None else item.start_at,
+                item.sequence_in_day if item.sequence_in_day is not None else item.end_at,
                 item.id,
             ),
         )

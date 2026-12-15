@@ -9,6 +9,8 @@ from streamlit.testing.v1 import AppTest
 
 from domain.enums import (
     PlanItemOrigin,
+    PlanningTimeMode,
+    StudyResultStatus,
     StudyTargetKind,
     UnitType,
 )
@@ -20,8 +22,11 @@ from domain.models import (
 )
 from domain.time_rules import JST, now_jst, to_db_utc
 from repositories.participant_repository import ParticipantRepository
+from repositories.plan_repository import PlanRepository
+from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
 from scripts.migrate import run_migrations
+from services.study_target_archive_service import StudyTargetArchiveService
 from ui.readiness import has_available_time
 from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
 
@@ -58,7 +63,7 @@ def test_weekly_availability_counts_when_no_dated_adjustment_exists():
     )
 
 
-def test_first_use_home_shows_guidance_without_requiring_a_goal(
+def test_first_use_home_shows_two_setup_cards_in_one_row(
     monkeypatch,
     tmp_path,
 ):
@@ -75,27 +80,28 @@ def test_first_use_home_shows_guidance_without_requiring_a_goal(
     app.run()
 
     assert not app.exception
-    markdown = "\n".join(element.value for element in app.markdown)
-    assert "STEP 1" in markdown
-    assert "STEP 4" in markdown
-    assert "目標（任意）" in markdown
-    assert "今日の学習予定を確認し、次の操作へ進みましょう。" not in {
-        element.value for element in app.caption
-    }
+    (row,) = [block for block in app.main.get("flex_container") if block.get("column")]
+    card_headings = [[entry.value for entry in column.markdown] for column in row.get("column")]
+    assert card_headings == [
+        ["**STEP 1｜学習対象**"],
+        ["**STEP 2｜学習計画**"],
+    ]
 
-    app.button(key="dashboard-setup-goals").click().run()
+    app.button(key="dashboard-setup-plan").click().run()
     assert not app.exception
-    assert app.title[-1].value == "学習設定"
+    assert app.title[-1].value == "学習計画"
 
 
 def test_home_hides_quick_links_below_today_summary(
     monkeypatch,
     tmp_path,
+    theme_target,
 ):
     db_path = tmp_path / "dashboard-plan.db"
     run_migrations(db_path)
-    participant_id = "dashboard-user"
+    participant_id = theme_target.participant_id
     ParticipantRepository(db_path).create(participant_id, now_jst())
+    StudyTargetRepository(db_path).create(theme_target)
 
     _insert_active_plan(db_path, participant_id)
 
@@ -108,6 +114,7 @@ def test_home_hides_quick_links_below_today_summary(
     app.run()
 
     assert not app.exception
+    assert "今日の予定" in {heading.value for heading in app.subheader}
     button_labels = {button.label for button in app.button}
     assert "今日の学習を確認する" not in button_labels
     assert "学習設定を変更する" not in button_labels
@@ -115,6 +122,57 @@ def test_home_hides_quick_links_below_today_summary(
         element.label == "7日間の学習計画を見る"
         for element in app.get("page_link")
     )
+
+
+@pytest.mark.parametrize("clear_plan", [False, True])
+def test_home_returns_to_setup_after_the_last_target_is_archived(
+    monkeypatch,
+    tmp_path,
+    theme_target,
+    clear_plan,
+):
+    db_path = tmp_path / "dashboard-reset.db"
+    run_migrations(db_path)
+    participant_id = theme_target.participant_id
+    participants = ParticipantRepository(db_path)
+    participants.create(participant_id, now_jst())
+    target_id = StudyTargetRepository(db_path).create(theme_target)
+    _insert_active_plan(db_path, participant_id)
+    plans = PlanRepository(db_path)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    assert "今日の予定" in {heading.value for heading in app.subheader}
+
+    if clear_plan:
+        assert plans.clear_plans(participant_id=participant_id, now=now_jst())
+        app.run()
+        assert any(button.key == "dashboard-no-plan" for button in app.button)
+
+    settings_version = participants.get_planning_data_version(participant_id)
+    assert settings_version is not None
+    StudyTargetArchiveService(db_path).archive_study_target(
+        participant_id=participant_id,
+        study_target_id=target_id,
+        expected_version=settings_version,
+    )
+    app.run()
+
+    assert not app.exception
+    assert len(plans.list_by_participant(participant_id)) == 1
+    assert {heading.value for heading in app.subheader} == {"学習を始める準備"}
+    assert [entry.value for entry in app.markdown if entry.value.startswith("**STEP")] == [
+        "**STEP 1｜学習対象**",
+        "**STEP 2｜学習計画**",
+    ]
+    assert app.button(key="dashboard-setup-plan").label == (
+        "学習計画を作成する" if clear_plan else "学習計画を確認する"
+    )
+    app.button(key="dashboard-setup-targets").click().run()
+    assert not app.exception
+    assert app.title[-1].value == "学習設定"
 
 
 def _insert_active_plan(db_path, participant_id):
@@ -150,7 +208,7 @@ def _insert_active_plan(db_path, participant_id):
         )
 
 
-def test_today_summary_renders_four_metrics(
+def test_study_record_page_is_read_only_without_history(
     monkeypatch,
     tmp_path,
 ):
@@ -176,28 +234,17 @@ def test_today_summary_renders_four_metrics(
     app.run()
 
     assert not app.exception
-    metrics = app.get("metric")
-    assert [
-        metric.label
-        for metric in metrics
-    ] == [
-        "今日の予定",
-        "予定時間",
-        "記録済み",
-        "未記録",
-    ]
-    assert [
-        metric.value
-        for metric in metrics
-    ] == [
-        "0件",
-        "0分",
-        "0件",
-        "0件",
-    ]
+    assert app.title[-1].value == "学習記録"
+    assert any(
+        element.value == "まだ学習実績はありません。"
+        for element in app.info
+    )
+    assert not app.radio
+    assert not app.get("form")
+    assert len(app.sidebar.chat_input) == 1
 
 
-def test_material_result_card_is_hidden_after_recording(
+def test_today_task_links_to_chat_instead_of_inline_result_form(
     monkeypatch,
     tmp_path,
 ):
@@ -291,33 +338,80 @@ def test_material_result_card_is_hidden_after_recording(
     app.run()
 
     assert not app.exception
-    assert app.radio[0].options == [
-        "完了",
-        "やらなかった",
-    ]
-    assert any(
-        element.value
-        == "一度記録するとカードは非表示になり、記録を修正できません。"
-        for element in app.caption
-    )
-
-    app.radio[0].set_value("完了")
-    next(
+    assert not app.radio
+    assert "/未着手" not in {button.label for button in app.button}
+    record_button = next(
         button
         for button in app.button
-        if button.label == "実績を保存"
-    ).click().run()
+        if button.label == "Manasuke君で記録する"
+    )
+    record_button.click().run()
 
     assert not app.exception
-    assert not app.radio
-    assert not any(
-        button.label == "記録を修正する"
-        for button in app.button
-    )
     assert any(
-        element.value == "今日の学習予定はすべて記録済みです。"
-        for element in app.success
+        key == f"manasuke_chat_{participant_id}_selected_item_id"
+        and value == 1
+        for key, value in app.session_state.items()
     )
+
+    app.sidebar.chat_input[0].set_value("/完了").run()
+    assert app.sidebar.selectbox[0].value == 1
+    next(button for button in app.sidebar.button if button.label == "記録を保存").click().run()
+
+    assert not app.exception
+    result = StudyResultRepository(db_path).get_by_plan_item(
+        participant_id=participant_id,
+        plan_item_id=1,
+    )
+    assert result is not None
+    assert result.status.value == "COMPLETED"
+
+    app.sidebar.chat_input[0].set_value("/記録の訂正").run()
+    app.sidebar.selectbox[0].select(1).run()
+    assert not app.exception
+    save_button = next(
+        button
+        for button in app.button
+        if button.label == "訂正を保存"
+    )
+    assert save_button.proto.disabled
+
+    next(
+        selectbox
+        for selectbox in app.selectbox
+        if selectbox.label == "訂正後の結果"
+    ).select(StudyResultStatus.NOT_DONE).run()
+    app.sidebar.checkbox[0].check().run()
+    save_button = next(
+        button
+        for button in app.button
+        if button.label == "訂正を保存"
+    )
+    assert not save_button.proto.disabled
+    save_button.click().run()
+    assert not app.exception
+    assert not app.error
+    result = StudyResultRepository(db_path).get_by_plan_item(
+        participant_id=participant_id,
+        plan_item_id=1,
+    )
+    assert result is not None
+    assert result.status == StudyResultStatus.NOT_DONE
+
+    monkeypatch.setattr(st, "page_link", lambda *args, **kwargs: None)
+    history_app = AppTest.from_file(
+        Path(__file__).resolve().parents[1]
+        / "pages"
+        / "03_today_and_results.py"
+    ).run()
+    history_app.session_state[SESSION_AUTHENTICATED] = True
+    history_app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    history_app.run()
+
+    assert not history_app.exception
+    assert "Manasuke君で訂正" not in {
+        button.label for button in history_app.button
+    }
 
 
 @pytest.mark.parametrize(
@@ -424,6 +518,19 @@ def test_weekly_availability_editor_can_add_a_time_slot(
     run_migrations(db_path)
     participant_id = "dashboard-user"
     ParticipantRepository(db_path).create(participant_id, now_jst())
+    StudyTargetRepository(db_path).create(
+        StudyTarget(
+            id=0,
+            participant_id=participant_id,
+            kind=StudyTargetKind.THEME,
+            title="英作文練習",
+        )
+    )
+    ParticipantRepository(db_path).save_time_settings(
+        participant_id=participant_id,
+        mode=PlanningTimeMode.DETAILED,
+        daily_target_minutes=None,
+    )
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
 
     app = AppTest.from_file(

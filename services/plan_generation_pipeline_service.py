@@ -23,10 +23,13 @@ from ai.planning_output_validator import (
     PlanningOutputValidator,
 )
 from config import get_settings
+from db.connection import transaction
 from domain.enums import (
     AttemptStage,
     AttemptStatus,
     GoalMode,
+    PlanItemOrigin,
+    PlanningTimeMode,
     PlanOperationType,
     StudyTargetKind,
 )
@@ -53,9 +56,11 @@ from planning.attempt_errors import (
     DeadlineSelectionInfeasibleError,
     PlanValidationFailedError,
 )
+from planning.daily_plan_allocator import allocate_daily_work
 from planning.feasibility_analyzer import (
     DeadlineFeasibilityAnalyzer,
     FeasibilityResult,
+    GoalFeasibilityResult,
 )
 from planning.free_slot_builder import (
     FreeSlot,
@@ -210,6 +215,10 @@ class _SourceData:
         StudyTarget,
         ...,
     ]
+
+    time_mode: PlanningTimeMode | None
+
+    daily_target_minutes: int | None
 
     goals: tuple[
         Goal,
@@ -611,6 +620,20 @@ class PlanGenerationPipelineService:
                 for goal
                 in prepared.source.goals
             }
+
+            if prepared.source.time_mode is None:
+                raise SourceDataIncompleteError(
+                    "時間設定モードを選んでから計画を作成してください。"
+                )
+
+            if prepared.source.time_mode != PlanningTimeMode.DETAILED:
+                return self._generate_daily_plan(
+                    participant_id=participant_id,
+                    attempt=attempt,
+                    prepared=prepared,
+                    strict_goal_ids=all_goal_ids,
+                    now=now,
+                )
 
             # --------------------------------------
             # Baseline:
@@ -1365,6 +1388,110 @@ class PlanGenerationPipelineService:
     # Context
     # =====================================================
 
+    def _generate_daily_plan(
+        self,
+        *,
+        participant_id: str,
+        attempt: PlanGenerationAttempt,
+        prepared: _PreparedContext,
+        strict_goal_ids: set[int],
+        now: datetime,
+    ) -> PlanGenerationPipelineResult:
+        mode = prepared.source.time_mode
+        assert mode in {
+            PlanningTimeMode.DAILY_TARGET,
+            PlanningTimeMode.UNSPECIFIED,
+        }
+        allocation = allocate_daily_work(
+            study_targets=prepared.source.study_targets,
+            goals=prepared.source.goals,
+            learning_policies=prepared.source.learning_policies,
+            work_segments=prepared.work_segments,
+            effective_from=prepared.effective_from,
+            horizon_end=prepared.horizon_end,
+            mode=mode,
+            daily_target_minutes=(
+                prepared.source.daily_target_minutes
+                if mode == PlanningTimeMode.DAILY_TARGET
+                else None
+            ),
+        )
+
+        goal_results = tuple(
+            GoalFeasibilityResult(
+                goal_id=goal.id,
+                individually_feasible=True,
+                estimated_required_minutes=math.ceil(
+                    sum(
+                        segment.estimated_minutes
+                        for segment in prepared.work_segments
+                        if goal.id in segment.required_by_goal_ids
+                    )
+                ),
+                individual_shortage_minutes=0,
+                projected_capacity_minutes=0,
+            )
+            for goal in prepared.source.goals
+        )
+        required_minutes = math.ceil(
+            sum(segment.estimated_minutes for segment in prepared.work_segments)
+        )
+        feasibility = FeasibilityResult(
+            total_projected_capacity_minutes=required_minutes,
+            normalized_required_minutes=required_minutes,
+            aggregate_shortage_minutes=0,
+            strict_set_feasible=True,
+            goal_results=goal_results,
+            deadline_snapshots=(),
+        )
+        self._attempt_service.record_baseline(
+            participant_id=participant_id,
+            attempt_id=attempt.id,
+            result=feasibility,
+            now=now,
+        )
+
+        with transaction(self._db_path) as connection:
+            current_attempt = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                connection,
+                participant_id=participant_id,
+                attempt_id=attempt.id,
+                expected_stage=AttemptStage.AI_PLANNING,
+            )
+            PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                connection,
+                participant_id=participant_id,
+                attempt=current_attempt,
+            )
+            PlanGenerationAttemptRepository.advance_stage_in_transaction(
+                connection,
+                participant_id=participant_id,
+                attempt_id=attempt.id,
+                next_stage=AttemptStage.SCHEDULING,
+                now=now,
+            )
+
+        plan = self._plan_repository.save_generated_daily_plan_atomic(
+            participant_id=participant_id,
+            attempt_id=attempt.id,
+            effective_from=prepared.effective_from,
+            horizon_end=prepared.horizon_end,
+            tasks=allocation.tasks,
+            time_mode=mode,
+            daily_target_minutes=(
+                prepared.source.daily_target_minutes
+                if mode == PlanningTimeMode.DAILY_TARGET
+                else None
+            ),
+            now=now,
+        )
+        return PlanGenerationPipelineResult(
+            attempt_id=attempt.id,
+            stage=AttemptStage.SCHEDULING,
+            plan=plan,
+            feasibility=feasibility,
+        )
+
     def _prepare_context(
         self,
         *,
@@ -1419,10 +1546,9 @@ class PlanGenerationPipelineService:
             )
         )
 
-        free_slots = tuple(
-            self
-            ._free_slot_builder
-            .build(
+        free_slots = (
+            tuple(
+                self._free_slot_builder.build(
                 window_start=(
                     effective_from
                 ),
@@ -1444,6 +1570,9 @@ class PlanGenerationPipelineService:
                     fixed_plan_items
                 ),
             )
+            )
+            if source.time_mode == PlanningTimeMode.DETAILED
+            else ()
         )
 
         work_segments = tuple(
@@ -1487,6 +1616,10 @@ class PlanGenerationPipelineService:
         self,
         participant_id: str,
     ) -> _SourceData:
+
+        time_settings = ParticipantRepository(
+            self._db_path
+        ).get_time_settings(participant_id)
 
 
         # アーカイブされていない学習対象のみ取得
@@ -1586,6 +1719,16 @@ class PlanGenerationPipelineService:
         return _SourceData(
             study_targets=(
                 study_targets
+            ),
+            time_mode=(
+                time_settings.mode
+                if time_settings is not None
+                else None
+            ),
+            daily_target_minutes=(
+                time_settings.daily_target_minutes
+                if time_settings is not None
+                else None
             ),
             goals=goals,
             learning_policies=(
@@ -1707,6 +1850,27 @@ class PlanGenerationPipelineService:
             )
         )
 
+        if source_plan.time_mode != PlanningTimeMode.DETAILED:
+            effective_date = to_jst(effective_from).date()
+            uncarryable_items = [
+                item
+                for item in plan_items
+                if item.origin == PlanItemOrigin.USER_MODIFIED
+                and not item.is_cancelled
+                and item.study_date is not None
+                and item.study_date >= effective_date
+                and self._study_result_repository.get_by_plan_item(
+                    participant_id=participant_id,
+                    plan_item_id=item.id,
+                )
+                is None
+            ]
+            if uncarryable_items:
+                raise UserModifiedConflictError(
+                    "日別計画の手動調整済み未完了項目をこの形式では安全に引き継げません。"
+                    "元の計画は保持されています。手動調整を戻してから再計画してください。"
+                )
+
         # 今後の計画に含めるStudyTargetのID
         active_target_ids = {
             target.id
@@ -1751,7 +1915,8 @@ class PlanGenerationPipelineService:
             self
             ._plan_repository
             .list_by_participant(
-                participant_id
+                participant_id,
+                include_cleared=False,
             )
         )
 

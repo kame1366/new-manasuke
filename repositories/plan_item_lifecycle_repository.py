@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -27,8 +28,8 @@ from planning.plan_item_lifecycle_errors import (
     PlanItemAlreadyChangedError,
 )
 
-
 ADJUSTMENT_USER_EDIT = "USER_EDIT"
+ADJUSTMENT_SCHEDULE_REMAINING = "SCHEDULE_REMAINING"
 
 
 class PlanItemLifecycleRepository:
@@ -39,6 +40,82 @@ class PlanItemLifecycleRepository:
         self._db_path = Path(
             db_path
         )
+
+    def best_effort_goal_ids(self, *, participant_id: str, plan_id: int) -> set[int]:
+        connection = connect(self._db_path)
+        try:
+            rows = connection.execute(
+                """
+                SELECT d.goal_id
+                FROM plan_goal_decisions AS d
+                JOIN plan_generation_attempts AS a ON a.id = d.attempt_id
+                WHERE a.participant_id = ? AND a.resulting_plan_id = ? AND d.mode = 'BEST_EFFORT'
+                """,
+                (participant_id, plan_id),
+            ).fetchall()
+            return {row["goal_id"] for row in rows}
+        finally:
+            connection.close()
+
+    def add_remaining_item(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        participant_id: str,
+        source: PlanItem,
+        remaining: PlanItem,
+        now: datetime,
+    ) -> PlanItem:
+        cursor = connection.execute(
+            """
+            INSERT INTO plan_items (
+                plan_id, study_target_id, start_at, end_at, study_date, sequence_in_day,
+                work_description, origin, carried_from_plan_item_id, planned_minutes,
+                range_start, range_end, created_at
+            )
+            SELECT pi.plan_id, pi.study_target_id, ?, ?, ?, ?, ?, ?, pi.id, ?, ?, ?, ?
+            FROM plan_items AS pi
+            JOIN plans AS p ON p.id = pi.plan_id
+            JOIN study_results AS sr ON sr.plan_item_id = pi.id AND sr.participant_id = p.participant_id
+            WHERE p.participant_id = ? AND p.id = ? AND pi.id = ?
+              AND p.cleared_at IS NULL AND pi.is_cancelled = 0 AND sr.status IN ('PARTIAL', 'NOT_DONE')
+            """,
+            (
+                to_db_utc(remaining.start_at) if remaining.start_at is not None else None,
+                to_db_utc(remaining.end_at) if remaining.end_at is not None else None,
+                remaining.study_date.isoformat() if remaining.study_date is not None else None,
+                remaining.sequence_in_day, remaining.work_description, remaining.origin.value,
+                remaining.planned_minutes, remaining.range_start, remaining.range_end, to_db_utc(now),
+                participant_id, source.plan_id, source.id,
+            ),
+        )
+        if cursor.rowcount != 1 or cursor.lastrowid is None:
+            raise PlanItemAlreadyChangedError("Recorded plan item changed before scheduling the remainder")
+        created = replace(remaining, id=cursor.lastrowid)
+
+        if created.study_date is not None:
+            connection.execute(
+                """
+                UPDATE plan_items SET sequence_in_day = sequence_in_day + 1
+                WHERE plan_id = ? AND study_date = ? AND sequence_in_day >= ?
+                  AND id <> ? AND is_cancelled = 0
+                  AND NOT EXISTS (SELECT 1 FROM study_results WHERE plan_item_id = plan_items.id)
+                """,
+                (created.plan_id, created.study_date.isoformat(), created.sequence_in_day, created.id),
+            )
+
+        connection.execute(
+            """
+            INSERT INTO plan_item_adjustments (
+                plan_item_id, adjustment_type, created_at, old_snapshot_json, new_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                created.id, ADJUSTMENT_SCHEDULE_REMAINING, to_db_utc(now),
+                self._snapshot_json(source), self._snapshot_json(created),
+            ),
+        )
+        return created
 
     def get_plan(
         self,
@@ -64,6 +141,7 @@ class PlanItemLifecycleRepository:
                 FROM plans
                 WHERE participant_id = ?
                   AND id = ?
+                  AND cleared_at IS NULL
                 """,
                 (
                     participant_id,
@@ -208,6 +286,7 @@ class PlanItemLifecycleRepository:
                 WHERE p.participant_id = ?
                   AND pi.plan_id = ?
                   AND pi.id = ?
+                  AND p.cleared_at IS NULL
                 """,
                 (
                     participant_id,
@@ -415,12 +494,11 @@ class PlanItemLifecycleRepository:
             "study_target_id": (
                 item.study_target_id
             ),
-            "start_at": to_db_utc(
-                item.start_at
-            ),
-            "end_at": to_db_utc(
-                item.end_at
-            ),
+            "start_at": to_db_utc(item.start_at) if item.start_at is not None else None,
+            "end_at": to_db_utc(item.end_at) if item.end_at is not None else None,
+            "study_date": item.study_date.isoformat() if item.study_date is not None else None,
+            "sequence_in_day": item.sequence_in_day,
+            "work_description": item.work_description,
             "origin": (
                 item.origin.value
             ),

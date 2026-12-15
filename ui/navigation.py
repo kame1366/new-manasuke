@@ -5,7 +5,7 @@ PAGE_TARGETS = {
     "ホーム": "app.py",
     "学習設定": "pages/01_learning_settings.py",
     "学習計画": "pages/02_plan.py",
-    "今日の学習・記録": "pages/03_today_and_results.py",
+    "学習記録": "pages/03_today_and_results.py",
 }
 
 
@@ -21,7 +21,7 @@ def render_navigation(current_page: str) -> None:
             "nav": {
                 "background-color": "#ffffff",
                 "box-shadow": "0 1px 3px rgba(32, 48, 56, 0.12)",
-                "width": "100%",
+                "width": "calc(100% - 4rem)",
             },
             "div": {
                 "max-width": "64rem",
