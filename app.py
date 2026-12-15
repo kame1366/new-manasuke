@@ -47,8 +47,7 @@ if is_authenticated():
 
 else:
     st.title("Manasuke")
-    st.write("学習の予定づくりと日々の記録を、ひとつの場所でサポートします。")
-    st.caption("まずはログインしてください。初めての方は新規アカウントを作成できます。")
+    st.write("快適な勉強ライフをサポートする学習管理アプリ")
 
     form_columns = st.columns([1, 2, 1])
     with form_columns[1]:

@@ -318,7 +318,6 @@ if plan is None:
     st.subheader("学習計画を作成")
     st.write(
         "学習対象・学習できる時間・目標をもとに、7日間の予定を作成します。"
-        "目標の登録は任意です。"
     )
     if active_attempt is not None:
         render_clear_plan()

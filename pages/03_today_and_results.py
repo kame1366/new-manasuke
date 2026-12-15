@@ -36,7 +36,6 @@ result_repository = StudyResultRepository(db_path)
 target_repository = StudyTargetRepository(db_path)
 
 st.title("学習記録")
-st.caption("保存済みの学習実績を確認できます。新しい記録や訂正はManasuke君のチャットから行えます。")
 
 try:
     targets = {
@@ -90,48 +89,6 @@ def _item_sort_key(item):
         return (local_date, 1, item.sequence_in_day, item.id)
     return (local_date, 0, item.start_at, item.id)
 
-st.subheader("今日のタスク")
-unrecorded_today = []
-for item in sorted(
-    today_items,
-    key=lambda value: (
-        value.sequence_in_day
-        if value.sequence_in_day is not None
-        else value.start_at,
-        value.id,
-    ),
-):
-    item_date = (
-        item.study_date
-        if item.study_date is not None
-        else to_jst(item.start_at).date()
-    )
-    if item.is_cancelled or item_date != now.date():
-        continue
-    target = targets.get(item.study_target_id)
-    if target is None:
-        continue
-    result = result_repository.get_by_plan_item(
-        participant_id=participant_id,
-        plan_item_id=item.id,
-    )
-    if result is not None:
-        continue
-    unrecorded_today.append(item)
-    with st.container(border=True):
-        st.write(format_plan_item_work(item=item, target=target))
-        if active_plan.time_mode == PlanningTimeMode.DETAILED:
-            st.caption(
-                f"{format_datetime(item.start_at)}　・予定 {item.planned_minutes}分"
-            )
-        if st.button(
-            "Manasuke君で記録する",
-            key=f"record-in-chat-{item.id}",
-        ):
-            select_chat_task(participant_id, item.id)
-
-if not unrecorded_today:
-    st.info("今日の未記録タスクはありません。")
 
 st.divider()
 st.subheader("保存済みの実績")

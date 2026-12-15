@@ -194,15 +194,6 @@ else:
             "以前の設定から作成されています。"
         )
 
-    if (
-        plan_status.active_plan is None
-        and plan_status.next_plan is None
-    ):
-        st.info(
-            "現在適用中、または適用予定の"
-            "学習計画はありません。"
-            "設定が終わったら計画を作成できます。"
-        )
 
     if needs_review:
         st.info(
@@ -1074,11 +1065,6 @@ with tab_archive:
 
     st.subheader("アーカイブ・復元")
 
-    st.info(
-        "アーカイブしても、"
-        "過去の学習計画や学習実績は削除されません。"
-    )
-
     with st.expander("アーカイブ・復元の管理"):
         target_tab, goal_tab = st.tabs(
             ["学習対象", "目標"]
@@ -1342,10 +1328,6 @@ with tab_time:
         st.info("時間帯入力は詳細モードを選んで保存すると表示されます。")
         st.stop()
     if participant_time_settings.mode != PlanningTimeMode.DETAILED:
-        st.info(
-            "保存済みの曜日・日付別時間帯は保持されています。"
-            "詳細モードを選ぶと再び編集できます。"
-        )
         st.stop()
 
     st.divider()
