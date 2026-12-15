@@ -155,10 +155,10 @@ def render_dashboard(
         with targets_column:
             _setup_step(
                 number=1,
-                title="学習対象",
+                title="学習タスク",
                 status="設定済み" if targets else "未設定・確認が必要です",
                 section="targets",
-                action="学習対象を確認する",
+                action="学習タスクを確認する",
                 participant_id=participant_id,
             )
         with plan_column:
@@ -166,7 +166,7 @@ def render_dashboard(
                 number=2,
                 title="学習計画",
                 status=(
-                    "学習対象を設定したあとに計画を見直せます"
+                    "学習タスクを設定したあとに計画を見直せます"
                     if plan is not None
                     else "まだ計画はありません"
                 ),

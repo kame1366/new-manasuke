@@ -64,7 +64,7 @@ class GoalSettingsService:
             )
 
         if study_target_id <= 0:
-            raise ValueError("学習対象IDが不正です。")
+            raise ValueError("学習タスクIDが不正です。")
 
         if expected_version < 0:
             raise ValueError(
@@ -164,7 +164,7 @@ class GoalSettingsService:
 
             if target_row is None:
                 raise ValueError(
-                    "有効な学習対象が見つかりません。"
+                    "有効な学習タスクが見つかりません。"
                 )
 
             kind = StudyTargetKind(target_row["kind"])

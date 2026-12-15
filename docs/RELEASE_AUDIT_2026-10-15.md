@@ -8,7 +8,7 @@
 | 02_plan.pyのボタンが同じ生成を二重実行、または初回生成と再計画を混同 | すべて `request_plan_generation()` の一回呼び出しへ統一 | 静的回帰テスト、構文確認 |
 | 初回生成中の別ボタン誤操作 | 実行中のAttempt、計画未作成時に再計画ボタンを無効化 | 静的回帰テスト |
 | 開発用スタックトレースが利用者の計画画面に出る | `02_plan.py`から削除。サーバログには記録 | 静的回帰テスト |
-| 学習設定が縦長で閲覧・編集が混在 | 4タブ（学習対象・目標・学習時間・アーカイブ）。学習対象・目標の編集フォームを折り畳み | 構文・静的テスト（視覚テストは未実施） |
+| 学習設定が縦長で閲覧・編集が混在 | 4タブ（学習タスク・目標・学習時間・アーカイブ）。学習タスク・目標の編集フォームを折り畳み | 構文・静的テスト（視覚テストは未実施） |
 | 生成待ちGoal選択画面がアーカイブ済みGoalを出す可能性 | 有効なGoalのみ一覧へ | 静的回帰テスト |
 | AI②に教材進捗・目標量が伝わらない | `optional_bounds`へ教材のunit_type、next_position、ranges、推定分数を追加。`goals`へtarget_minutes、goal_rangesを追加 | payloadテスト |
 
@@ -16,18 +16,18 @@
 
 `ai/planning_generator.py` の `PlanningGenerator._build_payload()` に、少なくとも以下が含まれることを確認した。
 
-- 各学習対象: ID、タイトル、種類、学習目的、優先度、通常頻度と通常時間、mandatory/optionalの時間上下限、BEST_EFFORTに結び付くGoal ID。
+- 各学習タスク: ID、タイトル、種類、学習目的、優先度、通常頻度と通常時間、mandatory/optionalの時間上下限、BEST_EFFORTに結び付くGoal ID。
 - 日毎の参考キャパシティ、optionalの合計上限、修正フィードバック。
 - Goal: ID、対応するStudyTarget、GoalType、名前、期限（JST）、重要度。
 - **今回追加**: Goalの量（target_minutesまたはranges）、教材の現在位置・単位時間・単位・対象範囲。
 
-`ai/planning_generator.py` の命令文は、AIには余剰時間の学習対象別配分のみを許可し、STRICT/BEST_EFFORT、Pythonが計算した容量、StudyTarget IDを変更させない。改修後は「進捗データはoptional配分判断に限る」「容量を埋める必要はない」ことを明示した。プロンプトバージョンは `planning-generator-v2-context`。
+`ai/planning_generator.py` の命令文は、AIには余剰時間の学習タスク別配分のみを許可し、STRICT/BEST_EFFORT、Pythonが計算した容量、StudyTarget IDを変更させない。改修後は「進捗データはoptional配分判断に限る」「容量を埋める必要はない」ことを明示した。プロンプトバージョンは `planning-generator-v2-context`。
 
 **未検証**: 実OpenAI APIとのE2E通信、変更後の回答品質、プロンプトの学習効果、7日間の配置結果が学習者にとって最良かどうか。出力Schema・PythonのHard Constraint検証は変更していないものの、本番APIでの結果は必ず評価する。
 
 ## 公開前に実際に作成したいテスト計画
 
-1. **基本ケース**: 学習対象2件、Goal1件、平日夕方の利用可能時間を設定。計画が曜日・時刻と一致し、無理な重複がないことを確認。
+1. **基本ケース**: 学習タスク2件、Goal1件、平日夕方の利用可能時間を設定。計画が曜日・時刻と一致し、無理な重複がないことを確認。
 2. **不可ケース**: 学習可能時間を少なく、Goal期限を短く設定。STRICT/BEST_EFFORTの選択画面が出て、不可能な保証をしていないことを確認。
 3. **進捗ケース**: MATERIALの現在位置を進めて再計画。学習済みの単位が不当に復活しないことを確認。
 4. **重複ケース**: 同じ教材を参照するGoal2件を設定し、WorkSegmentsの重複配分を確認。

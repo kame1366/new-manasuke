@@ -14,7 +14,7 @@ PAGE_TARGETS = {
 }
 
 SETTINGS_TABS = {
-    "targets": "学習対象",
+    "targets": "学習タスク",
     "time": "学習できる時間",
     "archive": "アーカイブ・復元",
 }

@@ -271,7 +271,7 @@ def _reply_already_recorded(participant_id: str) -> None:
 def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> str:
     work = format_plan_item_work(item=item, target=target)
     if result.status == StudyResultStatus.COMPLETED:
-        return f"{work}を完了として記録したよ。おつかれさま！ ✔️（完了のスタンプだよ）"
+        return f"{work}を完了として記録したよ。おつかれさま！ ✔️"
     if result.status == StudyResultStatus.PARTIAL:
         actual_end_position = result.actual_end_position
         if (
@@ -644,7 +644,7 @@ def _render_correction(
         participant_id=participant_id, plan_item_id=item_id
     )
     if previous is None or item is None or item.study_target_id not in targets:
-        st.warning("訂正対象の記録や学習対象が見つかりません。")
+        st.warning("訂正対象の記録や学習タスクが見つかりません。")
         return
     target = targets[item.study_target_id]
     statuses = list(_STATUS_LABELS)

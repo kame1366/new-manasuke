@@ -35,13 +35,13 @@ QUESTION_EXAMPLE = "最初に何をすればいい？"
 
 _TARGET_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['targets']}」"
 _TIME_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['time']}」"
-_REGISTER = f"{_TARGET_SETTINGS}で「＋ 学習対象を新規登録」を開いてね。"
+_REGISTER = f"{_TARGET_SETTINGS}で「＋ 学習タスクを新規登録」を開いてね。"
 _CREATE = f"「{PLAN_PAGE}」の「学習計画を作成する」を押してね。"
 _TODAY = f"「{HOME_PAGE}」の「今日の予定」で確認できるよ。"
 _RECORDS = f"「{RECORDS_PAGE}」の「保存済みの実績」で確認できるよ。"
 _ASK_ERROR = "画面に出ているメッセージをそのまま教えてくれる？"
 _NO_TARGET = (
-    f"「学習対象を設定する」から{_TARGET_SETTINGS}を開いて、学習対象を登録してね。"
+    f"「学習タスクを設定する」から{_TARGET_SETTINGS}を開いて、学習タスクを登録してね。"
 )
 _NO_MODE = f"「時間設定モードを選ぶ」から{_TIME_SETTINGS}を開き、使う方式を選んで「{SAVE_TIME_MODE_LABEL}」を押してね。"
 _NO_AVAILABILITY = f"「学習できる時間を設定する」から{_TIME_SETTINGS}を開き、「毎週の学習時間」か「日付ごとの時間調整」で学習できる時間を登録してね。"
@@ -137,10 +137,10 @@ def guide_topic(
     ):
         return GuideTopic.GOAL
     if re.search(
-        r"(?:教材|問題集|学習対象|テーマ).{0,16}(?:登録|追加|種類|違い|どこ|選ぶ|入力)"
-        r"|(?:登録|追加).{0,10}(?:教材|学習対象|テーマ)|(?:教材|テーマ)(?:って何|とは)",
+        r"(?:教材|問題集|学習タスク|テーマ).{0,16}(?:登録|追加|種類|違い|どこ|選ぶ|入力)"
+        r"|(?:登録|追加).{0,10}(?:教材|学習タスク|テーマ)|(?:教材|テーマ)(?:って何|とは)",
         text,
-    ) or ("学習対象" in text and "学習設定" in text):
+    ) or ("学習タスク" in text and "学習設定" in text):
         return GuideTopic.TARGET
     if _RECORD_SUBJECT.search(text):
         if re.search(r"訂正|修正|直[すしせ]|記録.{0,8}変更", text):
@@ -250,12 +250,12 @@ def guide_reply(
         return (
             f"{_REGISTER}\n"
             "問題集など、ページや問題番号で進めるものは「教材」、英作文練習などは「テーマ」。"
-            "「学習対象名」を入力し、教材なら学習単位・範囲・現在位置を確認して「学習対象を登録」を押すよ。"
+            "「学習タスク名」を入力し、教材なら学習単位・範囲・現在位置を確認して「学習タスクを登録」を押すよ。"
         )
     if topic == GuideTopic.GOAL:
         return (
             f"{_TARGET_SETTINGS}で、対象の「達成期限を設定する」を選ぶとテスト日などを期限にできるよ。"
-            "登録済みなら「✏️ 登録済みの学習対象を編集」を開き、対象を選んで「変更を保存」を押してね。\n"
+            "登録済みなら「✏️ 登録済みの学習タスクを編集」を開き、対象を選んで「変更を保存」を押してね。\n"
             "期限と目標の登録は任意だよ。「アーカイブ・復元」の「目標」では、"
             "登録済みの目標のアーカイブや復元ができるよ。"
         )
@@ -358,8 +358,8 @@ def guide_reply(
     )
     if topic == GuideTopic.START:
         if mode is None or needs_availability:
-            return f"学習対象は登録済みだよ。{_time_steps(mode)}\n設定できたら{_CREATE} {_TODAY}"
-        return f"学習対象と時間設定は保存済みだよ。{_CREATE} {_TODAY}"
+            return f"学習タスクは登録済みだよ。{_time_steps(mode)}\n設定できたら{_CREATE} {_TODAY}"
+        return f"学習タスクと時間設定は保存済みだよ。{_CREATE} {_TODAY}"
 
     missing = []
     if not target_exists:

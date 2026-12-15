@@ -312,7 +312,7 @@ if version_status.next_plan is not None:
 if plan is None:
     st.subheader("学習計画を作成")
     st.write(
-        "学習対象・学習できる時間・目標をもとに、7日間の予定を作成します。"
+        "学習タスク・学習できる時間・目標をもとに、7日間の予定を作成します。"
     )
     if active_attempt is not None:
         render_clear_plan()
@@ -342,10 +342,10 @@ if plan is None:
     )
     if not has_active_targets:
         st.warning(
-            "計画を作成するには、有効な学習対象が必要です。"
+            "計画を作成するには、有効な学習タスクが必要です。"
         )
         if st.button(
-            "学習対象を設定する",
+            "学習タスクを設定する",
             key="plan-setup-targets",
             type="primary",
         ):

@@ -44,7 +44,7 @@ class StudyTargetSettingsService:
             raise ValueError("参加者IDが不正です。")
 
         if len(target.title.strip()) > 200:
-            raise ValueError("学習対象名は200文字以内です。")
+            raise ValueError("学習タスク名は200文字以内です。")
 
         if not policy.purpose.strip():
             raise ValueError("学習目的を入力してください。")
@@ -190,24 +190,24 @@ class StudyTargetSettingsService:
         policy: LearningPolicy,
         expected_version: int,
     ) -> None:
-        """学習対象の基本情報と学習方針を一括更新する。"""
+        """学習タスクの基本情報と学習方針を一括更新する。"""
 
         normalized_title = title.strip()
         normalized_note = (note or "").strip() or None
 
         if not normalized_title:
-            raise ValueError("学習対象名を入力してください。")
+            raise ValueError("学習タスク名を入力してください。")
 
         if len(normalized_title) > 200:
             raise ValueError(
-                "学習対象名は200文字以内にしてください。"
+                "学習タスク名は200文字以内にしてください。"
             )
 
         if (
             policy.study_target_id != study_target_id
         ):
             raise ValueError(
-                "学習方針と学習対象のIDが一致しません。"
+                "学習方針と学習タスクのIDが一致しません。"
             )
 
         if expected_version < 0:
@@ -246,7 +246,7 @@ class StudyTargetSettingsService:
 
             if row is None:
                 raise ValueError(
-                    "編集対象の学習対象が見つかりません。"
+                    "編集対象の学習タスクが見つかりません。"
                 )
 
             kind = StudyTargetKind(row["kind"])
@@ -301,7 +301,7 @@ class StudyTargetSettingsService:
 
             if cursor.rowcount != 1:
                 raise ValueError(
-                    "学習対象の更新に失敗しました。"
+                    "学習タスクの更新に失敗しました。"
                 )
 
             self._policies.upsert(

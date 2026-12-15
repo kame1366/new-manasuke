@@ -83,7 +83,7 @@ def test_first_use_home_shows_two_setup_cards_in_one_row(
     (row,) = [block for block in app.main.get("flex_container") if block.get("column")]
     card_headings = [[entry.value for entry in column.markdown] for column in row.get("column")]
     assert card_headings == [
-        ["**STEP 1｜学習対象**"],
+        ["**STEP 1｜学習タスク**"],
         ["**STEP 2｜学習計画**"],
     ]
 
@@ -164,7 +164,7 @@ def test_home_returns_to_setup_after_the_last_target_is_archived(
     assert len(plans.list_by_participant(participant_id)) == 1
     assert {heading.value for heading in app.subheader} == {"学習を始める準備"}
     assert [entry.value for entry in app.markdown if entry.value.startswith("**STEP")] == [
-        "**STEP 1｜学習対象**",
+        "**STEP 1｜学習タスク**",
         "**STEP 2｜学習計画**",
     ]
     assert app.button(key="dashboard-setup-plan").label == (
@@ -417,7 +417,7 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     [
         (
             "01_learning_settings.py",
-            "学習対象・目標・学習できる時間を整え、計画に反映する設定を管理します。",
+            "学習タスク・目標・学習できる時間を整え、計画に反映する設定を管理します。",
         ),
         (
             "02_plan.py",

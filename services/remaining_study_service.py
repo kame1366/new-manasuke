@@ -347,7 +347,7 @@ class RemainingStudyService:
             study_target_id=original.study_target_id,
         )
         if target is None or target.archived_at is not None:
-            raise RemainingStudyError("学習対象が見つからなかったよ。")
+            raise RemainingStudyError("学習タスクが見つからなかったよ。")
         work = remaining_work(original, target, result)
         if work is None or (
             work.range_start is not None and target.next_position != work.range_start

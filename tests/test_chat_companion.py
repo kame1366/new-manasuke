@@ -194,7 +194,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     _click(app, "振り返る")
     assert _messages(app).count(_QUESTION) == 1
     _send(app, "教材はどこで登録するの？")
-    assert "＋ 学習対象を新規登録" in _messages(app)[-1]
+    assert "＋ 学習タスクを新規登録" in _messages(app)[-1]
     _send(app, "最初に1問だけ解いたら始めやすかった")
     assert "「最初に1問だけ解いたら始めやすかった」" in _messages(app)[-1]
     assert _messages(app).count(_QUESTION) == 1
@@ -578,24 +578,24 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     assert any("最初に何をすればいい？" in caption.value for caption in app.sidebar.caption)
 
     _send(app, "まず何から始めればいい？")
-    assert "＋ 学習対象を新規登録" in _messages(app)[-1]
+    assert "＋ 学習タスクを新規登録" in _messages(app)[-1]
     _send(app, "それってどこ？")
-    assert "「学習設定」→「学習対象」" in _messages(app)[-1]
+    assert "「学習設定」→「学習タスク」" in _messages(app)[-1]
     _send(app, "計画を作るボタンが見つからない")
-    assert "学習対象を設定する" in _messages(app)[-1]
+    assert "学習タスクを設定する" in _messages(app)[-1]
     assert "時間設定モードを選ぶ" in _messages(app)[-1]
 
     app.button(key="dashboard-setup-targets").click().run()
     assert app.title[0].value == "学習設定"
     app.switch_page("pages/01_learning_settings.py")
-    next(field for field in app.text_input if field.label == "学習対象名").set_value(
+    next(field for field in app.text_input if field.label == "学習タスク名").set_value(
         "数学ワーク"
     ).run()
-    next(button for button in app.button if button.label == "学習対象を登録").click().run()
+    next(button for button in app.button if button.label == "学習タスクを登録").click().run()
     assert len(StudyTargetRepository(db).list_active_by_participant(_USER)) == 1
 
     _send(app, "最初に何をすればいい？")
-    assert "学習対象は登録済み" in _messages(app)[-1]
+    assert "学習タスクは登録済み" in _messages(app)[-1]
     assert "時間設定モード" in _messages(app)[-1]
     _send(app, "時間を入れないと計画を作れない？")
     for label in (

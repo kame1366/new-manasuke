@@ -1622,7 +1622,7 @@ class PlanGenerationPipelineService:
         ).get_time_settings(participant_id)
 
 
-        # アーカイブされていない学習対象のみ取得
+        # アーカイブされていない学習タスクのみ取得
         study_targets = tuple(
             self._study_target_repository
             .list_active_by_participant(

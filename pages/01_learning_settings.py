@@ -368,7 +368,7 @@ with tab_targets:
 
 
     with st.expander(
-        "＋ 学習対象を新規登録",
+        "＋ 学習タスクを新規登録",
         expanded=not active_study_targets,
     ):
         st.markdown("#### 1. 何を勉強するか")
@@ -376,7 +376,7 @@ with tab_targets:
         prefix = f"{create_prefix}_{revision}"
 
         kind = st.radio(
-            "学習対象の種類",
+            "学習タスクの種類",
             options=[
                 StudyTargetKind.MATERIAL,
                 StudyTargetKind.THEME,
@@ -390,7 +390,7 @@ with tab_targets:
         )
 
         title = st.text_input(
-            "学習対象名",
+            "学習タスク名",
             placeholder="例：数学Ⅰ 問題集",
             max_chars=200,
             key=f"{prefix}_title",
@@ -575,7 +575,7 @@ with tab_targets:
             )
 
         if st.button(
-            "学習対象を登録",
+            "学習タスクを登録",
             type="primary",
             key=f"{prefix}_submit",
         ):
@@ -638,13 +638,13 @@ with tab_targets:
                     "StudyTarget creation failed"
                 )
                 st.error(
-                    "学習対象の登録に失敗しました。"
+                    "学習タスクの登録に失敗しました。"
                     "開発ログを確認してください。"
                 )
 
             else:
                 st.session_state[flash_key] = (
-                    f"学習対象（ID: {new_id}）を登録しました。"
+                    f"学習タスク（ID: {new_id}）を登録しました。"
                 )
                 reset_target_create_draft()
 
@@ -655,10 +655,10 @@ with tab_targets:
             reset_target_create_draft()
 
 
-    st.subheader("学習対象")
+    st.subheader("学習タスク")
 
     if not active_study_targets:
-        st.info("有効な学習対象がありません。上の登録フォームから追加できます。")
+        st.info("有効な学習タスクがありません。上の登録フォームから追加できます。")
 
     for target in active_study_targets:
         policy = policies_by_target.get(target.id)
@@ -696,12 +696,12 @@ with tab_targets:
                 )
 
 
-with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", expanded=False):
+with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", expanded=False):
     # =====================================================
     # StudyTarget Settings Editor
     # =====================================================
 
-    st.subheader("登録済み学習対象の編集")
+    st.subheader("登録済み学習タスクの編集")
 
     edit_prefix = f"study_target_edit_{participant_id}"
     edit_revision_key = f"{edit_prefix}_revision"
@@ -729,13 +729,13 @@ with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", exp
 
     if not active_study_targets:
         st.info(
-            "編集できる学習対象がありません。"
-            "先に学習対象を登録してください。"
+            "編集できる学習タスクがありません。"
+            "先に学習タスクを登録してください。"
         )
 
     else:
         selected_target_id = st.selectbox(
-            "編集する学習対象",
+            "編集する学習タスク",
             options=[target.id for target in active_study_targets],
             format_func=lambda target_id: (
                 targets_by_id[target_id].title
@@ -750,7 +750,7 @@ with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", exp
 
         if selected_policy is None:
             st.error(
-                "この学習対象にはLearningPolicyがありません。"
+                "この学習タスクにはLearningPolicyがありません。"
                 "編集を続ける前にデータを確認してください。"
             )
 
@@ -780,7 +780,7 @@ with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", exp
                 st.markdown("### 基本情報")
 
                 new_title = st.text_input(
-                    "学習対象名",
+                    "学習タスク名",
                     value=selected_target.title,
                     max_chars=200,
                     key=f"{form_prefix}_title",
@@ -909,13 +909,13 @@ with tab_targets, st.expander("✏️ 登録済みの学習対象を編集", exp
                         "StudyTarget update failed"
                     )
                     st.error(
-                        "学習対象の編集に失敗しました。"
+                        "学習タスクの編集に失敗しました。"
                         "開発ログを確認してください。"
                     )
 
                 else:
                     st.session_state[edit_flash_key] = (
-                        "学習対象と学習方針を更新しました。"
+                        "学習タスクと学習方針を更新しました。"
                     )
                     reset_target_editor()
 
@@ -1063,7 +1063,7 @@ with tab_archive:
 
     with st.expander("アーカイブ・復元の管理"):
         target_tab, goal_tab = st.tabs(
-            ["学習対象", "目標"]
+            ["学習タスク", "目標"]
         )
 
         # =============================================
@@ -1071,11 +1071,11 @@ with tab_archive:
         # =============================================
 
         with target_tab:
-            st.markdown("### 学習対象の管理")
+            st.markdown("### 学習タスクの管理")
 
             render_archive_form(
                 action_key="archive_target",
-                title="学習対象をアーカイブ",
+                title="学習タスクをアーカイブ",
                 options=[
                     target.id
                     for target in active_study_targets
@@ -1095,7 +1095,7 @@ with tab_archive:
                     "関連する有効なGoalも同時に"
                     "アーカイブされることを確認しました"
                 ),
-                submit_label="学習対象をアーカイブ",
+                submit_label="学習タスクをアーカイブ",
                 operation=lambda target_id, version: (
                     archive_service.archive_study_target(
                         participant_id=participant_id,
@@ -1104,7 +1104,7 @@ with tab_archive:
                     )
                 ),
                 success_message=lambda count: (
-                    "学習対象をアーカイブしました。"
+                    "学習タスクをアーカイブしました。"
                     f"関連するGoal：{count}件"
                 ),
             )
@@ -1113,7 +1113,7 @@ with tab_archive:
 
             render_archive_form(
                 action_key="restore_target",
-                title="学習対象を復元",
+                title="学習タスクを復元",
                 options=[
                     target.id
                     for target in archived_study_targets
@@ -1125,7 +1125,7 @@ with tab_archive:
                     "Goalは自動復元されないことを"
                     "確認しました"
                 ),
-                submit_label="学習対象を復元",
+                submit_label="学習タスクを復元",
                 operation=lambda target_id, version: (
                     archive_service.restore_study_target(
                         participant_id=participant_id,
@@ -1134,7 +1134,7 @@ with tab_archive:
                     )
                 ),
                 success_message=lambda _: (
-                    "学習対象を復元しました。"
+                    "学習タスクを復元しました。"
                     "必要なGoalは別途復元してください。"
                 ),
             )
@@ -1199,9 +1199,9 @@ with tab_archive:
             if blocked_goal_count:
                 st.info(
                     f"{blocked_goal_count}件の目標は、"
-                    "学習対象がアーカイブ中のため"
+                    "学習タスクがアーカイブ中のため"
                     "復元できません。"
-                    "先に学習対象を復元してください。"
+                    "先に学習タスクを復元してください。"
                 )
 
             render_archive_form(
@@ -1241,7 +1241,7 @@ with tab_archive:
 with tab_time:
     st.subheader("計画で時間をどう扱うか")
     if not active_study_targets:
-        st.info("先に学習対象を登録してください。")
+        st.info("先に学習タスクを登録してください。")
     else:
         time_mode_options = list(PlanningTimeMode)
         current_time_mode = (

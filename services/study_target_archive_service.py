@@ -100,12 +100,12 @@ class StudyTargetArchiveService:
 
             if row is None:
                 raise ArchiveOperationError(
-                    "学習対象が見つかりません。"
+                    "学習タスクが見つかりません。"
                 )
 
             if row["archived_at"] is not None:
                 raise ArchiveOperationError(
-                    "この学習対象はすでに"
+                    "この学習タスクはすでに"
                     "アーカイブされています。"
                 )
 
@@ -182,12 +182,12 @@ class StudyTargetArchiveService:
 
             if row is None:
                 raise ArchiveOperationError(
-                    "学習対象が見つかりません。"
+                    "学習タスクが見つかりません。"
                 )
 
             if row["archived_at"] is None:
                 raise ArchiveOperationError(
-                    "この学習対象はすでに有効です。"
+                    "この学習タスクはすでに有効です。"
                 )
 
             connection.execute(
@@ -289,7 +289,7 @@ class StudyTargetArchiveService:
 
                 if row["target_archived_at"] is not None:
                     raise ArchiveOperationError(
-                        "先に紐づく学習対象を"
+                        "先に紐づく学習タスクを"
                         "復元してください。"
                     )
 
