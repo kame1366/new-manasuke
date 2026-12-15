@@ -319,18 +319,3 @@ def render_dashboard(
                     )
     else:
         st.info("今日の学習予定はありません。")
-
-    if upcoming_items and active_plan is not None:
-        next_item = upcoming_items[0]
-        next_target = next(
-            (target for target in targets if target.id == next_item.study_target_id),
-            None,
-        )
-        if next_target is not None:
-            st.info(
-                "次に取り組む予定："
-                f"{(next_item.study_date.strftime('%m/%d') if next_item.study_date else format_datetime(next_item.start_at))}　"
-                f"{format_plan_item_work(item=next_item, target=next_target)}"
-            )
-
-
