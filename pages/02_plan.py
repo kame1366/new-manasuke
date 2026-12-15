@@ -594,7 +594,7 @@ for day_offset in range((end_date - start_date).days + 1):
                         f"{sum(entry.planned_minutes for entry in group)}分"
                     )
                 if version_status.active_plan is not None and not item.is_cancelled and st.button(
-                    "Manasuke君で記録する",
+                    "マナで記録する",
                     key=f"plan-item-chat-{item.id}",
                 ):
                     select_chat_task(participant_id, item.id)

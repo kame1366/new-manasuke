@@ -341,7 +341,7 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     record_button = next(
         button
         for button in app.button
-        if button.label == "Manasuke君で記録する"
+        if button.label == "マナで記録する"
     )
     record_button.click().run()
 
@@ -407,7 +407,7 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     history_app.run()
 
     assert not history_app.exception
-    assert "Manasuke君で訂正" not in {
+    assert "マナで訂正" not in {
         button.label for button in history_app.button
     }
 

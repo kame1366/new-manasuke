@@ -149,6 +149,13 @@ def _messages(app):
     ]
 
 
+def _stamp_count(app):
+    return sum(
+        'src="./app/static/mana-complete.png"' in element.proto.body
+        for element in app.sidebar.get("html")
+    )
+
+
 def _items(db, plan_id):
     return PlanRepository(db).list_items(participant_id=_USER, plan_id=plan_id)
 
@@ -161,6 +168,10 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     results = StudyResultRepository(db)
     clock = [_NOW]
     app = _app(db, monkeypatch, lambda: clock[0])
+    (welcome,) = app.sidebar.get("chat_message")
+    assert welcome.name == "マナ"
+    assert welcome.avatar == "/app/static/mana-avatar.png"
+    assert _stamp_count(app) == 0
 
     _send(app, "/完了 数学ワーク")
     assert (
@@ -169,6 +180,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     )
     assert len(results.list_plan_results(participant_id=_USER, plan_id=plan_id)) == 1
     assert "振り返る" not in _buttons(app)
+    assert _stamp_count(app) == 1
 
     clock[0] += timedelta(hours=5)
     _send(app, "/完了 英作文")
@@ -191,6 +203,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     _send(app, "/完了 英作文")
     assert _buttons(app).count("振り返る") == 1
     assert sum("を完了として記録したよ。" in msg for msg in _messages(app)) == 2
+    assert _stamp_count(app) == 2
     _click(app, "振り返る")
     assert _messages(app).count(_QUESTION) == 1
     _send(app, "教材はどこで登録するの？")
@@ -231,6 +244,7 @@ def test_partial_save_then_move_only_the_remaining_pages(tmp_path, monkeypatch, 
     app = _app(db, monkeypatch)
 
     _send(app, "/途中まで 数学ワーク 13ページまで")
+    assert _stamp_count(app) == 0
     saved = results.get_by_plan_item(participant_id=_USER, plan_item_id=original.id)
     assert saved.actual_end_position == 13
     assert "残りはp.14〜15" in _messages(app)[-2]
@@ -412,7 +426,7 @@ def test_failed_save_does_not_offer_anything_but_day_end_can_still_reflect(
     assert "今は相談への返信ができない" in _messages(app)[-1]
     _send(app, "/完了 数学ワーク")
     assert "保存できなかった" in _messages(app)[-1]
-    assert not any("完了のスタンプ" in msg for msg in _messages(app))
+    assert _stamp_count(app) == 0
     assert "残りを調整する" not in _buttons(app) and "振り返る" not in _buttons(app)
     assert (
         StudyResultRepository(db).list_plan_results(
@@ -683,6 +697,7 @@ def test_questions_about_recording_do_not_execute_even_with_commands(tmp_path, m
     ):
         _send(app, question)
         assert "記録を保存" in _messages(app)[-1]
+        assert _stamp_count(app) == 0
         assert not results.list_plan_results(participant_id=_USER, plan_id=plan_id)
         assert _items(db, plan_id) == before
 

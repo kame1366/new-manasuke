@@ -1,6 +1,9 @@
 [client]
 showSidebarNavigation = false
 
+[server]
+enableStaticServing = true
+
 [theme]
 primaryColor = "#5365D9"
 backgroundColor = "#F5F7FC"

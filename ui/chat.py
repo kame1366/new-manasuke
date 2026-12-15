@@ -87,9 +87,18 @@ def _append_message(
     role: str,
     content: str,
     choices: ChatChoices | None = None,
+    *,
+    completion_stamp: bool = False,
 ) -> None:
     history = st.session_state.setdefault(_key(participant_id, "history"), [])
-    history.append({"role": role, "content": content, "choices": choices})
+    history.append(
+        {
+            "role": role,
+            "content": content,
+            "choices": choices,
+            "completion_stamp": completion_stamp,
+        }
+    )
     # Keep a pending proposal and its buttons available through longer conversations.
     history[:-40] = [
         entry
@@ -176,7 +185,7 @@ def _respond_to_ai(text: str) -> str:
     response = client.responses.create(
         model=settings.openai_model,
         instructions=(
-            "あなたはManasuke君です。日本語で短く、学習者が自分で選べる"
+            "あなたはマナです。日本語で短く、学習者が自分で選べる"
             "具体的な提案を1〜2個返してください。断定や叱責は避け、"
             "ユーザーが学び方を選べるようにしてください。"
             "Manasukeの画面名・ボタン・操作手順は推測せず、アプリの操作について"
@@ -248,7 +257,12 @@ def _record_and_reply(
         )
         return False
 
-    _append_message(participant_id, "assistant", _recorded_text(item, target, result))
+    _append_message(
+        participant_id,
+        "assistant",
+        _recorded_text(item, target, result),
+        completion_stamp=result.status == StudyResultStatus.COMPLETED,
+    )
     try:
         _companion(db_path, participant_id).after_record(
             item, target, result, now=now_jst(), text=text
@@ -271,7 +285,7 @@ def _reply_already_recorded(participant_id: str) -> None:
 def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> str:
     work = format_plan_item_work(item=item, target=target)
     if result.status == StudyResultStatus.COMPLETED:
-        return f"{work}を完了として記録したよ。おつかれさま！ ✔️"
+        return f"{work}を完了として記録したよ。おつかれさま！"
     if result.status == StudyResultStatus.PARTIAL:
         actual_end_position = result.actual_end_position
         if (
@@ -843,8 +857,15 @@ def render_chat(
             box-shadow: 0 2px 8px rgba(32, 48, 56, 0.12);
         }
 
+        [data-testid="stExpandSidebarButton"]::before {
+            content: "";
+            flex: 0 0 1.75rem;
+            height: 1.75rem;
+            background: url("./app/static/mana-avatar.png") center / contain no-repeat;
+        }
+
         [data-testid="stExpandSidebarButton"]::after {
-            content: "Manasuke君に聞く";
+            content: "マナに聞く";
             font-size: 0.875rem;
         }
 
@@ -904,7 +925,7 @@ def render_chat(
         """
     )
     with st.sidebar:
-        st.markdown("#### Manasuke君")
+        st.markdown("#### マナ")
         st.caption(f"使い方の質問例「{QUESTION_EXAMPLE}」")
         chosen_action = None
         history = st.session_state.setdefault(
@@ -916,8 +937,18 @@ def render_chat(
             key="manasuke-chat-history", height=240, autoscroll=True, border=False
         ):
             for message in history:
-                with st.chat_message(message["role"]):
+                is_mana = message["role"] == "assistant"
+                with st.chat_message(
+                    "マナ" if is_mana else message["role"],
+                    avatar="/app/static/mana-avatar.png" if is_mana else None,
+                ):
                     st.write(message["content"])
+                    if message.get("completion_stamp"):
+                        st.html(
+                            '<img src="./app/static/mana-complete.png" '
+                            'alt="マナの完了スタンプ" width="144" '
+                            'style="max-width: 100%; height: auto;">'
+                        )
                     choices = message.get("choices")
                     if choices is not None and is_current_choice(participant_id, choices):
                         with st.container(horizontal=True, gap="xxsmall"):
