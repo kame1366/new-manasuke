@@ -22,7 +22,7 @@ st.set_page_config(
     page_title="学習記録 | Manasuke",
     page_icon="✅",
     layout="wide",
-    initial_sidebar_state="auto",
+    initial_sidebar_state="collapsed",
 )
 
 render_navigation("学習記録")

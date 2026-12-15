@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,10 +22,14 @@ from repositories.goal_repository import GoalRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
-from services.plan_version_status_service import PlanVersionStatusService
+from services.plan_version_status_service import (
+    PlanVersionStatus,
+    PlanVersionStatusService,
+)
 from services.remaining_study_service import remaining_work
 from services.study_result_service import StudyResultService
-from ui.chat_companion import ChatChoices, ChatCompanion
+from ui.chat_companion import ChatChoices, ChatCompanion, is_current_choice
+from ui.chat_guide import QUESTION_EXAMPLE, GuideTopic, guide_reply, guide_topic
 from ui.formatters import (
     format_plan_item_work,
     format_unit_type,
@@ -85,7 +90,13 @@ def _append_message(
 ) -> None:
     history = st.session_state.setdefault(_key(participant_id, "history"), [])
     history.append({"role": role, "content": content, "choices": choices})
-    del history[:-40]
+    # Keep a pending proposal and its buttons available through longer conversations.
+    history[:-40] = [
+        entry
+        for entry in history[:-40]
+        if (option := entry.get("choices")) is not None
+        and is_current_choice(participant_id, option)
+    ]
 
 
 def _companion(db_path: Path, participant_id: str) -> ChatCompanion:
@@ -100,11 +111,10 @@ def _companion(db_path: Path, participant_id: str) -> ChatCompanion:
 
 def _plan_data(
     db_path: Path, participant_id: str
-) -> tuple[list[PlanItem], dict[int, StudyTarget]]:
-    now = now_jst()
+) -> tuple[PlanVersionStatus, list[PlanItem], dict[int, StudyTarget]]:
     status = PlanVersionStatusService(db_path).get_status(
         participant_id=participant_id,
-        now=now,
+        now=now_jst(),
     )
     plan = status.active_plan
     items = (
@@ -115,7 +125,7 @@ def _plan_data(
         else []
     )
     targets = StudyTargetRepository(db_path).list_by_participant(participant_id)
-    return items, {target.id: target for target in targets}
+    return status, items, {target.id: target for target in targets}
 
 
 def _task_label(item: PlanItem, targets: dict[int, StudyTarget]) -> str:
@@ -169,6 +179,8 @@ def _respond_to_ai(text: str) -> str:
             "あなたはManasuke君です。日本語で短く、学習者が自分で選べる"
             "具体的な提案を1〜2個返してください。断定や叱責は避け、"
             "ユーザーが学び方を選べるようにしてください。"
+            "Manasukeの画面名・ボタン・操作手順は推測せず、アプリの操作について"
+            "聞かれたら、見ている画面名を一つ聞いてください。"
         ),
         input=text,
         store=False,
@@ -291,6 +303,7 @@ def _handle_text(
     db_path: Path,
     participant_id: str,
     text: str,
+    plan_status: PlanVersionStatus,
     items: list[PlanItem],
     targets: dict[int, StudyTarget],
 ) -> None:
@@ -300,19 +313,7 @@ def _handle_text(
     _append_message(participant_id, "user", message)
     pending_key = _key(participant_id, "pending_report")
     correction_key = _key(participant_id, "correcting")
-
-    if message in {_CORRECTION_COMMAND, "記録の訂正", "記録を訂正したい"}:
-        options = _list_correction_options(db_path, participant_id, targets)
-        st.session_state.pop(pending_key, None)
-        st.session_state[correction_key] = bool(options)
-        _append_message(
-            participant_id,
-            "assistant",
-            "どの記録を直す？下の一覧から選んでね。"
-            if options
-            else "訂正できる保存済みの記録が見つからなかったよ。",
-        )
-        return
+    guide_key = _key(participant_id, "guide_topic")
 
     is_command = message.startswith("/")
     command, *arguments = message.split(maxsplit=1)
@@ -335,9 +336,73 @@ def _handle_text(
             else None
         )
 
-    if _companion(db_path, participant_id).handle_text(
-        message, now=now_jst(), report=action is not None
-    ):
+    companion = _companion(db_path, participant_id)
+    pending_topic = None
+    if st.session_state.get(correction_key):
+        pending_topic = GuideTopic.CORRECT
+    elif st.session_state.get(pending_key):
+        pending_topic = GuideTopic.RECORD
+    elif companion.has_adjustment():
+        pending_topic = GuideTopic.ADJUSTMENT
+
+    # A literal task title in a slash command may itself contain question words.
+    explicit_target = is_command and action is not None and any(
+        report in {
+            targets[item.study_target_id].title,
+            format_plan_item_work(item=item, target=targets[item.study_target_id]),
+        }
+        for item in candidates
+    )
+    now = now_jst()
+    topic = (
+        None
+        if explicit_target
+        else guide_topic(
+            message,
+            previous=st.session_state.get(guide_key),
+            pending=pending_topic,
+            would_report=action is not None,
+            would_adjust=companion.may_read_destination(
+                message, now=now, report=action is not None
+            ),
+        )
+    )
+    if topic is not None:
+        try:
+            answer = guide_reply(
+                topic,
+                message=message,
+                db_path=db_path,
+                participant_id=participant_id,
+                now=now,
+                status=plan_status,
+                items=items,
+                targets=targets,
+                correction_command=_CORRECTION_COMMAND,
+            )
+        except (sqlite3.Error, ValueError):
+            logger.exception("Could not load chat guide context")
+            answer = "「学習設定」や「学習計画」で設定の状態を確認できるよ。いま開いている画面の名前を教えてくれる？"
+        if topic not in {GuideTopic.INTENT, GuideTopic.UNKNOWN}:
+            st.session_state[guide_key] = topic
+        _append_message(participant_id, "assistant", answer)
+        return
+    st.session_state.pop(guide_key, None)
+
+    if message in {_CORRECTION_COMMAND, "記録の訂正", "記録を訂正したい"}:
+        options = _list_correction_options(db_path, participant_id, targets)
+        st.session_state.pop(pending_key, None)
+        st.session_state[correction_key] = bool(options)
+        _append_message(
+            participant_id,
+            "assistant",
+            "どの記録を直す？下の一覧から選んでね。"
+            if options
+            else "訂正できる保存済みの記録が見つからなかったよ。",
+        )
+        return
+
+    if companion.handle_text(message, now=now, report=action is not None):
         return
 
     if is_command and action is None:
@@ -665,7 +730,7 @@ def render_chat(
     db_path: str | Path,
 ) -> None:
     database_path = Path(db_path)
-    items, targets = _plan_data(database_path, participant_id)
+    plan_status, items, targets = _plan_data(database_path, participant_id)
     st.html(
         """
         <style>
@@ -759,6 +824,40 @@ def render_chat(
         body:has(section[data-testid="stSidebar"][aria-expanded="false"])
             [data-testid="stExpandSidebarButton"] {
             pointer-events: auto;
+            position: fixed !important;
+            top: auto;
+            right: calc(0.75rem + env(safe-area-inset-right, 0px));
+            bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+            left: auto;
+            width: auto !important;
+            min-height: 2.75rem !important;
+            display: flex !important;
+            visibility: visible !important;
+            z-index: 1003;
+            padding-inline: 0.75rem;
+            gap: 0.35rem;
+            color: #25314a;
+            border: 1px solid #d5dcf4;
+            border-radius: 0.75rem;
+            background: #eef1ff;
+            box-shadow: 0 2px 8px rgba(32, 48, 56, 0.12);
+        }
+
+        [data-testid="stExpandSidebarButton"]::after {
+            content: "Manasuke君に聞く";
+            font-size: 0.875rem;
+        }
+
+        [data-testid="stExpandSidebarButton"] > span {
+            display: none;
+        }
+
+        [data-testid="stSidebarCollapsedControl"] {
+            position: fixed;
+            top: 0.5rem;
+            right: 0.75rem;
+            left: auto;
+            z-index: 1002;
         }
 
         @media (min-width: 769px) {
@@ -783,33 +882,6 @@ def render_chat(
                 width: 100% !important;
                 margin-right: 0 !important;
             }
-
-            [data-testid="stSidebarCollapsedControl"] {
-                position: fixed;
-                top: 0.5rem;
-                right: 0.75rem;
-                left: auto;
-                z-index: 1002;
-            }
-
-            body:has(section[data-testid="stSidebar"][aria-expanded="false"])
-                [data-testid="stExpandSidebarButton"] {
-                position: fixed !important;
-                top: 3.5rem;
-                right: 0.75rem;
-                left: auto;
-                width: 2.75rem !important;
-                min-width: 2.75rem !important;
-                height: 2.75rem !important;
-                min-height: 2.75rem !important;
-                display: flex !important;
-                visibility: visible !important;
-                z-index: 1003;
-                border: 1px solid #d5dcf4;
-                border-radius: 0.75rem;
-                background: #eef1ff;
-                box-shadow: 0 2px 8px rgba(32, 48, 56, 0.12);
-            }
         }
 
         @media (max-width: 768px) {
@@ -827,40 +899,13 @@ def render_chat(
                 width: 100% !important;
                 margin-right: 0 !important;
             }
-
-            [data-testid="stSidebarCollapsedControl"] {
-                position: fixed;
-                top: 0.5rem;
-                right: 0.75rem;
-                left: auto;
-                z-index: 1002;
-            }
-
-            body:has(section[data-testid="stSidebar"][aria-expanded="false"])
-                [data-testid="stExpandSidebarButton"] {
-                position: fixed !important;
-                top: 3.5rem;
-                right: 0.75rem;
-                left: auto;
-                width: 2.75rem !important;
-                min-width: 2.75rem !important;
-                height: 2.75rem !important;
-                min-height: 2.75rem !important;
-                display: flex !important;
-                visibility: visible !important;
-                z-index: 1003;
-                border: 1px solid #d5dcf4;
-                border-radius: 0.75rem;
-                background: #eef1ff;
-                box-shadow: 0 2px 8px rgba(32, 48, 56, 0.12);
-            }
         }
         </style>
         """
     )
     with st.sidebar:
-        st.markdown("#### 学習の相談・記録")
-        companion = _companion(database_path, participant_id)
+        st.markdown("#### Manasuke君")
+        st.caption(f"使い方の質問例「{QUESTION_EXAMPLE}」")
         chosen_action = None
         history = st.session_state.setdefault(
             _key(participant_id, "history"),
@@ -874,7 +919,7 @@ def render_chat(
                 with st.chat_message(message["role"]):
                     st.write(message["content"])
                     choices = message.get("choices")
-                    if choices is not None and companion.is_current(choices):
+                    if choices is not None and is_current_choice(participant_id, choices):
                         with st.container(horizontal=True, gap="xxsmall"):
                             for label in choices.labels:
                                 if st.button(
@@ -889,6 +934,7 @@ def render_chat(
                 db_path=database_path,
                 participant_id=participant_id,
                 text=chosen_action,
+                plan_status=plan_status,
                 items=items,
                 targets=targets,
             )
@@ -938,7 +984,7 @@ def render_chat(
                 )
                 st.caption("「今日はここまで」「振り返る」も入力できます。")
             prompt = st.chat_input(
-                "学習の相談や実績を入力",
+                "使い方・学習の相談や実績を入力",
                 key=_key(participant_id, "prompt"),
                 max_chars=2000,
             )
@@ -947,6 +993,7 @@ def render_chat(
                 db_path=database_path,
                 participant_id=participant_id,
                 text=prompt,
+                plan_status=plan_status,
                 items=items,
                 targets=targets,
             )

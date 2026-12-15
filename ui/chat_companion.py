@@ -74,6 +74,16 @@ class ChatChoices:
     token: str
 
 
+def _state_prefix(participant_id: str) -> str:
+    return f"manasuke_chat_{participant_id}_companion_"
+
+
+def is_current_choice(participant_id: str, choices: ChatChoices) -> bool:
+    return choices == st.session_state.get(
+        _state_prefix(participant_id) + choices.topic + "_choices"
+    )
+
+
 @dataclass(frozen=True)
 class _Adjustment:
     item_id: int
@@ -120,6 +130,19 @@ def _requested_time(text: str) -> RequestedTime | None:
     return RequestedTime(time(value, minute), at_or_after=bool(lower_bound))
 
 
+def _can_read_destination(state: _Adjustment, text: str, *, report: bool) -> bool:
+    return state.phase in {"date", "split"} or (
+        not report
+        and state.phase in {"choose", "confirm"}
+        and bool(
+            _DESTINATION_WORDS.search(text)
+            or _BARE_DAY.fullmatch(text)
+            or _ISO_DATE.fullmatch(text)
+            or _MONTH_DAY.fullmatch(text)
+        )
+    )
+
+
 class ChatCompanion:
     def __init__(
         self,
@@ -131,7 +154,7 @@ class ChatCompanion:
         self._db_path = db_path
         self._participant_id = participant_id
         self._reply = reply
-        self._prefix = f"manasuke_chat_{participant_id}_companion_"
+        self._prefix = _state_prefix(participant_id)
         self._remaining = RemainingStudyService(db_path)
 
     def after_record(
@@ -184,10 +207,23 @@ class ChatCompanion:
             _ADJUST,
         )
 
-    def is_current(self, choices: ChatChoices) -> bool:
-        return choices == st.session_state.get(
-            self._prefix + choices.topic + "_choices"
-        )
+    def has_adjustment(self) -> bool:
+        return st.session_state.get(self._prefix + "adjustment_choices") is not None
+
+    def may_read_destination(self, message: str, *, now: datetime, report: bool) -> bool:
+        state = st.session_state.get(self._prefix + "adjustment")
+        if state is None or message.startswith("/") or not _can_read_destination(
+            state, message, report=report
+        ):
+            return False
+        try:
+            return bool(
+                _requested_day(message, to_jst(now).date())
+                or _requested_time(message)
+                or (state.phase == "split" and _SPLIT_POSITION.search(message))
+            )
+        except ValueError:
+            return True
 
     def handle_text(self, message: str, *, now: datetime, report: bool = False) -> bool:
         text = message.strip().rstrip("。！! ").removeprefix("/")
@@ -244,19 +280,7 @@ class ChatCompanion:
         if (
             state is not None
             and not message.startswith("/")
-            and (
-                state.phase in {"date", "split"}
-                or (
-                    not report
-                    and state.phase in {"choose", "confirm"}
-                    and (
-                        _DESTINATION_WORDS.search(text)
-                        or _BARE_DAY.fullmatch(text)
-                        or _ISO_DATE.fullmatch(text)
-                        or _MONTH_DAY.fullmatch(text)
-                    )
-                )
-            )
+            and _can_read_destination(state, text, report=report)
         ):
             today = to_jst(now).date()
             try:

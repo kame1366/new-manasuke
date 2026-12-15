@@ -1,11 +1,22 @@
 import streamlit as st
 from streamlit_navigation_bar import st_navbar
 
+HOME_PAGE = "ホーム"
+SETTINGS_PAGE = "学習設定"
+PLAN_PAGE = "学習計画"
+RECORDS_PAGE = "学習記録"
+
 PAGE_TARGETS = {
-    "ホーム": "app.py",
-    "学習設定": "pages/01_learning_settings.py",
-    "学習計画": "pages/02_plan.py",
-    "学習記録": "pages/03_today_and_results.py",
+    HOME_PAGE: "app.py",
+    SETTINGS_PAGE: "pages/01_learning_settings.py",
+    PLAN_PAGE: "pages/02_plan.py",
+    RECORDS_PAGE: "pages/03_today_and_results.py",
+}
+
+SETTINGS_TABS = {
+    "targets": "学習対象",
+    "time": "学習できる時間",
+    "archive": "アーカイブ・復元",
 }
 
 

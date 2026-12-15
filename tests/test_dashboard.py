@@ -244,7 +244,7 @@ def test_study_record_page_is_read_only_without_history(
     assert len(app.sidebar.chat_input) == 1
 
 
-def test_today_task_links_to_chat_instead_of_inline_result_form(
+def test_plan_task_links_to_chat_instead_of_inline_result_form(
     monkeypatch,
     tmp_path,
 ):
@@ -329,16 +329,14 @@ def test_today_task_links_to_chat_instead_of_inline_result_form(
 
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
     app = AppTest.from_file(
-        Path(__file__).resolve().parents[1]
-        / "pages"
-        / "03_today_and_results.py"
-    ).run()
+        Path(__file__).resolve().parents[1] / "app.py"
+    )
     app.session_state[SESSION_AUTHENTICATED] = True
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
+    app.switch_page("pages/02_plan.py").run()
 
     assert not app.exception
-    assert not app.radio
+    assert not app.sidebar.radio
     assert "/未着手" not in {button.label for button in app.button}
     record_button = next(
         button

@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from config import Settings
 from db.connection import connect, transaction
 from domain.enums import (
     GoalType,
@@ -192,6 +193,8 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     assert sum("完了のスタンプ" in msg for msg in _messages(app)) == 2
     _click(app, "振り返る")
     assert _messages(app).count(_QUESTION) == 1
+    _send(app, "教材はどこで登録するの？")
+    assert "＋ 学習対象を新規登録" in _messages(app)[-1]
     _send(app, "最初に1問だけ解いたら始めやすかった")
     assert "「最初に1問だけ解いたら始めやすかった」" in _messages(app)[-1]
     assert _messages(app).count(_QUESTION) == 1
@@ -546,3 +549,182 @@ def test_daily_move_preserves_material_order_and_does_not_go_past_deadline(tmp_p
         (1, 16, 20),
     ]
     assert tomorrow_items[-1].id == next_item_id
+
+
+def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch):
+    db = tmp_path / "onboarding.db"
+    run_migrations(db)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
+    clock = [_NOW + timedelta(seconds=30)]
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: clock[0])
+    monkeypatch.setattr(chat, "now_jst", lambda: clock[0])
+    monkeypatch.setattr(chat, "_respond_to_ai", lambda _: pytest.fail("guide called AI"))
+    # The daily planner initializes its AI client before choosing the local algorithm.
+    monkeypatch.setattr(
+        "services.plan_generation_pipeline_service.get_settings",
+        lambda: Settings("test-key", "test-model", 1, 1),
+    )
+    monkeypatch.setattr(
+        "services.plan_generation_pipeline_service.OpenAI", lambda **_: None
+    )
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py").run()
+    app.text_input(key="register_login_id").set_value(_USER)
+    app.text_input(key="register_password").set_value("trial-user-1234")
+    app.text_input(key="register_password_confirmation").set_value("trial-user-1234")
+    next(
+        button for button in app.button if button.label == "アカウントを作成してログイン"
+    ).click().run()
+    assert app.title[0].value == "ホーム"
+    assert any("最初に何をすればいい？" in caption.value for caption in app.sidebar.caption)
+
+    _send(app, "まず何から始めればいい？")
+    assert "＋ 学習対象を新規登録" in _messages(app)[-1]
+    _send(app, "それってどこ？")
+    assert "「学習設定」→「学習対象」" in _messages(app)[-1]
+    _send(app, "計画を作るボタンが見つからない")
+    assert "学習対象を設定する" in _messages(app)[-1]
+    assert "時間設定モードを選ぶ" in _messages(app)[-1]
+
+    app.button(key="dashboard-setup-targets").click().run()
+    assert app.title[0].value == "学習設定"
+    app.switch_page("pages/01_learning_settings.py")
+    next(field for field in app.text_input if field.label == "学習対象名").set_value(
+        "数学ワーク"
+    ).run()
+    next(button for button in app.button if button.label == "学習対象を登録").click().run()
+    assert len(StudyTargetRepository(db).list_active_by_participant(_USER)) == 1
+
+    _send(app, "最初に何をすればいい？")
+    assert "学習対象は登録済み" in _messages(app)[-1]
+    assert "時間設定モード" in _messages(app)[-1]
+    _send(app, "時間を入れないと計画を作れない？")
+    for label in (
+        "ちゃんと時間を設定する",
+        "1日何時間勉強するかだけ指定する",
+        "時間について何も聞かない",
+    ):
+        assert label in _messages(app)[-1]
+
+    app.radio(key=f"planning-time-mode-{_USER}").set_value(PlanningTimeMode.DAILY_TARGET).run()
+    app.button(key=f"save-planning-time-mode-{_USER}").click().run()
+    _send(app, "どんな時間設定が必要？")
+    assert "全科目を合わせた1日の学習目安（分）" in _messages(app)[-1]
+    assert "毎週の学習時間" not in _messages(app)[-1]
+    _send(app, "テストの目標はどこで登録する？")
+    assert "達成期限を設定する" in _messages(app)[-1]
+    assert "目標の登録は任意" in _messages(app)[-1]
+
+    app.switch_page("pages/02_plan.py").run()
+    _send(app, "学習計画はどこで作る")
+    assert "学習計画を作成する" in _messages(app)[-1]
+    _send(app, "作成できないという表示が出た")
+    assert "画面に出ているメッセージ" in _messages(app)[-1]
+    next(
+        button for button in app.button if button.label == "学習計画を作成する"
+    ).click().run(timeout=15)
+    assert not app.exception
+    plan, = PlanRepository(db).list_by_participant(_USER)
+    _send(app, "今日やることはどこで見られる？")
+    assert "適用予定の計画は12/15 14:05から" in _messages(app)[-1]
+    clock[0] = plan.effective_from
+    _send(app, "今日やることはどこで見られる？")
+    assert "「ホーム」の「今日の予定」" in _messages(app)[-1]
+    app.switch_page("app.py").run()
+    assert any(heading.value == "今日の予定" for heading in app.subheader)
+
+
+@pytest.mark.parametrize("mode, required, unrelated", [
+    (PlanningTimeMode.DETAILED, "日付ごとの時間調整", "全科目を合わせた1日の学習目安"),
+    (PlanningTimeMode.DAILY_TARGET, "全科目を合わせた1日の学習目安", "毎週の学習時間"),
+    (PlanningTimeMode.UNSPECIFIED, "時間について何も聞かない", "毎週の学習時間"),
+])
+def test_chat_time_guidance_follows_saved_mode(tmp_path, monkeypatch, mode, required, unrelated):
+    db, _, _ = _seed(tmp_path, mode)
+    app = _app(db, monkeypatch)
+    _send(app, "時間を入れないと計画を作れない？")
+    assert required in _messages(app)[-1]
+    assert unrelated not in _messages(app)[-1]
+    _send(app, "通常・最低ラインはどこで入力するの？")
+    assert "入力は不要" in _messages(app)[-1]
+
+
+def test_questions_about_recording_do_not_execute_even_with_commands(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
+    before = _items(db, plan_id)
+    results = StudyResultRepository(db)
+    app = _app(db, monkeypatch)
+
+    def unavailable(_):
+        raise OSError("simulated transport error")
+
+    monkeypatch.setattr(chat, "_respond_to_ai", unavailable)
+    _send(app, "どうやったら英単語を覚えられる？")
+    assert "相談への返信ができない" in _messages(app)[-1]
+    for question in (
+        "完了したらどう記録する？",
+        "「/完了 数学ワーク」の使い方を教えて",
+        "/完了 数学ワーク って送ればいい？",
+        "/途中まで 数学ワーク 13ページまでと入力するの？",
+        "途中までやった場合は",
+    ):
+        _send(app, question)
+        assert "記録を保存" in _messages(app)[-1]
+        assert not results.list_plan_results(participant_id=_USER, plan_id=plan_id)
+        assert _items(db, plan_id) == before
+
+    _send(app, "/完了 数学ワーク たぶん")
+    assert "今の入力で操作を進めたい？" in _messages(app)[-1]
+    assert not results.list_plan_results(participant_id=_USER, plan_id=plan_id)
+
+    _send(app, "/完了 数学ワーク")
+    _send(app, "/完了 数学ワーク")
+    assert len(results.list_plan_results(participant_id=_USER, plan_id=plan_id)) == 1
+    app.switch_page("pages/03_today_and_results.py").run()
+    assert any(caption.value.startswith("完了") for caption in app.caption)
+
+
+@pytest.mark.parametrize("final_choice", ["反映する", "キャンセル"])
+def test_help_keeps_plan_proposal_and_correction_pending(tmp_path, monkeypatch, final_choice):
+    db, plan_id, _ = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    original = _items(db, plan_id)[0]
+    results = StudyResultRepository(db)
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    _click(app, "残りを調整する")
+    _click(app, "別の日に回す")
+
+    prefix = f"manasuke_chat_{_USER}_"
+    adjustment = app.session_state[prefix + "companion_adjustment"]
+    choices = app.session_state[prefix + "companion_adjustment_choices"]
+    before = _items(db, plan_id)
+    saved = results.get_by_plan_item(participant_id=_USER, plan_item_id=original.id)
+    for question in ("これってどこで確認できる？", "明日に回すか確認したいですか？"):
+        _send(app, question)
+        assert _items(db, plan_id) == before
+        assert app.session_state[prefix + "companion_adjustment"] == adjustment
+        assert app.session_state[prefix + "companion_adjustment_choices"] == choices
+
+    _send(app, "/記録の訂正")
+    app.sidebar.selectbox[0].select(original.id).run()
+    app.sidebar.selectbox[1].select(StudyResultStatus.NOT_DONE).run()
+    app.sidebar.checkbox[0].check().run()
+    _send(app, "これってどこで確認できる？")
+    assert "この内容で記録を訂正する" in _messages(app)[-1]
+    assert app.sidebar.selectbox[0].value == original.id
+    assert app.sidebar.checkbox[0].value
+    assert results.get_by_plan_item(participant_id=_USER, plan_item_id=original.id) == saved
+    assert app.session_state[prefix + "companion_adjustment"] == adjustment
+    _click(app, "閉じる")
+    _click(app, final_choice)
+    assert len(_items(db, plan_id)) == len(before) + (final_choice == "反映する")
+
+    _send(app, "/記録の訂正")
+    app.sidebar.selectbox[0].select(original.id).run()
+    app.sidebar.selectbox[1].select(StudyResultStatus.NOT_DONE).run()
+    app.sidebar.checkbox[0].check().run()
+    _send(app, "記録を直すには？")
+    assert results.get_by_plan_item(participant_id=_USER, plan_item_id=original.id) == saved
+    _click(app, "訂正を保存")
+    assert results.get_by_plan_item(
+        participant_id=_USER, plan_item_id=original.id
+    ).status == StudyResultStatus.NOT_DONE

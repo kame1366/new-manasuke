@@ -47,7 +47,8 @@ from ui.formatters import (
     format_datetime,
     format_unit_type,
 )
-from ui.navigation import render_navigation
+from ui.navigation import SETTINGS_TABS, render_navigation
+from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LABELS
 from ui.runtime import get_db_path
 from ui.session import require_participant
 
@@ -55,7 +56,7 @@ st.set_page_config(
     page_title="学習設定 | Manasuke",
     page_icon="⚙️",
     layout="wide",
-    initial_sidebar_state="auto",
+    initial_sidebar_state="collapsed",
 )
 
 render_navigation("学習設定")
@@ -306,11 +307,6 @@ policies_by_target.update(
 )
 
 
-section_tabs = {
-    "targets": "学習対象",
-    "time": "学習できる時間",
-    "archive": "アーカイブ・復元",
-}
 requested_section = st.session_state.pop(
     f"manasuke_learning_settings_section_{participant_id}",
     None,
@@ -318,8 +314,8 @@ requested_section = st.session_state.pop(
 if requested_section is None:
     requested_section = st.query_params.get("section", "targets")
 tab_targets, tab_time, tab_archive = st.tabs(
-    list(section_tabs.values()),
-    default=section_tabs.get(requested_section, section_tabs["targets"]),
+    list(SETTINGS_TABS.values()),
+    default=SETTINGS_TABS.get(requested_section, SETTINGS_TABS["targets"]),
     key=f"learning-settings-tabs-{participant_id}",
 )
 
@@ -1261,11 +1257,7 @@ with tab_time:
                 if current_time_mode is not None
                 else None
             ),
-            format_func=lambda value: {
-                PlanningTimeMode.DETAILED: "ちゃんと時間を設定する",
-                PlanningTimeMode.DAILY_TARGET: "1日何時間勉強するかだけ指定する",
-                PlanningTimeMode.UNSPECIFIED: "時間について何も聞かない",
-            }[value],
+            format_func=TIME_MODE_LABELS.__getitem__,
             key=f"planning-time-mode-{participant_id}",
         )
         st.caption(
@@ -1281,7 +1273,7 @@ with tab_time:
             )
             daily_target_minutes = int(
                 st.number_input(
-                    "全科目を合わせた1日の学習目安（分）",
+                    DAILY_TARGET_LABEL,
                     min_value=5,
                     value=previous_daily_target or 60,
                     step=5,
@@ -1299,7 +1291,7 @@ with tab_time:
             daily_target_minutes = None
             st.warning("計画を作る前に時間設定モードを選んでください。")
         elif st.button(
-            "時間設定を保存",
+            SAVE_TIME_MODE_LABEL,
             type="primary",
             key=f"save-planning-time-mode-{participant_id}",
         ):
