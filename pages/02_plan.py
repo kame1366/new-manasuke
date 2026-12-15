@@ -296,12 +296,7 @@ plan = version_status.active_plan
 
 if version_status.next_plan is not None:
     if plan is None:
-        plan = version_status.next_plan
-        st.info(
-            "これから適用される学習計画があります。"
-            f" 適用開始：{format_datetime(plan.effective_from)}。"
-            "開始前の計画は今日から利用できる計画とは異なります。"
-        )
+        pass
     else:
         st.info(
             "次の学習計画は"
