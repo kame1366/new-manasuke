@@ -33,7 +33,7 @@ from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
 
 _NOW = datetime(2026, 12, 15, 14, 0, tzinfo=JST)
 _USER = "companion-user"
-_QUESTION = "今日、やりやすかったことはあった？"
+_QUESTION = "今日の勉強を振り返ってみよう。今日の勉強で気づいたことや、次に活かせそうなことはある？"
 
 
 def _seed(tmp_path, mode=PlanningTimeMode.DAILY_TARGET, *, past=False, empty=False):
