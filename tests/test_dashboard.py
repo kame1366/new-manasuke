@@ -456,9 +456,11 @@ def test_page_titles_have_no_intro_caption(
     }
 
 
+@pytest.mark.parametrize("kind", [StudyTargetKind.MATERIAL, StudyTargetKind.THEME])
 def test_study_target_creation_uses_latest_planning_version(
     monkeypatch,
     tmp_path,
+    kind,
 ):
     monkeypatch.setattr(
         st,
@@ -496,16 +498,39 @@ def test_study_target_creation_uses_latest_planning_version(
         )
 
     prefix = f"study_target_create_{participant_id}_0"
-    app.text_input(key=f"{prefix}_title").set_value("英作文練習").run()
+    app.radio(key=f"{prefix}_kind").set_value(kind)
+    app.text_input(key=f"{prefix}_title").set_value("試用の学習タスク").run()
+    assert not any(
+        field.label == "説明・メモ（任意）" for field in app.text_area
+    )
+    assert not any(
+        field.label.startswith("現在位置") for field in app.number_input
+    )
+    if kind == StudyTargetKind.MATERIAL:
+        app.number_input(key=f"{prefix}_base_start").set_value(20)
+        app.number_input(key=f"{prefix}_base_end").set_value(30)
+        app.checkbox(key=f"{prefix}_advanced").check().run()
+        app.button(key=f"{prefix}_add_range").click().run()
+
     app.button(key=f"{prefix}_submit").click().run()
 
     assert not app.exception
-    assert any(
-        target.title == "英作文練習"
-        for target in StudyTargetRepository(db_path).list_by_participant(
-            participant_id
-        )
+    assert not app.error
+    (target,) = StudyTargetRepository(db_path).list_by_participant(
+        participant_id
     )
+    assert target.title == "試用の学習タスク"
+    assert target.kind == kind
+    assert target.note is None
+    if kind == StudyTargetKind.MATERIAL:
+        assert target.next_position == 20
+        assert target.ranges == [
+            StudyTargetRange(0, 20, 30),
+            StudyTargetRange(1, 101, 120),
+        ]
+    else:
+        assert target.next_position is None
+        assert not target.ranges
 
 
 def test_weekly_availability_editor_can_add_a_time_slot(

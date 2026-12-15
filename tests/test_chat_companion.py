@@ -190,7 +190,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     _send(app, "今日はここまで")
     _send(app, "/完了 英作文")
     assert _buttons(app).count("振り返る") == 1
-    assert sum("完了のスタンプ" in msg for msg in _messages(app)) == 2
+    assert sum("を完了として記録したよ。" in msg for msg in _messages(app)) == 2
     _click(app, "振り返る")
     assert _messages(app).count(_QUESTION) == 1
     _send(app, "教材はどこで登録するの？")
@@ -581,6 +581,9 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     assert "＋ 学習タスクを新規登録" in _messages(app)[-1]
     _send(app, "それってどこ？")
     assert "「学習設定」→「学習タスク」" in _messages(app)[-1]
+    _send(app, "教材はどこで登録するの？")
+    assert "「開始位置」「終了位置」" in _messages(app)[-1]
+    assert "現在位置" not in _messages(app)[-1]
     _send(app, "計画を作るボタンが見つからない")
     assert "学習タスクを設定する" in _messages(app)[-1]
     assert "時間設定モードを選ぶ" in _messages(app)[-1]
@@ -590,7 +593,9 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     app.switch_page("pages/01_learning_settings.py")
     next(field for field in app.text_input if field.label == "学習タスク名").set_value(
         "数学ワーク"
-    ).run()
+    )
+    next(field for field in app.number_input if field.label == "開始位置").set_value(12)
+    next(field for field in app.number_input if field.label == "終了位置").set_value(16)
     next(button for button in app.button if button.label == "学習タスクを登録").click().run()
     assert len(StudyTargetRepository(db).list_active_by_participant(_USER)) == 1
 
@@ -624,6 +629,8 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     ).click().run(timeout=15)
     assert not app.exception
     plan, = PlanRepository(db).list_by_participant(_USER)
+    (item,) = _items(db, plan.id)
+    assert (item.range_start, item.range_end) == (12, 16)
     _send(app, "今日やることはどこで見られる？")
     assert "適用予定の計画は12/15 14:05から" in _messages(app)[-1]
     clock[0] = plan.effective_from
@@ -631,6 +638,13 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     assert "「ホーム」の「今日の予定」" in _messages(app)[-1]
     app.switch_page("app.py").run()
     assert any(heading.value == "今日の予定" for heading in app.subheader)
+    _send(app, "/完了 数学ワーク")
+    result = StudyResultRepository(db).get_by_plan_item(
+        participant_id=_USER, plan_item_id=item.id
+    )
+    assert result is not None and result.status is StudyResultStatus.COMPLETED
+    (target,) = StudyTargetRepository(db).list_active_by_participant(_USER)
+    assert target.next_position == 17
 
 
 @pytest.mark.parametrize("mode, required, unrelated", [

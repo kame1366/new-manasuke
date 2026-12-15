@@ -396,13 +396,7 @@ with tab_targets:
             key=f"{prefix}_title",
         )
 
-        note = st.text_area(
-            "説明・メモ（任意）",
-            key=f"{prefix}_note",
-        )
-
         unit_type = None
-        next_position = None
         estimated_minutes_per_unit = None
         ranges = []
 
@@ -508,16 +502,6 @@ with tab_targets:
                     st.session_state[ids_key].append(new_id)
                     st.rerun()
 
-            next_position = int(
-                st.number_input(
-                    "現在位置（次に取り組む単位）",
-                    min_value=1,
-                    value=1,
-                    step=1,
-                    key=f"{prefix}_next_position",
-                )
-            )
-
             if (
                 participant_time_settings is not None
                 and participant_time_settings.mode == PlanningTimeMode.DETAILED
@@ -595,11 +579,14 @@ with tab_targets:
                     kind=kind,
                     title=title.strip(),
                     unit_type=unit_type,
-                    next_position=next_position,
+                    next_position=(
+                        validated_ranges[0].start_position
+                        if validated_ranges
+                        else None
+                    ),
                     estimated_minutes_per_unit=(
                         estimated_minutes_per_unit
                     ),
-                    note=note.strip() or None,
                     deadline_date=deadline_date,
                     ranges=validated_ranges,
                 )
