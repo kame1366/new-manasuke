@@ -38,7 +38,7 @@ _TIME_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['time']}」"
 _REGISTER = f"{_TARGET_SETTINGS}で「＋ 学習タスクを新規登録」を開いてね。"
 _CREATE = f"「{PLAN_PAGE}」の「学習計画を作成する」を押してね。"
 _TODAY = f"「{HOME_PAGE}」の「今日の予定」で確認できるよ。"
-_RECORDS = f"「{RECORDS_PAGE}」の「過去の勉強記録」で確認できるよ。"
+_RECORDS = f"上のメニューの「{RECORDS_PAGE}」で確認できるよ。"
 _ASK_ERROR = "画面に出ているメッセージをそのまま教えてくれる？"
 _NO_TARGET = (
     f"「学習タスクを設定する」から{_TARGET_SETTINGS}を開いて、学習タスクを登録してね。"

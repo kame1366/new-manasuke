@@ -28,6 +28,7 @@ EXPECTED_TABLES = {
     "plan_feasibility_deadline_snapshots",
     "ai_interactions",
     "participant_credentials",
+    "chat_ai_usage",
 }
 
 
@@ -40,7 +41,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11]
+    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12]
 
     connection = connect(
         db_path
@@ -93,7 +94,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11]
+    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12]
     assert second == []
 
     connection = connect(
@@ -112,6 +113,31 @@ def test_migrations_are_idempotent(
 
     finally:
         connection.close()
+
+
+def test_chat_usage_migration_preserves_a_version_11_database(tmp_path):
+    db_path = tmp_path / "before-chat-usage.db"
+    previous = tmp_path / "previous"
+    previous.mkdir()
+    for migration in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
+        if int(migration.name.split("_", 1)[0]) <= 11:
+            shutil.copyfile(migration, previous / migration.name)
+    assert run_migrations(db_path, previous)[-1] == 11
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO participants (id, created_at, last_chat_reflection_offer_date)
+            VALUES ('existing', '2026-10-03T00:00:00Z', '2026-12-15')
+            """
+        )
+
+    assert run_migrations(db_path) == [12]
+    assert run_migrations(db_path) == []
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM chat_ai_usage").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT last_chat_reflection_offer_date FROM participants WHERE id = 'existing'"
+        ).fetchone()[0] == "2026-12-15"
 
 
 def test_account_migration_preserves_existing_participant_data(
@@ -157,7 +183,7 @@ def test_account_migration_preserves_existing_participant_data(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11]
+    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11, 12]
 
     connection = connect(db_path)
 
@@ -264,7 +290,7 @@ def test_daily_item_migration_preserves_plan_items_and_result_history(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [9, 10, 11]
+    assert run_migrations(db_path) == [9, 10, 11, 12]
     connection = connect(db_path)
     try:
         item = connection.execute(

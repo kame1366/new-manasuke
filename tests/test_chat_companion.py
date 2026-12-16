@@ -1,13 +1,17 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+from openai import APITimeoutError
 from streamlit.testing.v1 import AppTest
 
-from config import Settings
+from config import ChatAPISettings, ChatLimits, ConfigurationError, Settings
 from db.connection import connect, transaction
 from domain.enums import (
     GoalType,
@@ -36,7 +40,9 @@ _USER = "companion-user"
 _QUESTION = "今日の勉強を振り返ってみよう。今日の勉強で気づいたことや、次に活かせそうなことはある？"
 
 
-def _seed(tmp_path, mode=PlanningTimeMode.DAILY_TARGET, *, past=False, empty=False):
+def _seed(
+    tmp_path, mode=PlanningTimeMode.DAILY_TARGET, *, past=False, empty=False, english_title="英作文"
+):
     db = tmp_path / "companion.db"
     run_migrations(db)
     participants = ParticipantRepository(db)
@@ -69,7 +75,7 @@ def _seed(tmp_path, mode=PlanningTimeMode.DAILY_TARGET, *, past=False, empty=Fal
             id=0,
             participant_id=_USER,
             kind=StudyTargetKind.THEME,
-            title="英作文",
+            title=english_title,
         )
     )
     day_start = datetime.combine(_NOW.date() - timedelta(days=1), time.min, JST)
@@ -196,7 +202,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     )
 
     app.switch_page("pages/03_today_and_results.py").run()
-    assert "過去の勉強記録" in [heading.value for heading in app.subheader]
+    assert "過去の記録" in [heading.value for heading in app.title]
     assert sum(caption.value.startswith("完了") for caption in app.caption) == 2
     assert "振り返る" in _buttons(app)
     _send(app, "今日はここまで")
@@ -414,15 +420,15 @@ def test_failed_save_does_not_offer_anything_but_day_end_can_still_reflect(
     db, plan_id, _ = _seed(tmp_path)
     app = _app(db, monkeypatch)
 
-    def offline(_text):
-        raise RuntimeError("AI unavailable")
+    def offline():
+        raise ConfigurationError("AI unavailable")
 
     def failed(*args, **kwargs):
         raise sqlite3.OperationalError("simulated save failure")
 
-    monkeypatch.setattr(chat, "_respond_to_ai", offline)
+    monkeypatch.setattr("ai.chat_advice.get_chat_api_settings", offline)
     monkeypatch.setattr(StudyResultService, "record", failed)
-    _send(app, "勉強のコツを教えて")
+    _send(app, "今日の予定の数学ワーク、疲れて全部できそうにない")
     assert "今は相談への返信ができない" in _messages(app)[-1]
     _send(app, "/完了 数学ワーク")
     assert "保存できなかった" in _messages(app)[-1]
@@ -572,7 +578,7 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     clock = [_NOW + timedelta(seconds=30)]
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: clock[0])
     monkeypatch.setattr(chat, "now_jst", lambda: clock[0])
-    monkeypatch.setattr(chat, "_respond_to_ai", lambda _: pytest.fail("guide called AI"))
+    monkeypatch.setattr(chat, "request_advice", lambda **_: pytest.fail("guide called AI"))
     # The daily planner initializes its AI client before choosing the local algorithm.
     monkeypatch.setattr(
         "services.plan_generation_pipeline_service.get_settings",
@@ -683,12 +689,9 @@ def test_questions_about_recording_do_not_execute_even_with_commands(tmp_path, m
     results = StudyResultRepository(db)
     app = _app(db, monkeypatch)
 
-    def unavailable(_):
-        raise OSError("simulated transport error")
-
-    monkeypatch.setattr(chat, "_respond_to_ai", unavailable)
+    monkeypatch.setattr(chat, "request_advice", lambda **_: pytest.fail("guide called AI"))
     _send(app, "どうやったら英単語を覚えられる？")
-    assert "相談への返信ができない" in _messages(app)[-1]
+    assert "Manasukeの使い方" in _messages(app)[-1]
     for question in (
         "完了したらどう記録する？",
         "「/完了 数学ワーク」の使い方を教えて",
@@ -758,3 +761,232 @@ def test_help_keeps_plan_proposal_and_correction_pending(tmp_path, monkeypatch, 
     assert results.get_by_plan_item(
         participant_id=_USER, plan_item_id=original.id
     ).status == StudyResultStatus.NOT_DONE
+
+
+@pytest.fixture
+def chat_api(monkeypatch):
+    client = MagicMock()
+    api = client.return_value.__enter__.return_value.responses.create
+    api.return_value = SimpleNamespace(
+        status="completed",
+        output_text="まず5語だけ確認してみよう。",
+        usage=SimpleNamespace(input_tokens=21, output_tokens=8),
+    )
+    monkeypatch.setattr("ai.chat_advice.OpenAI", client)
+    monkeypatch.setattr(
+        "ai.chat_advice.get_chat_api_settings", lambda: ChatAPISettings("test", "test-model", 3)
+    )
+    monkeypatch.setattr(chat, "get_chat_limits", ChatLimits)
+    return client, api
+
+
+def _usage(db):
+    with connect(db) as conn:
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT status, input_tokens, output_tokens FROM chat_ai_usage ORDER BY id"
+            )
+        ]
+
+
+def test_chat_only_sends_grounded_advice_and_keeps_existing_state(
+    tmp_path, monkeypatch, chat_api
+):
+    client, api = chat_api
+    db, plan_id, _ = _seed(tmp_path, english_title="英単語")
+    app = _app(db, monkeypatch)
+    original, vocabulary = _items(db, plan_id)
+    _send(app, "これ、明日に回せる？")
+    assert _messages(app)[-1] == "今日の予定のどのタスクのこと？"
+    _send(app, "よく分からない")
+    assert "どちらについて聞きたい？" in _messages(app)[-1]
+    _send(app, "最初に何をすればいい？")
+    assert "今日の予定" in _messages(app)[-1]
+    _send(app, "学習計画はどこで作る？")
+    assert "現在の学習計画" in _messages(app)[-1]
+
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    _click(app, "残りを調整する")
+    _click(app, "別の日に回す")
+    _send(app, "/記録の訂正")
+    prefix = f"manasuke_chat_{_USER}_"
+    app.session_state[prefix + "selected_item_id"] = vocabulary.id
+    adjustment = app.session_state[prefix + "companion_adjustment"]
+    before = _items(db, plan_id)
+    results = StudyResultRepository(db)
+    before_results = results.list_plan_results(participant_id=_USER, plan_id=plan_id)
+    for question in (
+        "この英文を和訳して",
+        "この積分を解いて",
+        "英単語の覚え方を教えて",
+        "今日の予定にある英単語を全部和訳して",
+        "今日の予定をどう進めればいいかとこの英文の和訳もお願い",
+        "今日の予定にある英単語が多くて疲れた、ついでに犬のしつけを教えて",
+        "今日の予定にある英単語が多くて疲れた、犬のしつけを教えて",
+    ):
+        _send(app, question)
+        assert "相談したいことを一つ" in _messages(app)[-1] or "Manasukeの使い方" in _messages(app)[-1]
+    _send(app, "学習計画はどこで作る？ この英文を和訳して")
+    assert "学習計画" in _messages(app)[-1]
+    _send(app, "これ、明日に回せる？")
+    assert "確認待ちの案" in _messages(app)[-1]
+    api.assert_not_called()
+    assert _usage(db) == []
+
+    question = "今日の予定にある英単語が多くて、疲れて全部はできそうにない"
+    _send(app, question)
+    assert _messages(app)[-1] == "まず5語だけ確認してみよう。"
+    client.assert_called_once_with(api_key="test", timeout=3, max_retries=0)
+    api.assert_called_once()
+    payload = api.call_args.kwargs
+    assert payload["store"] is False and payload["max_output_tokens"] == 800
+    assert payload["model"] == "test-model"
+    assert "tools" not in payload
+    assert json.loads(payload["input"]) == {
+        "相談": question,
+        "確認済みの事実": {
+            "予定日": _NOW.date().isoformat(),
+            "タスク名": "英単語",
+            "予定時間（分）": 15,
+            "実績": "記録なし",
+        },
+    }
+    assert _usage(db) == [("succeeded", 21, 8)]
+    assert _items(db, plan_id) == before
+    assert results.list_plan_results(participant_id=_USER, plan_id=plan_id) == before_results
+    assert app.session_state[prefix + "selected_item_id"] == vocabulary.id
+    assert app.session_state[prefix + "companion_adjustment"] == adjustment
+    assert app.session_state[prefix + "correcting"]
+    assert "反映する" in _buttons(app)
+    assert before_results[original.id].status == StudyResultStatus.PARTIAL
+
+
+def test_chat_clarifies_unknown_task_and_uses_previous_target(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, _, _ = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    _send(app, "今日の予定にあるタスクが多すぎて全部できそうにない")
+    assert _messages(app)[-1] == "今日の予定のどのタスクのこと？"
+    api.assert_not_called()
+    _send(app, "英作文")
+    assert json.loads(api.call_args.kwargs["input"])["確認済みの事実"]["タスク名"] == "英作文"
+    _send(app, "それ、どう進めればいい？")
+    assert api.call_count == 2
+    assert json.loads(api.call_args.kwargs["input"])["確認済みの事実"]["タスク名"] == "英作文"
+
+
+def test_chat_cannot_resolve_another_participants_task(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path, english_title="英単語")
+    vocabulary = _items(db, plan_id)[1]
+    other = "another-learner"
+    ParticipantRepository(db).create(other, _NOW)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = other
+    app.session_state[f"manasuke_chat_{other}_selected_item_id"] = vocabulary.id
+    app.run()
+    _send(app, "今日の予定にある英単語が多くて疲れた")
+    assert _messages(app)[-1] == "今日の予定のどのタスクのこと？"
+    _send(app, "これ、疲れて全部できそうにない")
+    assert _messages(app)[-1] == "今日の予定のどのタスクのこと？"
+    api.assert_not_called()
+    assert _usage(db) == []
+
+
+def test_ambiguous_date_does_not_replace_adjustment(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    _send(app, "これ、明日に回せる？")
+    assert "反映する" in _buttons(app)
+    _click(app, "別の日を指定する")
+    key = f"manasuke_chat_{_USER}_companion_adjustment"
+    state = app.session_state[key]
+    before = _items(db, plan_id)
+    _send(app, "明日のこと")
+    assert app.session_state[key] == state
+    assert _items(db, plan_id) == before
+    _send(app, "明後日")
+    assert "反映する" in _buttons(app)
+    assert _items(db, plan_id) == before
+    api.assert_not_called()
+
+
+def test_chat_uses_own_record_for_reflection_advice(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path, past=True)
+    app = _app(db, monkeypatch)
+    math = _items(db, plan_id)[0]
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    _send(app, "今日の実績を振り返って、次にどう活かせばいい？")
+    assert "どの日の勉強記録" in _messages(app)[-1]
+    api.assert_not_called()
+    _send(app, "昨日")
+    facts = json.loads(api.call_args.kwargs["input"])["確認済みの事実"]
+    assert facts == {"記録の対象日": math.study_date.isoformat(), "完了": 0, "途中まで": 1, "未着手": 0}
+
+
+def test_chat_limits_survive_new_session_and_local_actions(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path)
+    monkeypatch.setattr(chat, "get_chat_limits", lambda: ChatLimits(per_minute=1))
+    app = _app(db, monkeypatch)
+    question = "今日の予定の数学ワーク、疲れて全部できそうにない"
+    _send(app, question)
+    new_tab = _app(db, monkeypatch)
+    _send(new_tab, question)
+    assert "少し待って" in _messages(new_tab)[-1]
+    api.assert_called_once()
+    _send(new_tab, "/未着手 数学ワーク")
+    _click(new_tab, "残りを調整する")
+    _click(new_tab, "別の日に回す")
+    assert "反映する" in _buttons(new_tab)
+    _click(new_tab, "キャンセル")
+    _send(new_tab, "/記録の訂正")
+    assert "訂正する記録" in [box.label for box in new_tab.sidebar.selectbox]
+    _send(new_tab, "今日はここまで")
+    _click(new_tab, "振り返る")
+    _send(new_tab, "なし")
+    assert "ここまでで大丈夫" in _messages(new_tab)[-1]
+    assert len(StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)) == 1
+    assert _usage(db) == [("succeeded", 21, 8)]
+
+
+def test_chat_length_limits_precede_classification_and_reservation(tmp_path, monkeypatch, chat_api):
+    client, api = chat_api
+    db, _, _ = _seed(tmp_path)
+    monkeypatch.setattr(chat, "get_chat_limits", lambda: ChatLimits(input_chars=36, body_bytes=600))
+    app = _app(db, monkeypatch)
+    assert app.sidebar.chat_input[0].proto.max_chars == 36
+    _send(app, " " * 36 + "この英文を和訳して")
+    assert "36文字以内" in _messages(app)[-1]
+    _send(app, "今日の予定の数学ワーク、疲れて全部できそうにない")
+    assert "もう少し短く" in _messages(app)[-1]
+    client.assert_not_called()
+    api.assert_not_called()
+    assert _usage(db) == []
+
+
+def test_chat_timeout_rerun_and_submission_replay_do_not_resend(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, _, _ = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    api.side_effect = APITimeoutError(request=MagicMock())
+    question = "今日の予定の数学ワーク、疲れて全部できそうにない"
+    _send(app, question)
+    assert "今は相談への返信ができない" in _messages(app)[-1]
+    assert _usage(db) == [("timeout", None, None)]
+    with connect(db) as conn:
+        submission_id = conn.execute("SELECT submission_id FROM chat_ai_usage").fetchone()[0]
+    app.run()
+    app.session_state[f"manasuke_chat_{_USER}_submission"] = (submission_id, question)
+    app.run()
+    api.assert_called_once()
+    assert _usage(db) == [("timeout", None, None)]
+    _send(app, question)
+    assert api.call_count == 2
+    assert _usage(db) == [("timeout", None, None)] * 2

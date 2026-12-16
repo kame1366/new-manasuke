@@ -74,6 +74,25 @@ class StudyResultRepository:
         finally:
             connection.close()
 
+    def list_day_results(self, *, participant_id: str, day: date) -> list[StudyResult]:
+        start = datetime.combine(day, time.min, JST)
+        connection = connect(self._db_path)
+        try:
+            rows = connection.execute(
+                """
+                SELECT sr.* FROM study_results AS sr
+                JOIN plan_items AS pi ON pi.id = sr.plan_item_id
+                JOIN plans AS p ON p.id = pi.plan_id
+                WHERE sr.participant_id = ? AND p.participant_id = ?
+                  AND (pi.study_date = ? OR (pi.start_at >= ? AND pi.start_at < ?))
+                """,
+                (participant_id, participant_id, day.isoformat(),
+                 to_db_utc(start), to_db_utc(start + timedelta(days=1))),
+            ).fetchall()
+            return [self._row_to_result(row) for row in rows]
+        finally:
+            connection.close()
+
     def claim_reflection_offer(
         self, *, participant_id: str, now: datetime, completed_item_id: int | None = None,
     ) -> bool:

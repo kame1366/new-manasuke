@@ -5,12 +5,14 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 import streamlit as st
-from openai import APIError, OpenAI
 
-from config import ConfigurationError, get_settings
+from ai.chat_advice import UNAVAILABLE, request_advice
+from config import ChatLimits, ConfigurationError, get_chat_limits
 from domain.enums import StudyResultStatus, StudyTargetKind
 from domain.models import PlanItem, StudyResult, StudyTarget
 from domain.time_rules import now_jst, to_jst
@@ -26,15 +28,39 @@ from services.plan_version_status_service import (
     PlanVersionStatus,
     PlanVersionStatusService,
 )
-from services.remaining_study_service import remaining_work
+from services.remaining_study_service import remaining_work, study_date
 from services.study_result_service import StudyResultService
 from ui.chat_companion import ChatChoices, ChatCompanion, is_current_choice
 from ui.chat_guide import QUESTION_EXAMPLE, GuideTopic, guide_reply, guide_topic
+from ui.chat_scope import (
+    CLARIFY,
+    ONE_TOPIC,
+    OUTSIDE,
+    WHICH_RECORD_DAY,
+    WHICH_TASK,
+    AdviceContext,
+    has_app_context,
+    has_separate_request,
+    is_advice,
+    is_outside,
+    matches_for_text,
+    move_refers_back,
+    move_request,
+    normalize,
+    other_request,
+    referenced_day,
+    refers_back,
+    reports_difficulty,
+    resolve_advice,
+    unscheduled_study_method,
+    wants_operation,
+)
 from ui.formatters import (
     format_plan_item_work,
     format_unit_type,
     scheduled_remainder_sources,
 )
+from ui.session import current_participant_id, is_authenticated
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +102,7 @@ def _key(participant_id: str, suffix: str) -> str:
 
 def select_chat_task(participant_id: str, item_id: int) -> None:
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
+    st.session_state.pop(_key(participant_id, "advice_context"), None)
     st.info(
         "右側のチャットで `/完了`、`/途中まで`、`/未着手` のいずれかを送ってください。"
         "このタスクが選択されます。"
@@ -149,25 +176,6 @@ def _task_label(item: PlanItem, targets: dict[int, StudyTarget]) -> str:
     return f"{date_label}｜{format_plan_item_work(item=item, target=target)}"
 
 
-def _matches_for_text(
-    text: str,
-    items: list[PlanItem],
-    targets: dict[int, StudyTarget],
-) -> list[PlanItem]:
-    normalized = text.casefold()
-    matched = []
-    for item in items:
-        target = targets.get(item.study_target_id)
-        if target is None or item.is_cancelled:
-            continue
-        label = format_plan_item_work(item=item, target=target).casefold()
-        title = target.title.casefold()
-        if title in normalized:
-            matched.append((len(label) if label in normalized else len(title), item))
-    best_match = max((length for length, _ in matched), default=0)
-    return [item for length, item in matched if length == best_match]
-
-
 def _requires_minutes(db_path: Path, participant_id: str, target: StudyTarget) -> bool:
     return target.kind == StudyTargetKind.THEME and any(
         goal.study_target_id == target.id and goal.target_minutes is not None
@@ -175,29 +183,12 @@ def _requires_minutes(db_path: Path, participant_id: str, target: StudyTarget) -
     )
 
 
-def _respond_to_ai(text: str) -> str:
-    settings = get_settings()
-    client = OpenAI(
-        api_key=settings.openai_api_key,
-        max_retries=settings.openai_max_retries,
-        timeout=settings.openai_timeout_seconds,
-    )
-    response = client.responses.create(
-        model=settings.openai_model,
-        instructions=(
-            "あなたはマナです。日本語で短く、学習者が自分で選べる"
-            "具体的な提案を1〜2個返してください。断定や叱責は避け、"
-            "ユーザーが学び方を選べるようにしてください。"
-            "Manasukeの画面名・ボタン・操作手順は推測せず、アプリの操作について"
-            "聞かれたら、見ている画面名を一つ聞いてください。"
-        ),
-        input=text,
-        store=False,
-    )
-    answer = response.output_text.strip()
-    if not answer:
-        raise RuntimeError("AI returned an empty response")
-    return answer
+def _queue_prompt(participant_id: str) -> None:
+    # Streamlit calls on_submit for the widget event, before running the page.
+    # A plain rerun cannot enqueue the previous prompt.
+    prompt = st.session_state.get(_key(participant_id, "prompt"))
+    if isinstance(prompt, str) and prompt.strip():
+        st.session_state[_key(participant_id, "submission")] = (uuid4().hex, prompt)
 
 
 def _list_correction_options(
@@ -263,6 +254,9 @@ def _record_and_reply(
         _recorded_text(item, target, result),
         completion_stamp=result.status == StudyResultStatus.COMPLETED,
     )
+    st.session_state[_key(participant_id, "advice_context")] = AdviceContext(
+        study_date(item), item.id
+    )
     try:
         _companion(db_path, participant_id).after_record(
             item, target, result, now=now_jst(), text=text
@@ -312,6 +306,50 @@ def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> 
     return f"{work}を未着手として記録したよ。残りは{work}だね。"
 
 
+def _reply_to_advice(
+    *,
+    db_path: Path,
+    participant_id: str,
+    submission_id: str,
+    question: str,
+    normalized: str,
+    now: datetime,
+    items: list[PlanItem],
+    targets: dict[int, StudyTarget],
+    reference: AdviceContext | None,
+    limits: ChatLimits | None,
+) -> str | None:
+    if not is_authenticated() or current_participant_id() != participant_id:
+        return UNAVAILABLE
+    try:
+        decision = resolve_advice(
+            normalized,
+            participant_id=participant_id,
+            now=now,
+            items=items,
+            targets=targets,
+            results=StudyResultRepository(db_path),
+            reference=reference,
+        )
+    except sqlite3.Error as exc:
+        logger.warning("Could not verify chat advice context (%s)", type(exc).__name__)
+        return UNAVAILABLE
+    if isinstance(decision, str):
+        if decision in {WHICH_TASK, WHICH_RECORD_DAY}:
+            st.session_state[_key(participant_id, "advice_followup")] = (question, decision)
+        return decision
+    context, facts = decision
+    st.session_state[_key(participant_id, "advice_context")] = context
+    return request_advice(
+        db_path=db_path,
+        participant_id=participant_id,
+        submission_id=submission_id,
+        question=question,
+        facts=facts,
+        limits=limits,
+    )
+
+
 def _handle_text(
     *,
     db_path: Path,
@@ -320,7 +358,13 @@ def _handle_text(
     plan_status: PlanVersionStatus,
     items: list[PlanItem],
     targets: dict[int, StudyTarget],
+    limits: ChatLimits | None,
+    submission_id: str | None = None,
 ) -> None:
+    input_chars = (limits or ChatLimits()).input_chars
+    if submission_id is not None and len(text) > input_chars:
+        _append_message(participant_id, "assistant", f"入力は{input_chars:,}文字以内に短くしてね。")
+        return
     message = text.strip()
     if not message:
         return
@@ -328,11 +372,13 @@ def _handle_text(
     pending_key = _key(participant_id, "pending_report")
     correction_key = _key(participant_id, "correcting")
     guide_key = _key(participant_id, "guide_topic")
+    context_key = _key(participant_id, "advice_context")
+    followup_key = _key(participant_id, "advice_followup")
 
     is_command = message.startswith("/")
     command, *arguments = message.split(maxsplit=1)
     report = (arguments[0] if arguments else "") if is_command else message
-    candidates = _matches_for_text(report, items, targets)
+    candidates = matches_for_text(report, items, targets)
     if is_command:
         action = _REPORT_COMMANDS.get(command)
     else:
@@ -351,6 +397,35 @@ def _handle_text(
         )
 
     companion = _companion(db_path, participant_id)
+    scoped_message = message
+    now = now_jst()
+    followup = st.session_state.pop(followup_key, None)
+    if followup is not None:
+        question, clarification = followup
+        short_reply = normalize(message).rstrip("。!? ")
+        if clarification == WHICH_TASK and any(
+            short_reply in {
+                normalize(targets[item.study_target_id].title),
+                normalize(format_plan_item_work(item=item, target=targets[item.study_target_id])),
+            }
+            for item in candidates
+        ):
+            scoped_message = f"{question.rstrip('。！？!? ')}（対象は{short_reply}）"
+        elif clarification == WHICH_RECORD_DAY and re.fullmatch(
+            r"(?:今日|昨日|きのう|本日|(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?)", short_reply
+        ) and referenced_day(short_reply, to_jst(now).date()) is not None:
+            scoped_message = f"{short_reply}の記録について、{question}"
+    normalized = normalize(scoped_message)
+    advice = not is_command and is_advice(normalized)
+    move = not is_command and move_request(normalized)
+    operation = wants_operation(normalized)
+    scope_text = normalized
+    if action is not None:
+        for item in candidates:
+            # A report may mention a literal title such as "英訳ドリル".
+            scope_text = scope_text.replace(normalize(targets[item.study_target_id].title), "")
+    outside = is_outside(scope_text)
+    mixed = (advice or move) and has_separate_request(normalized)
     pending_topic = None
     if st.session_state.get(correction_key):
         pending_topic = GuideTopic.CORRECT
@@ -367,13 +442,13 @@ def _handle_text(
         }
         for item in candidates
     )
-    now = now_jst()
+    previous_guide = st.session_state.get(guide_key)
     topic = (
         None
         if explicit_target
         else guide_topic(
             message,
-            previous=st.session_state.get(guide_key),
+            previous=previous_guide,
             pending=pending_topic,
             would_report=action is not None,
             would_adjust=companion.may_read_destination(
@@ -381,6 +456,19 @@ def _handle_text(
             ),
         )
     )
+    if (advice or move) and not operation and action is None:
+        starting = topic == GuideTopic.START and not (
+            has_app_context(normalized) or candidates or reports_difficulty(normalized)
+            or refers_back(normalized) or unscheduled_study_method(normalized)
+        )
+        if not starting:
+            topic = None
+    if (outside or mixed) and not explicit_target and (
+        not operation or topic in {None, GuideTopic.INTENT, GuideTopic.UNKNOWN}
+    ):
+        answer = ONE_TOPIC if advice and (mixed or has_app_context(normalized)) else OUTSIDE
+        _append_message(participant_id, "assistant", answer)
+        return
     if topic is not None:
         try:
             answer = guide_reply(
@@ -399,6 +487,8 @@ def _handle_text(
             answer = "「学習設定」や「学習計画」で設定の状態を確認できるよ。いま開いている画面の名前を教えてくれる？"
         if topic not in {GuideTopic.INTENT, GuideTopic.UNKNOWN}:
             st.session_state[guide_key] = topic
+        if topic == GuideTopic.TODAY and not st.session_state.get(_key(participant_id, "selected_item_id")):
+            st.session_state[context_key] = AdviceContext(to_jst(now).date())
         _append_message(participant_id, "assistant", answer)
         return
     st.session_state.pop(guide_key, None)
@@ -416,7 +506,29 @@ def _handle_text(
         )
         return
 
-    if companion.handle_text(message, now=now, report=action is not None):
+    if move and action is None:
+        reference_id = st.session_state.get(_key(participant_id, "selected_item_id"))
+        previous = st.session_state.get(context_key)
+        if reference_id is None:
+            reference_id = companion.adjustment_item_id() or (
+                previous.item_id if previous else None
+            )
+        if not candidates and move_refers_back(normalized):
+            candidates = [
+                item for item in items
+                if item.id == reference_id and not item.is_cancelled and item.study_target_id in targets
+            ]
+        if len(candidates) == 1:
+            item = candidates[0]
+            companion.offer_move(item, targets[item.study_target_id], normalized, now=now)
+        else:
+            st.session_state[followup_key] = (scoped_message, WHICH_TASK)
+            _append_message(participant_id, "assistant", WHICH_TASK)
+        return
+
+    if companion.handle_text(
+        message, now=now, report=action is not None, read_destination=not advice
+    ):
         return
 
     if is_command and action is None:
@@ -428,12 +540,33 @@ def _handle_text(
         return
 
     if action is None:
-        try:
-            answer = _respond_to_ai(message)
-        except (ConfigurationError, APIError, OSError, RuntimeError) as exc:
-            logger.warning("Manasuke advice request failed (%s)", type(exc).__name__)
-            answer = "今は相談への返信ができないみたい。実績は入力欄からコマンドで記録できるよ。"
-        _append_message(participant_id, "assistant", answer)
+        reference = None
+        if refers_back(normalized) or (
+            reports_difficulty(normalized) and not has_app_context(normalized) and not candidates
+        ):
+            selected_id = st.session_state.get(_key(participant_id, "selected_item_id"))
+            selected = next((item for item in items if item.id == selected_id and not item.is_cancelled), None)
+            reference = st.session_state.get(context_key)
+            if selected is not None and (
+                reference is None or normalized.startswith(("選んだ", "選択中"))
+            ):
+                reference = AdviceContext(study_date(selected), selected.id)
+        if operation:
+            answer = "いま開いている画面の名前を教えてくれる？"
+        elif unscheduled_study_method(normalized) and not (has_app_context(normalized) or reference):
+            answer = OUTSIDE
+        elif not advice:
+            answer = OUTSIDE if other_request(normalized) else CLARIFY
+        elif submission_id is None:
+            answer = UNAVAILABLE
+        else:
+            answer = _reply_to_advice(
+                db_path=db_path, participant_id=participant_id, submission_id=submission_id,
+                question=scoped_message, normalized=normalized, now=now,
+                items=items, targets=targets, reference=reference, limits=limits,
+            )
+        if answer is not None:
+            _append_message(participant_id, "assistant", answer)
         return
 
     st.session_state.pop(pending_key, None)
@@ -745,6 +878,10 @@ def render_chat(
 ) -> None:
     database_path = Path(db_path)
     plan_status, items, targets = _plan_data(database_path, participant_id)
+    try:
+        limits = get_chat_limits()
+    except ConfigurationError:
+        limits = None
     st.html(
         """
         <style>
@@ -968,6 +1105,7 @@ def render_chat(
                 plan_status=plan_status,
                 items=items,
                 targets=targets,
+                limits=limits,
             )
             st.rerun()
 
@@ -1014,12 +1152,16 @@ def render_chat(
                     "教材名と進捗も一緒に入力できます。例 /途中まで 数学問題集 15ページまで"
                 )
                 st.caption("「今日はここまで」「振り返る」も入力できます。")
-            prompt = st.chat_input(
-                "使い方・学習の相談や実績を入力",
+            st.chat_input(
+                "使い方・今日の予定の相談・実績を入力",
                 key=_key(participant_id, "prompt"),
-                max_chars=2000,
+                max_chars=(limits or ChatLimits()).input_chars,
+                on_submit=_queue_prompt,
+                args=(participant_id,),
             )
-        if isinstance(prompt, str) and prompt.strip():
+        submission = st.session_state.pop(_key(participant_id, "submission"), None)
+        if submission is not None:
+            submission_id, prompt = submission
             _handle_text(
                 db_path=database_path,
                 participant_id=participant_id,
@@ -1027,5 +1169,7 @@ def render_chat(
                 plan_status=plan_status,
                 items=items,
                 targets=targets,
+                limits=limits,
+                submission_id=submission_id,
             )
             st.rerun()

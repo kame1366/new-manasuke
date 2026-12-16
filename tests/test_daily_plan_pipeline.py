@@ -349,13 +349,12 @@ def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
     results = StudyResultRepository(db_path)
     now = datetime(2026, 12, 15, 10, 5, tzinfo=JST)
     monkeypatch.setattr("ui.chat.now_jst", lambda: now)
-    monkeypatch.setattr("ui.chat._respond_to_ai", lambda _: "まずは5分だけ取り組もう。")
+    monkeypatch.setattr("ui.chat.request_advice", lambda **_: "まずは5分だけ取り組もう。")
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-    app = AppTest.from_string(
-        "from ui.chat import render_chat\n"
-        "from ui.runtime import get_db_path\n"
-        'render_chat(participant_id="participant-daily", db_path=get_db_path())'
-    ).run()
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
 
     app.sidebar.chat_input[0].set_value("数学ワークを今日中に完了するコツは？").run()
     assert "まずは5分だけ取り組もう。" in [

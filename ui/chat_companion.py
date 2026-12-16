@@ -131,15 +131,19 @@ def _requested_time(text: str) -> RequestedTime | None:
 
 
 def _can_read_destination(state: _Adjustment, text: str, *, report: bool) -> bool:
-    return state.phase in {"date", "split"} or (
-        not report
-        and state.phase in {"choose", "confirm"}
-        and bool(
-            _DESTINATION_WORDS.search(text)
-            or _BARE_DAY.fullmatch(text)
-            or _ISO_DATE.fullmatch(text)
-            or _MONTH_DAY.fullmatch(text)
-        )
+    if state.phase == "split" and _SPLIT_POSITION.search(text):
+        return True
+    if report or state.phase not in {"date", "split", "choose", "confirm"}:
+        return False
+    if _DESTINATION_WORDS.search(text):
+        return True
+    # The reply can be just a date, a time, or both. An incidental mention of
+    # a day in unrelated text does not replace an adjustment.
+    remainder = text
+    for pattern in (_ISO_DATE, _MONTH_DAY, _BARE_DAY, _TIME):
+        remainder = pattern.sub("", remainder)
+    return remainder != text and bool(
+        re.fullmatch(r"[の、,。!！\s]*(?:(?:頃|ごろ|に|で)(?:お願いします)?)?[。!！\s]*", remainder)
     )
 
 
@@ -210,6 +214,48 @@ class ChatCompanion:
     def has_adjustment(self) -> bool:
         return st.session_state.get(self._prefix + "adjustment_choices") is not None
 
+    def adjustment_item_id(self) -> int | None:
+        state = st.session_state.get(self._prefix + "adjustment")
+        return state.item_id if state is not None else None
+
+    def offer_move(
+        self, item: PlanItem, target: StudyTarget, message: str, *, now: datetime
+    ) -> None:
+        state = st.session_state.get(self._prefix + "adjustment")
+        if state is not None and state.proposal is not None:
+            self._reply("確認待ちの案があるよ。先に「反映する」か「キャンセル」を選んでね。", None)
+            return
+        try:
+            day = _requested_day(message, to_jst(now).date())
+            requested_time = _requested_time(message)
+            result = StudyResultRepository(self._db_path).get_by_plan_item(
+                participant_id=self._participant_id, plan_item_id=item.id
+            )
+        except (ValueError, sqlite3.Error):
+            self._reply("予定を確認できなかったよ。希望の日付を教えてくれる？", None)
+            return
+        work = remaining_work(item, target, result) if result else None
+        if work is None:
+            self._reply(
+                "「学習計画」でその予定を確認できるよ。今日の予定で取り組めなかった分は、"
+                "実績を記録すると残りの調整を選べるよ。",
+                None,
+            )
+            return
+        adjustment = _Adjustment(
+            item_id=item.id,
+            can_split=work.range_start is not None
+            and work.range_end is not None
+            and work.range_start < work.range_end,
+            requested_day=day,
+            requested_time=requested_time,
+        )
+        if day is None and "来週" in message:
+            self._set_adjustment(replace(adjustment, phase="date"))
+            self._offer("adjustment", "来週のどの日付に回したい？", _CANCEL)
+            return
+        self._make_proposal(adjustment, now, destination=day)
+
     def may_read_destination(self, message: str, *, now: datetime, report: bool) -> bool:
         state = st.session_state.get(self._prefix + "adjustment")
         if state is None or message.startswith("/") or not _can_read_destination(
@@ -225,7 +271,10 @@ class ChatCompanion:
         except ValueError:
             return True
 
-    def handle_text(self, message: str, *, now: datetime, report: bool = False) -> bool:
+    def handle_text(
+        self, message: str, *, now: datetime, report: bool = False,
+        read_destination: bool = True,
+    ) -> bool:
         text = message.strip().rstrip("。！! ").removeprefix("/")
         if text in {_DONE_FOR_TODAY, "今日はここまでにする", "今日はここまでにします"}:
             if not self._offer_reflection(now=now, item_id=None):
@@ -279,6 +328,7 @@ class ChatCompanion:
 
         if (
             state is not None
+            and read_destination
             and not message.startswith("/")
             and _can_read_destination(state, text, report=report)
         ):
