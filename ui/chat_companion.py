@@ -317,12 +317,12 @@ class ChatCompanion:
                 for phrase in ("思いつか", "わからな", "分からな", "特にな", "ないです")
             ) or text in {"ない", "なし"}:
                 self._reply(
-                    "教えてくれてありがとう。今日はここまでで大丈夫だよ。", None
+                    "教えてくれてありがとう。今日もお疲れ様！", None
                 )
             else:
                 quote = text[:80] + ("…" if len(text) > 80 else "")
                 self._reply(
-                    f"「{quote}」って感じたんだね。教えてくれてありがとう。", None
+                    f"「{quote}」って感じたんだね。教えてくれてありがとう。今日もお疲れ様！", None
                 )
             return True
 
