@@ -196,7 +196,7 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     )
 
     app.switch_page("pages/03_today_and_results.py").run()
-    assert "保存済みの実績" in [heading.value for heading in app.subheader]
+    assert "過去の勉強記録" in [heading.value for heading in app.subheader]
     assert sum(caption.value.startswith("完了") for caption in app.caption) == 2
     assert "振り返る" in _buttons(app)
     _send(app, "今日はここまで")
