@@ -370,7 +370,7 @@ class ChatCompanion:
         if text in {_SKIP, _CANCEL}:
             self._clear_choices("adjustment")
             st.session_state.pop(self._prefix + "adjustment", None)
-            self._reply("了解。保存した学習記録は残っているよ。", None)
+            self._reply("了解。保存した過去の記録は残っているよ。", None)
         elif text == _APPLY:
             self._approve(state, now)
         elif text == _CHANGE_DAY:

@@ -234,9 +234,9 @@ def test_study_record_page_is_read_only_without_history(
     app.run()
 
     assert not app.exception
-    assert app.title[-1].value == "学習記録"
+    assert app.title[-1].value == "過去の記録"
     assert any(
-        element.value == "まだ学習実績はありません。"
+        element.value == "まだ記録はありません。"
         for element in app.info
     )
     assert not app.radio

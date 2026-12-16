@@ -146,7 +146,7 @@ def guide_topic(
         if re.search(r"訂正|修正|直[すしせ]|記録.{0,8}変更", text):
             return GuideTopic.CORRECT
         if re.search(
-            r"保存済み|(?:記録|実績).{0,14}(?:見る|見[られ]|確認|どこに出)|学習記録.{0,6}どこ",
+            r"保存済み|(?:記録|実績).{0,14}(?:見る|見[られ]|確認|どこに出)|過去の記録.{0,6}どこ",
             text,
         ):
             return GuideTopic.RECORD_LOCATION

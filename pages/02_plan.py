@@ -93,7 +93,7 @@ def request_plan_generation(operation_type: PlanOperationType) -> None:
 
 def render_clear_plan() -> None:
     with st.popover("計画をクリア", icon=":material/delete_sweep:"):
-        st.write("現在の計画と適用予定の計画をクリアします。保存済みの学習実績と学習設定は残ります。")
+        st.write("現在の計画と適用予定の計画を消去します。")
         if active_attempt is not None:
             st.caption("進行中の計画作成も中止します。")
         if not st.button("クリアを実行", key="clear-study-plans", type="primary"):

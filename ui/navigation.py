@@ -4,7 +4,7 @@ from streamlit_navigation_bar import st_navbar
 HOME_PAGE = "ホーム"
 SETTINGS_PAGE = "学習設定"
 PLAN_PAGE = "学習計画"
-RECORDS_PAGE = "学習記録"
+RECORDS_PAGE = "過去の記録"
 
 PAGE_TARGETS = {
     HOME_PAGE: "app.py",

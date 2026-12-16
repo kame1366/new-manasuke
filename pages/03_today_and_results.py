@@ -19,13 +19,13 @@ from ui.session import require_participant
 logger = logging.getLogger(__name__)
 
 st.set_page_config(
-    page_title="学習記録 | Manasuke",
+    page_title="過去の記録 | Manasuke",
     page_icon="✅",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-render_navigation("学習記録")
+render_navigation("過去の記録")
 
 participant_id = require_participant()
 db_path = get_db_path()
@@ -35,7 +35,7 @@ plan_repository = PlanRepository(db_path)
 result_repository = StudyResultRepository(db_path)
 target_repository = StudyTargetRepository(db_path)
 
-st.title("学習記録")
+st.title("過去の記録")
 
 try:
     targets = {
@@ -69,7 +69,7 @@ try:
                 recorded_items.append((item, result))
 except Exception:
     logger.exception("Failed to load study result history")
-    st.error("学習記録を読み込めませんでした。")
+    st.error("過去の記録を読み込めませんでした。")
     st.stop()
 
 status_labels = {
@@ -93,7 +93,7 @@ def _item_sort_key(item):
 st.divider()
 st.subheader("保存済みの実績")
 if not recorded_items:
-    st.info("まだ学習実績はありません。")
+    st.info("まだ記録はありません。")
 else:
     recorded_items.sort(
         key=lambda pair: _item_sort_key(pair[0]),
