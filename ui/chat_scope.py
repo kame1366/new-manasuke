@@ -13,8 +13,8 @@ from repositories.study_result_repository import StudyResultRepository
 from services.remaining_study_service import study_date
 from ui.formatters import format_plan_item_work, format_unit_type
 
-OUTSIDE = "ごめんね。マナはManasukeの使い方や、今日の勉強の進め方を一緒に考えられるだけで、具体的なことはわからないんだ。"
-CLARIFY = "アプリの使い方と、今日の勉強の進め方のどちらについて聞きたい？"
+OUTSIDE = "マナはManasukeの使い方の案内、学習の記録、予定の変更を手伝えるよ。"
+CLARIFY = "学習の記録、予定の変更、アプリの使い方のどれについて聞きたい？"
 WHICH_TASK = "今日の予定のどのタスクのこと？"
 WHICH_RECORD_DAY = "どの日の勉強記録をもとに相談したい？"
 ONE_TOPIC = "計画や記録について相談したいことを一つに絞って教えてくれる？"
@@ -175,10 +175,6 @@ def other_request(text: str) -> bool:
 
 def move_request(text: str) -> bool:
     return bool(_MOVE.search(text) and _MOVE_DAY.search(text))
-
-
-def move_refers_back(text: str) -> bool:
-    return refers_back(text) or _MOVE_DAY.match(text) is not None
 
 
 def referenced_day(text: str, today: date) -> date | None:

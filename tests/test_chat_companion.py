@@ -30,7 +30,11 @@ from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
 from scripts.migrate import run_migrations
-from services.remaining_study_service import RemainingStudyError, RemainingStudyService
+from services.remaining_study_service import (
+    RemainingStudyError,
+    RemainingStudyService,
+    RequestedTime,
+)
 from services.study_result_service import StudyResultService
 from ui import chat
 from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
@@ -374,7 +378,7 @@ def test_empty_day_and_past_reports_require_an_explicit_day_end(
     _send(new_session, "振り返りたい")
     assert _messages(new_session).count(_QUESTION) == 1
     _send(new_session, "何も思いつかない")
-    assert "ここまでで大丈夫" in _messages(new_session)[-1]
+    assert "今日もお疲れ様" in _messages(new_session)[-1]
     assert (
         StudyResultRepository(db).list_plan_results(
             participant_id=_USER, plan_id=plan_id
@@ -444,7 +448,7 @@ def test_failed_save_does_not_offer_anything_but_day_end_can_still_reflect(
     _send(app, "振り返る")
     assert _messages(app)[-1] == _QUESTION
     _send(app, "なし")
-    assert "ここまでで大丈夫" in _messages(app)[-1]
+    assert "今日もお疲れ様" in _messages(app)[-1]
 
 
 def test_continue_today_is_advice_and_a_split_requires_approval(tmp_path, monkeypatch):
@@ -798,9 +802,9 @@ def test_chat_only_sends_grounded_advice_and_keeps_existing_state(
     app = _app(db, monkeypatch)
     original, vocabulary = _items(db, plan_id)
     _send(app, "これ、明日に回せる？")
-    assert _messages(app)[-1] == "今日の予定のどのタスクのこと？"
+    assert "どの予定を変更したい？" in _messages(app)[-1]
     _send(app, "よく分からない")
-    assert "どちらについて聞きたい？" in _messages(app)[-1]
+    assert "どれについて聞きたい？" in _messages(app)[-1]
     _send(app, "最初に何をすればいい？")
     assert "今日の予定" in _messages(app)[-1]
     _send(app, "学習計画はどこで作る？")
@@ -951,7 +955,7 @@ def test_chat_limits_survive_new_session_and_local_actions(tmp_path, monkeypatch
     _send(new_tab, "今日はここまで")
     _click(new_tab, "振り返る")
     _send(new_tab, "なし")
-    assert "ここまでで大丈夫" in _messages(new_tab)[-1]
+    assert "今日もお疲れ様" in _messages(new_tab)[-1]
     assert len(StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)) == 1
     assert _usage(db) == [("succeeded", 21, 8)]
 
@@ -990,3 +994,221 @@ def test_chat_timeout_rerun_and_submission_replay_do_not_resend(tmp_path, monkey
     _send(app, question)
     assert api.call_count == 2
     assert _usage(db) == [("timeout", None, None)] * 2
+
+
+def _seed_preview_schedule(tmp_path, *, duplicate=False):
+    db, plan_id, _ = _seed(tmp_path, PlanningTimeMode.DETAILED, empty=True)
+    start = datetime(2026, 12, 17, 7, 30, tzinfo=JST)
+    target_id = StudyTargetRepository(db).create(
+        StudyTarget(id=0, participant_id=_USER, kind=StudyTargetKind.THEME, title="数学予習")
+    )
+    with transaction(db) as conn:
+        for begins in (start, start + timedelta(hours=1)) if duplicate else (start,):
+            conn.execute(
+                """
+                INSERT INTO plan_items (plan_id, study_target_id, start_at, end_at,
+                    origin, planned_minutes, created_at)
+                VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 30, ?)
+                """,
+                (plan_id, target_id, to_db_utc(begins),
+                 to_db_utc(begins + timedelta(minutes=30)), to_db_utc(_NOW)),
+            )
+    return db, plan_id, _NOW + timedelta(days=1)
+
+
+def test_chat_screenshot_request_proposes_an_available_time_and_applies_after_confirmation(
+    tmp_path, monkeypatch, chat_api
+):
+    _, api = chat_api
+    db, plan_id, now = _seed_preview_schedule(tmp_path)
+    app = _app(db, monkeypatch, lambda: now)
+    (before,) = _items(db, plan_id)
+
+    _send(app, "明日の数学の予習が時間的にできなさそうなんだけど、どうしたらいいかな？")
+    assert "数学予習" in _messages(app)[-1]
+    assert "変更前 12/17 07:30〜08:00" in _messages(app)[-1]
+    assert "変更後 12/17 09:00〜09:30" in _messages(app)[-1]
+    assert "反映する" in _buttons(app)
+    assert _items(db, plan_id) == [before]
+
+    _send(app, "予定の変更方法を教えて")
+    assert "マナで記録・変更" in _messages(app)[-1]
+    _send(app, "はい")
+    assert _items(db, plan_id) == [before]
+    _click(app, "反映する")
+    (after,) = _items(db, plan_id)
+    assert "12/17 09:00〜09:30" in _messages(app)[-1]
+    assert after.id == before.id and after.study_target_id == before.study_target_id
+    assert after.start_at == datetime(2026, 12, 17, 9, tzinfo=JST)
+    assert after.end_at == after.start_at + timedelta(minutes=30)
+    assert StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id) == {}
+    assert _usage(db) == []
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("via_button", [False, True])
+def test_chat_resolves_same_name_from_screenshot_follow_up_and_retains_proposal(
+    tmp_path, monkeypatch, chat_api, via_button
+):
+    _, api = chat_api
+    db, plan_id, now = _seed_preview_schedule(tmp_path, duplicate=True)
+    app = _app(db, monkeypatch, lambda: now)
+    before = _items(db, plan_id)
+    _send(app, "明日の数学の予習が時間的にできなさそうなんだけど、どうしたらいいかな？")
+    assert _messages(app)[-1] == "12/17のどの予定を変更したい？"
+    assert sum("数学予習" in label for label in _buttons(app)) == 2
+    _send(app, "学習計画はどこで作る？")
+    assert "現在の学習計画" in _messages(app)[-1]
+    if via_button:
+        _click(app, next(label for label in _buttons(app) if "12/17 07:30" in label))
+    else:
+        _send(app, "12/17の07:30~08:00にやる「数学予習」だよ")
+    assert "変更前 12/17 07:30〜08:00" in _messages(app)[-1]
+    assert _items(db, plan_id) == before
+    _click(app, "別の日を指定する")
+    _send(app, "12/18の18時")
+    assert "変更後 12/18 18:00〜18:30" in _messages(app)[-1]
+    _send(app, "その案でお願い")
+
+    by_id = {item.id: item for item in _items(db, plan_id)}
+    assert by_id[before[1].id] == before[1]
+    assert by_id[before[0].id].start_at == datetime(2026, 12, 18, 18, tzinfo=JST)
+    api.assert_not_called()
+
+
+def test_chat_edits_day_and_minutes_in_daily_plan(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path)
+    before = _items(db, plan_id)
+    app = _app(db, monkeypatch)
+    _send(app, "今日の英作文を明日の15時に移して")
+    assert "日付ごと" in _messages(app)[-1]
+    assert _items(db, plan_id) == before
+    _send(app, "明日")
+    assert "変更後 12/16（15分）" in _messages(app)[-1]
+    _click(app, "反映する")
+    _send(app, "明日の英作文を10分にして")
+    assert "変更後 12/16（10分）" in _messages(app)[-1]
+    _click(app, "反映する")
+    updated = _items(db, plan_id)[-1]
+    assert updated.id == before[-1].id
+    assert updated.study_date == _NOW.date() + timedelta(days=1)
+    assert updated.planned_minutes == 10
+    assert _usage(db) == []
+    api.assert_not_called()
+
+
+def test_chat_rechecks_schedule_at_approval_after_other_tab_changes_it(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, now = _seed_preview_schedule(tmp_path, duplicate=True)
+    first = _app(db, monkeypatch, lambda: now)
+    second = _app(db, monkeypatch, lambda: now)
+    _send(first, "12/17の7:30の数学予習を12/18の18時に移して")
+    _send(second, "12/17の8:30の数学予習を12/18の18時に移して")
+    assert "反映する" in _buttons(first) and "反映する" in _buttons(second)
+    _click(first, "反映する")
+    _click(second, "反映する")
+    assert "空き時間が変わった" in _messages(second)[-1]
+    after = _items(db, plan_id)
+    assert [item.start_at for item in after] == [
+        datetime(2026, 12, 17, 8, 30, tzinfo=JST),
+        datetime(2026, 12, 18, 18, tzinfo=JST),
+    ]
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 1
+    api.assert_not_called()
+
+
+def test_scheduled_moves_competing_for_same_slot_are_atomic(tmp_path):
+    db, plan_id, now = _seed_preview_schedule(tmp_path, duplicate=True)
+    service = RemainingStudyService(db)
+    changes = [
+        service.propose_scheduled(
+            participant_id=_USER, item_id=item.id, now=now,
+            destination=now.date() + timedelta(days=2),
+            requested_time=RequestedTime(time(18)),
+        )
+        for item in _items(db, plan_id)
+    ]
+    barrier = Barrier(2)
+
+    def approve(change):
+        barrier.wait(timeout=5)
+        try:
+            service.approve_scheduled(participant_id=_USER, change=change, now=now)
+        except RemainingStudyError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(approve, changes)) == [False, True]
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 1
+
+
+def test_daily_material_edit_preserves_order_of_sections(tmp_path):
+    db, plan_id, math_id = _seed(tmp_path)
+    original = _items(db, plan_id)[0]
+    next_day = _NOW.date() + timedelta(days=1)
+    with transaction(db) as conn:
+        successor_id = conn.execute(
+            """
+            INSERT INTO plan_items (plan_id, study_target_id, study_date, sequence_in_day,
+                origin, planned_minutes, range_start, range_end, created_at)
+            VALUES (?, ?, ?, 0, 'SYSTEM_GENERATED', 25, 16, 20, ?)
+            """,
+            (plan_id, math_id, next_day.isoformat(), to_db_utc(_NOW)),
+        ).lastrowid
+    service = RemainingStudyService(db)
+    with pytest.raises(RemainingStudyError, match="教材の順番"):
+        service.propose_scheduled(
+            participant_id=_USER, item_id=original.id, now=_NOW,
+            destination=next_day + timedelta(days=1),
+        )
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=original.id, now=_NOW, destination=next_day
+    )
+    service.approve_scheduled(participant_id=_USER, change=change, now=_NOW)
+    assert [
+        (item.id, item.sequence_in_day, item.range_start, item.range_end)
+        for item in _items(db, plan_id)
+        if item.study_date == next_day
+    ] == [(original.id, 0, 12, 15), (successor_id, 1, 16, 20)]
+
+
+def test_chat_changes_named_item_in_next_plan(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, now = _seed_preview_schedule(tmp_path)
+    with transaction(db) as conn:
+        conn.execute(
+            "UPDATE plans SET effective_from = ? WHERE id = ?",
+            (to_db_utc(datetime(2026, 12, 17, tzinfo=JST)), plan_id),
+        )
+    app = _app(db, monkeypatch, lambda: now)
+    _send(app, "12/17の07:30の数学予習を18時にして")
+    assert "変更後 12/17 18:00〜18:30" in _messages(app)[-1]
+    _send(app, "はい")
+    assert _items(db, plan_id)[0].start_at == datetime(2026, 12, 17, 18, tzinfo=JST)
+    api.assert_not_called()
+
+
+def test_rescheduling_a_remainder_preserves_its_original_record(tmp_path):
+    db, plan_id, _ = _seed(tmp_path)
+    original = _items(db, plan_id)[0]
+    result = StudyResultService(db_path=db).record(
+        participant_id=_USER, plan_item_id=original.id,
+        status=StudyResultStatus.PARTIAL, actual_end_position=13, now=_NOW,
+    )
+    service = RemainingStudyService(db)
+    proposal = service.propose(participant_id=_USER, item_id=original.id, now=_NOW)
+    (remainder,) = service.approve(participant_id=_USER, change=proposal, now=_NOW)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=remainder.id, now=_NOW,
+        destination=_NOW.date() + timedelta(days=2),
+    )
+    service.approve_scheduled(participant_id=_USER, change=change, now=_NOW)
+    saved = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert saved == {original.id: result}
+    assert _items(db, plan_id)[-1].origin == remainder.origin
+    with pytest.raises(RemainingStudyError, match="すでに"):
+        service.propose(participant_id=_USER, item_id=original.id, now=_NOW)

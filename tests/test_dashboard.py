@@ -343,7 +343,7 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     record_button = next(
         button
         for button in app.button
-        if button.label == "マナで記録する"
+        if button.label == "マナで記録・変更"
     )
     record_button.click().run()
 

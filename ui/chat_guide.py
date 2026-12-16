@@ -32,6 +32,7 @@ from ui.readiness import (
 )
 
 QUESTION_EXAMPLE = "最初に何をすればいい？"
+SELECT_TASK_LABEL = "マナで記録・変更"
 
 _TARGET_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['targets']}」"
 _TIME_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['time']}」"
@@ -64,6 +65,7 @@ class GuideTopic(StrEnum):
     CORRECT = "correct"
     REPLAN = "replan"
     ADJUSTMENT = "adjustment"
+    SCHEDULE_EDIT = "schedule_edit"
     UNKNOWN = "unknown"
     INTENT = "intent"
 
@@ -117,6 +119,12 @@ def guide_topic(
         return GuideTopic.START
     if _QUOTED_COMMAND.search(text):
         help_requested = True
+    if re.search(
+        r"(?:予定|日程).{0,12}(?:変更|移動|ずら|移[すし]).{0,8}(?:方法|やり方|手順|どこ|には)"
+        r"|(?:どうやって|どこで|どの画面で).{0,12}(?:予定|日程).{0,8}(?:変更|ずら|移す)",
+        text,
+    ):
+        return GuideTopic.SCHEDULE_EDIT
     if not help_requested:
         if _UNCERTAIN.search(text) and (
             would_report or would_adjust or _RECORD_SUBJECT.search(text)
@@ -265,7 +273,7 @@ def guide_reply(
         return _RECORDS
     if topic == GuideTopic.RECORD:
         return (
-            f"「{PLAN_PAGE}」の「7日間の予定」で、対象の「マナで記録する」を押してね。\n"
+            f"「{PLAN_PAGE}」の「7日間の予定」で、対象の「{SELECT_TASK_LABEL}」を押してね。\n"
             "チャットを閉じていたら「マナに聞く」で開いて、`/完了` を送って「記録を保存」。"
             "教材名で予定を1件に絞れるなら、"
             "`/完了 数学問題集` のように送るとその場で保存できるよ。\n"
@@ -287,6 +295,13 @@ def guide_reply(
         return (
             f"残りの調整案は、このチャットに出るよ。案を確認して「反映する」か「キャンセル」を選んでね。"
             f"反映した予定は「{PLAN_PAGE}」の「7日間の予定」で確認できるよ。"
+        )
+    if topic == GuideTopic.SCHEDULE_EDIT:
+        return (
+            f"「{PLAN_PAGE}」の「7日間の予定」で「{SELECT_TASK_LABEL}」を押し、"
+            "マナに「この予定を明後日に移して」のように送ってね。"
+            "時間が決まっている計画なら「18時に」、学習時間を変えるなら「15分に」も指定できるよ。"
+            "変更案の日時を確認して「反映する」を押すと保存されるよ。"
         )
     if topic == GuideTopic.UNKNOWN:
         if re.search(r"エラー|表示が出", message):

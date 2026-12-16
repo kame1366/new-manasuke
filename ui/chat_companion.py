@@ -5,7 +5,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,8 +22,19 @@ from services.remaining_study_service import (
     RemainingStudyError,
     RemainingStudyService,
     RequestedTime,
+    ScheduledPlanChange,
     remaining_work,
     study_date,
+)
+from ui.chat_schedule import (
+    _BARE_DAY,
+    _ISO_DATE,
+    _MONTH_DAY,
+    _TIME,
+    ScheduleRequest,
+    _requested_day,
+    _requested_time,
+    requested_minutes,
 )
 from ui.formatters import format_plan_item_work, format_time
 
@@ -42,19 +53,9 @@ _SKIP_REFLECTION = "今は振り返らない"
 _DONE_FOR_TODAY = "今日はここまで"
 _REFLECTION_QUESTION = "今日の勉強を振り返ってみよう。今日の勉強で気づいたことや、次に活かせそうなことはある？"
 _SPLIT_POSITION = re.compile(r"(\d+)\s*(?:ページ|問|章|節|単元)?\s*まで")
-_ISO_DATE = re.compile(r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)")
-_MONTH_DAY = re.compile(r"(?<![\d/])(\d{1,2})[/月](\d{1,2})(?:日)?(?![\d/])")
-_WEEKDAY = re.compile(r"([月火水木金土日])曜")
 _DESTINATION_WORDS = re.compile(
     r"回す|回したい|移す|移したい|にする|にしたい|なら|でお願い"
 )
-_BARE_DAY = re.compile(
-    r"(?:今日|明日|明後日|あした|あさって|[月火水木金土日]曜日?)(?:に|へ)?"
-)
-_TIME = re.compile(
-    r"(?<!\d)(午前|午後)?\s*(\d{1,2})(?:時(?:(\d{1,2})分|(半))?|:(\d{2}))\s*(以降|から)?"
-)
-
 _ADJUSTMENT_ACTIONS = {
     _ADJUST,
     _TODAY,
@@ -84,6 +85,13 @@ def is_current_choice(participant_id: str, choices: ChatChoices) -> bool:
     )
 
 
+def is_current_confirmation(participant_id: str, choices: ChatChoices | None) -> bool:
+    return (
+        choices is not None and choices.topic == "adjustment"
+        and _APPLY in choices.labels and is_current_choice(participant_id, choices)
+    )
+
+
 @dataclass(frozen=True)
 class _Adjustment:
     item_id: int
@@ -92,42 +100,9 @@ class _Adjustment:
     requested_time: RequestedTime | None = None
     phase: str = "offer"
     split_after: int | None = None
-    proposal: RemainingPlanChange | None = None
-
-
-def _requested_day(text: str, today: date) -> date | None:
-    match = _ISO_DATE.search(text)
-    if match:
-        return date(*map(int, match.groups()))
-    match = _MONTH_DAY.search(text)
-    if match:
-        month, day = map(int, match.groups())
-        value = date(today.year, month, day)
-        return date(today.year + 1, month, day) if value < today else value
-    if "明後日" in text or "あさって" in text:
-        return today + timedelta(days=2)
-    if "明日" in text or "あした" in text:
-        return today + timedelta(days=1)
-    match = _WEEKDAY.search(text)
-    if match:
-        chosen = "月火水木金土日".index(match[1])
-        distance = (chosen - today.weekday()) % 7 or 7
-        return today + timedelta(days=distance)
-    if "今日" in text:
-        return today
-    return None
-
-
-def _requested_time(text: str) -> RequestedTime | None:
-    match = _TIME.search(text)
-    if match is None:
-        return None
-    period, hour, minutes, half, colon_minutes, lower_bound = match.groups()
-    value = int(hour)
-    if period and 1 <= value <= 12:
-        value = value % 12 + (12 if period == "午後" else 0)
-    minute = 30 if half else int(minutes or colon_minutes or 0)
-    return RequestedTime(time(value, minute), at_or_after=bool(lower_bound))
+    proposal: RemainingPlanChange | ScheduledPlanChange | None = None
+    scheduled: bool = False
+    minutes: int | None = None
 
 
 def _can_read_destination(state: _Adjustment, text: str, *, report: bool) -> bool:
@@ -136,6 +111,8 @@ def _can_read_destination(state: _Adjustment, text: str, *, report: bool) -> boo
     if report or state.phase not in {"date", "split", "choose", "confirm"}:
         return False
     if _DESTINATION_WORDS.search(text):
+        return True
+    if state.scheduled and re.fullmatch(r"\d{1,4}分(?:間)?(?:に|で|だけ)?", text):
         return True
     # The reply can be just a date, a time, or both. An incidental mention of
     # a day in unrelated text does not replace an adjustment.
@@ -172,6 +149,9 @@ class ChatCompanion:
     ) -> None:
         if result.status == StudyResultStatus.COMPLETED:
             self._offer_reflection(now=now, item_id=item.id)
+            return
+        pending = st.session_state.get(self._prefix + "adjustment")
+        if pending is not None and pending.proposal is not None:
             return
         work = remaining_work(item, target, result)
         today = to_jst(now).date()
@@ -218,27 +198,57 @@ class ChatCompanion:
         state = st.session_state.get(self._prefix + "adjustment")
         return state.item_id if state is not None else None
 
+    def ask_schedule_target(self, text: str, labels: tuple[str, ...]) -> None:
+        if labels:
+            self._offer("schedule_target", text, *labels)
+        else:
+            self._clear_choices("schedule_target")
+            self._reply(text, None)
+
+    def clear_schedule_target(self) -> None:
+        self._clear_choices("schedule_target")
+
     def offer_move(
-        self, item: PlanItem, target: StudyTarget, message: str, *, now: datetime
+        self, item: PlanItem, target: StudyTarget, request: ScheduleRequest, *, now: datetime
     ) -> None:
         state = st.session_state.get(self._prefix + "adjustment")
         if state is not None and state.proposal is not None:
             self._reply("確認待ちの案があるよ。先に「反映する」か「キャンセル」を選んでね。", None)
             return
         try:
-            day = _requested_day(message, to_jst(now).date())
-            requested_time = _requested_time(message)
             result = StudyResultRepository(self._db_path).get_by_plan_item(
                 participant_id=self._participant_id, plan_item_id=item.id
             )
-        except (ValueError, sqlite3.Error):
-            self._reply("予定を確認できなかったよ。希望の日付を教えてくれる？", None)
+        except sqlite3.Error:
+            self._reply("予定を確認できなかったよ。少し時間をおいて試してね。", None)
             return
-        work = remaining_work(item, target, result) if result else None
+        if result is None:
+            if study_date(item) < to_jst(now).date() or (item.start_at and item.start_at <= now):
+                self._reply(
+                    "開始時刻を過ぎた予定だよ。取り組めなかった分は「/未着手」か"
+                    "「/途中まで」で記録すると、残りを別の日に移せるよ。",
+                    None,
+                )
+                return
+            adjustment = _Adjustment(
+                item.id, False, request.destination, request.clock,
+                scheduled=True, minutes=request.minutes,
+            )
+            if request.needs_date:
+                self._ask_destination(adjustment)
+            else:
+                self._make_proposal(
+                    adjustment, now, destination=request.destination,
+                    search_alternatives=(
+                        request.destination is None and request.clock is None
+                        and request.minutes is None
+                    ),
+                )
+            return
+        work = remaining_work(item, target, result)
         if work is None:
             self._reply(
-                "「学習計画」でその予定を確認できるよ。今日の予定で取り組めなかった分は、"
-                "実績を記録すると残りの調整を選べるよ。",
+                "その予定は完了の記録があるよ。記録を直すときは「/記録の訂正」を使ってね。",
                 None,
             )
             return
@@ -247,14 +257,16 @@ class ChatCompanion:
             can_split=work.range_start is not None
             and work.range_end is not None
             and work.range_start < work.range_end,
-            requested_day=day,
-            requested_time=requested_time,
+            requested_day=request.destination,
+            requested_time=request.clock,
         )
-        if day is None and "来週" in message:
-            self._set_adjustment(replace(adjustment, phase="date"))
-            self._offer("adjustment", "来週のどの日付に回したい？", _CANCEL)
+        if request.minutes is not None:
+            self._reply("実績がある予定は、残りを移す日付や時刻を指定してね。", None)
             return
-        self._make_proposal(adjustment, now, destination=day)
+        if request.needs_date:
+            self._ask_destination(adjustment)
+            return
+        self._make_proposal(adjustment, now, destination=request.destination)
 
     def may_read_destination(self, message: str, *, now: datetime, report: bool) -> bool:
         state = st.session_state.get(self._prefix + "adjustment")
@@ -266,6 +278,7 @@ class ChatCompanion:
             return bool(
                 _requested_day(message, to_jst(now).date())
                 or _requested_time(message)
+                or (state.scheduled and requested_minutes(message) is not None)
                 or (state.phase == "split" and _SPLIT_POSITION.search(message))
             )
         except ValueError:
@@ -274,8 +287,14 @@ class ChatCompanion:
     def handle_text(
         self, message: str, *, now: datetime, report: bool = False,
         read_destination: bool = True,
+        read_reflection: bool = True,
+        accept_confirmation: bool = False,
     ) -> bool:
         text = message.strip().rstrip("。！! ").removeprefix("/")
+        if text in {"反映して", "反映してください", "その案でお願い", "その案でお願いします", "その案で進めて"} or (
+            accept_confirmation and text in {"はい", "はい、お願い", "はい、お願いします"}
+        ):
+            text = _APPLY
         if text in {_DONE_FOR_TODAY, "今日はここまでにする", "今日はここまでにします"}:
             if not self._offer_reflection(now=now, item_id=None):
                 self._reply("今日はここまでだね。おつかれさま。", None)
@@ -308,7 +327,7 @@ class ChatCompanion:
             self._handle_adjustment(text, state, now)
             return True
 
-        if st.session_state.get(self._prefix + "reflecting") and not message.startswith(
+        if read_reflection and st.session_state.get(self._prefix + "reflecting") and not message.startswith(
             "/"
         ):
             st.session_state.pop(self._prefix + "reflecting", None)
@@ -340,11 +359,15 @@ class ChatCompanion:
                 self._reply("日付や時刻を確認して、もう一度送ってね。", None)
                 return True
             split = _SPLIT_POSITION.search(text) if state.phase == "split" else None
+            minutes = requested_minutes(text) if state.scheduled else None
             if (not report or split is not None) and (
                 split is not None or day is not None or requested_time is not None
+                or minutes is not None
             ):
                 state = replace(
-                    state, requested_time=requested_time or state.requested_time
+                    state,
+                    requested_time=requested_time or state.requested_time,
+                    minutes=minutes if minutes is not None else state.minutes,
                 )
                 if state.phase == "split" and split is None:
                     self._set_adjustment(replace(state, requested_day=day))
@@ -404,6 +427,16 @@ class ChatCompanion:
             options.append(_SPLIT)
         self._offer("adjustment", reply, *options, _SKIP)
 
+    def _ask_destination(self, state: _Adjustment) -> None:
+        self._set_adjustment(replace(
+            state, phase="date", proposal=None, requested_day=None, requested_time=None
+        ))
+        self._offer(
+            "adjustment",
+            "希望の日付や時刻を教えてね。「12/18の18時」のように送れるよ。",
+            _CANCEL,
+        )
+
     def _handle_adjustment(
         self, text: str, state: _Adjustment | None, now: datetime
     ) -> None:
@@ -420,24 +453,11 @@ class ChatCompanion:
         if text in {_SKIP, _CANCEL}:
             self._clear_choices("adjustment")
             st.session_state.pop(self._prefix + "adjustment", None)
-            self._reply("了解。保存した過去の記録は残っているよ。", None)
+            self._reply("わかった。この変更案は取り消したよ。", None)
         elif text == _APPLY:
             self._approve(state, now)
         elif text == _CHANGE_DAY:
-            self._set_adjustment(
-                replace(
-                    state,
-                    phase="date",
-                    proposal=None,
-                    requested_day=None,
-                    requested_time=None,
-                )
-            )
-            self._offer(
-                "adjustment",
-                "希望の日付を教えてね。「明日」や「12/18」のように送れるよ。",
-                _CANCEL,
-            )
+            self._ask_destination(state)
         elif text == _SPLIT:
             if not state.can_split:
                 self._reply("この作業には、分ける位置が決まっていないよ。", None)
@@ -448,7 +468,7 @@ class ChatCompanion:
                 "今日取り組みたい最後の位置を教えてね。「14ページまで」と送れるよ。",
                 _CANCEL,
             )
-        elif text == _TODAY:
+        elif text == _TODAY and not state.scheduled:
             try:
                 can_continue = self._remaining.can_continue_today(
                     participant_id=self._participant_id,
@@ -475,7 +495,7 @@ class ChatCompanion:
                     now,
                     destination=today,
                 )
-        elif text.startswith(_ADJUST):
+        elif text.startswith(_ADJUST) and not state.scheduled:
             try:
                 day = _requested_day(text, today)
                 requested_time = _requested_time(text)
@@ -501,7 +521,7 @@ class ChatCompanion:
             self._make_proposal(
                 replace(state, requested_time=requested_time or state.requested_time),
                 now,
-                destination=day if day and day > today else None,
+                destination=day if state.scheduled or (day and day > today) else None,
             )
 
     def _make_proposal(
@@ -511,32 +531,55 @@ class ChatCompanion:
         *,
         destination: date | None,
         split_after: int | None = None,
+        search_alternatives: bool = False,
     ) -> None:
         try:
-            change = self._remaining.propose(
-                participant_id=self._participant_id,
-                item_id=state.item_id,
-                now=now,
-                destination=destination,
-                split_after=split_after,
-                requested_time=state.requested_time,
-            )
+            if state.scheduled:
+                change = self._remaining.propose_scheduled(
+                    participant_id=self._participant_id, item_id=state.item_id, now=now,
+                    destination=destination, requested_time=state.requested_time,
+                    minutes=state.minutes, search_alternatives=search_alternatives,
+                )
+            else:
+                change = self._remaining.propose(
+                    participant_id=self._participant_id, item_id=state.item_id, now=now,
+                    destination=destination, split_after=split_after,
+                    requested_time=state.requested_time,
+                )
         except RemainingStudyError as exc:
             self._set_adjustment(
-                replace(state, phase="date", proposal=None, split_after=split_after)
+                replace(
+                    state, phase="date", proposal=None, split_after=split_after,
+                    requested_time=None if state.scheduled else state.requested_time,
+                )
             )
             self._offer("adjustment", str(exc), _CHANGE_DAY, _CANCEL)
             return
         except sqlite3.Error:
-            logger.exception("Could not prepare a remaining study proposal")
-            self._choose(
-                state, "予定を確認できなかったよ。時間をおいてもう一度試してね。"
-            )
+            logger.exception("Could not prepare a study plan proposal")
+            self._reply("予定を確認できなかったよ。時間をおいてもう一度試してね。", None)
             return
 
         self._set_adjustment(
-            replace(state, phase="confirm", proposal=change, split_after=split_after)
+            replace(
+                state, phase="confirm", proposal=change, split_after=split_after,
+                requested_day=study_date(change.replacement) if isinstance(change, ScheduledPlanChange)
+                else state.requested_day,
+            )
         )
+        if isinstance(change, ScheduledPlanChange):
+            task = format_plan_item_work(item=change.original, target=change.target)
+            lines = [
+                f"「{task}」の変更案だよ。",
+                f"変更前 {self._when(change.original)}",
+                f"変更後 {self._when(change.replacement)}",
+            ]
+            if change.exceeds_daily_target:
+                lines.append("変更先の日は、設定した学習時間の目安を超えるよ。")
+            if change.after_goal_deadline:
+                lines.append("この日程は、必須条件にしていない締切より後になるよ。")
+            self._offer("adjustment", "\n\n".join(lines), _APPLY, _CHANGE_DAY, _CANCEL)
+            return
         lines = [
             f"{study_date(change.original):%m/%d}の残りを、次の予定に入れる案だよ。"
         ]
@@ -572,14 +615,27 @@ class ChatCompanion:
             self._reply("反映できる案はないよ。", None)
             return
         try:
-            self._remaining.approve(
-                participant_id=self._participant_id, change=state.proposal, now=now
-            )
+            if isinstance(state.proposal, ScheduledPlanChange):
+                self._remaining.approve_scheduled(
+                    participant_id=self._participant_id, change=state.proposal, now=now
+                )
+            else:
+                self._remaining.approve(
+                    participant_id=self._participant_id, change=state.proposal, now=now
+                )
         except (RemainingStudyError, PlanItemAlreadyChangedError):
-            self._choose(
-                state,
-                "計画や記録が変わったので、この案の反映は取りやめたよ。最新の予定で選び直してね。",
-            )
+            if state.scheduled:
+                self._clear_choices("adjustment")
+                st.session_state.pop(self._prefix + "adjustment", None)
+                self._reply(
+                    "計画や空き時間が変わったので、もう一度、予定名と希望の日時を教えてね。",
+                    None,
+                )
+            else:
+                self._choose(
+                    state,
+                    "計画や記録が変わったので、この案の反映は取りやめたよ。最新の予定で選び直してね。",
+                )
             return
         except sqlite3.Error:
             logger.exception("Could not apply the remaining study proposal")
@@ -589,4 +645,16 @@ class ChatCompanion:
             return
         self._clear_choices("adjustment")
         st.session_state.pop(self._prefix + "adjustment", None)
-        self._reply("選んだ日程に残りを反映したよ。学習計画で確認できるよ。", None)
+        if isinstance(state.proposal, ScheduledPlanChange):
+            item = state.proposal.replacement
+            task = format_plan_item_work(item=item, target=state.proposal.target)
+            self._reply(f"「{task}」を{self._when(item)}に変更したよ。", None)
+        else:
+            self._reply("選んだ日程に残りを反映したよ。学習計画で確認できるよ。", None)
+
+    @staticmethod
+    def _when(item: PlanItem) -> str:
+        day = study_date(item).strftime("%m/%d")
+        if item.start_at is not None:
+            day += f" {format_time(item.start_at)}〜{format_time(item.end_at)}"
+        return f"{day}（{item.planned_minutes}分）"

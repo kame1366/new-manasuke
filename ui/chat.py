@@ -30,8 +30,21 @@ from services.plan_version_status_service import (
 )
 from services.remaining_study_service import remaining_work, study_date
 from services.study_result_service import StudyResultService
-from ui.chat_companion import ChatChoices, ChatCompanion, is_current_choice
+from ui.chat_companion import (
+    ChatChoices,
+    ChatCompanion,
+    is_current_choice,
+    is_current_confirmation,
+)
 from ui.chat_guide import QUESTION_EXAMPLE, GuideTopic, guide_reply, guide_topic
+from ui.chat_schedule import (
+    ScheduleRequest,
+    _requested_day,
+    has_bare_schedule_reference,
+    parse_schedule_request,
+    schedule_candidates,
+    wants_schedule_change,
+)
 from ui.chat_scope import (
     CLARIFY,
     ONE_TOPIC,
@@ -44,8 +57,6 @@ from ui.chat_scope import (
     is_advice,
     is_outside,
     matches_for_text,
-    move_refers_back,
-    move_request,
     normalize,
     other_request,
     referenced_day,
@@ -96,6 +107,12 @@ class PendingReport:
     text: str = ""
 
 
+@dataclass(frozen=True)
+class PendingSchedule:
+    request: ScheduleRequest
+    choices: dict[str, int]
+
+
 def _key(participant_id: str, suffix: str) -> str:
     return f"{CHAT_STATE_PREFIX}{participant_id}_{suffix}"
 
@@ -104,8 +121,8 @@ def select_chat_task(participant_id: str, item_id: int) -> None:
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
     st.session_state.pop(_key(participant_id, "advice_context"), None)
     st.info(
-        "右側のチャットで `/完了`、`/途中まで`、`/未着手` のいずれかを送ってください。"
-        "このタスクが選択されます。"
+        "この予定を選びました。マナに「/完了」で記録したり、「この予定を別の日に移して」で"
+        "変更したりできます。"
     )
 
 
@@ -174,6 +191,114 @@ def _task_label(item: PlanItem, targets: dict[int, StudyTarget]) -> str:
         assert item.start_at is not None
         date_label = to_jst(item.start_at).strftime("%m/%d %H:%M")
     return f"{date_label}｜{format_plan_item_work(item=item, target=target)}"
+
+
+def _handle_schedule(
+    *,
+    db_path: Path,
+    participant_id: str,
+    normalized: str,
+    now: datetime,
+    plan_status: PlanVersionStatus,
+    items: list[PlanItem],
+    targets: dict[int, StudyTarget],
+    companion: ChatCompanion,
+    new_request: bool,
+) -> bool:
+    pending_key = _key(participant_id, "pending_schedule")
+    pending: PendingSchedule | None = st.session_state.get(pending_key)
+    if not new_request and pending is None:
+        return False
+    if pending is not None and normalized.rstrip("。! ") in {"キャンセル", "やめる"}:
+        st.session_state.pop(pending_key, None)
+        companion.clear_schedule_target()
+        _append_message(participant_id, "assistant", "予定の変更を取り消したよ。")
+        return True
+    today = to_jst(now).date()
+    try:
+        available = items
+        if next_plan := plan_status.next_plan:
+            available = [
+                item for item in items
+                if study_date(item) < to_jst(next_plan.effective_from).date()
+                or (item.start_at is not None and item.start_at < next_plan.effective_from)
+            ] + PlanRepository(db_path).list_items(participant_id=participant_id, plan_id=next_plan.id)
+        if new_request:
+            request = parse_schedule_request(normalized, today)
+            context = st.session_state.get(_key(participant_id, "advice_context"))
+            reference_id = None
+            if refers_back(request.source.strip()) or not request.source.strip(" 、,") or re.fullmatch(
+                r"(?:予定(?:を)?|日程(?:を)?)?(?:ずら|替|変|移|回|リスケ|延期|短く|長く)[^。]*",
+                request.source.strip(" 、,"),
+            ):
+                reference_id = (
+                    st.session_state.get(_key(participant_id, "selected_item_id"))
+                    or companion.adjustment_item_id()
+                    or (context.item_id if context else None)
+                )
+            candidates = schedule_candidates(
+                request.source, today=today, items=available, targets=targets,
+                reference_id=reference_id,
+            )
+            source_day = _requested_day(request.source, today, source=True)
+        else:
+            assert pending is not None
+            request = pending.request
+            picked_id = pending.choices.get(normalized)
+            bare_reference = has_bare_schedule_reference(normalized)
+            candidates = (
+                [item for item in available if item.id == picked_id and not item.is_cancelled and item.study_target_id in targets]
+                if picked_id is not None else schedule_candidates(
+                    normalized, today=today, items=available, targets=targets,
+                    restrict_ids=tuple(pending.choices.values()) if bare_reference else (),
+                    allow_date_or_time_only=bare_reference,
+                )
+            )
+            if not candidates:
+                if bare_reference or re.search(r"にやる|のタスク|^[「『]", normalized):
+                    _append_message(
+                        participant_id, "assistant",
+                        "その日時や名前の予定を見つけられなかったよ。日付とタスク名をもう一度教えてね。",
+                    )
+                    return True
+                return False
+            source_day = _requested_day(normalized, today, source=True)
+    except ValueError:
+        _append_message(participant_id, "assistant", "予定の日付と時刻を確認して、もう一度教えてね。")
+        return True
+    except sqlite3.Error:
+        logger.exception("Could not look up scheduled study")
+        _append_message(participant_id, "assistant", "今は予定を確認できなかったよ。少し時間をおいて試してね。")
+        return True
+    if len(candidates) == 1:
+        st.session_state.pop(pending_key, None)
+        companion.clear_schedule_target()
+        item = candidates[0]
+        companion.offer_move(item, targets[item.study_target_id], request, now=now)
+        return True
+
+    if not candidates and source_day is not None:
+        candidates = schedule_candidates(
+            request.source, today=today, items=available, targets=targets,
+            allow_date_or_time_only=True,
+        )
+    choices = {
+        normalize(_task_label(item, targets)): item.id for item in candidates
+    }
+    if len(choices) != len(candidates):
+        choices = {
+            normalize(f"{_task_label(item, targets)}（予定 #{item.id}）"): item.id
+            for item in candidates
+        }
+    st.session_state[pending_key] = PendingSchedule(request, choices)
+    if source_day is not None:
+        prompt = f"{source_day:%m/%d}のどの予定を変更したい？"
+    elif choices:
+        prompt = "どの予定を変更したい？ 日付と時刻でも指定できるよ。"
+    else:
+        prompt = "どの予定を変更したい？ 日付とタスク名を教えてね。"
+    companion.ask_schedule_target(prompt, (*list(choices)[:6], "やめる"))
+    return True
 
 
 def _requires_minutes(db_path: Path, participant_id: str, target: StudyTarget) -> bool:
@@ -360,6 +485,7 @@ def _handle_text(
     targets: dict[int, StudyTarget],
     limits: ChatLimits | None,
     submission_id: str | None = None,
+    choice_topic: str | None = None,
 ) -> None:
     input_chars = (limits or ChatLimits()).input_chars
     if submission_id is not None and len(text) > input_chars:
@@ -368,12 +494,21 @@ def _handle_text(
     message = text.strip()
     if not message:
         return
+    history = st.session_state.get(_key(participant_id, "history"), [])
+    confirming = is_current_confirmation(participant_id, history[-1].get("choices") if history else None)
     _append_message(participant_id, "user", message)
     pending_key = _key(participant_id, "pending_report")
     correction_key = _key(participant_id, "correcting")
     guide_key = _key(participant_id, "guide_topic")
     context_key = _key(participant_id, "advice_context")
     followup_key = _key(participant_id, "advice_followup")
+    if choice_topic == "schedule_target":
+        _handle_schedule(
+            db_path=db_path, participant_id=participant_id, normalized=normalize(message),
+            now=now_jst(), plan_status=plan_status, items=items, targets=targets,
+            companion=_companion(db_path, participant_id), new_request=False,
+        )
+        return
 
     is_command = message.startswith("/")
     command, *arguments = message.split(maxsplit=1)
@@ -416,8 +551,12 @@ def _handle_text(
         ) and referenced_day(short_reply, to_jst(now).date()) is not None:
             scoped_message = f"{short_reply}の記録について、{question}"
     normalized = normalize(scoped_message)
+    correction_request = message == _CORRECTION_COMMAND or bool(re.fullmatch(
+        r"(?:記録|実績)(?:の(?:訂正|修正)|を(?:訂正|修正|変更|直し)たい)(?:です)?[。! ]*",
+        normalize(message),
+    ))
     advice = not is_command and is_advice(normalized)
-    move = not is_command and move_request(normalized)
+    move = not (is_command or correction_request) and wants_schedule_change(normalized)
     operation = wants_operation(normalized)
     scope_text = normalized
     if action is not None:
@@ -445,7 +584,7 @@ def _handle_text(
     previous_guide = st.session_state.get(guide_key)
     topic = (
         None
-        if explicit_target
+        if explicit_target or correction_request
         else guide_topic(
             message,
             previous=previous_guide,
@@ -461,7 +600,7 @@ def _handle_text(
             has_app_context(normalized) or candidates or reports_difficulty(normalized)
             or refers_back(normalized) or unscheduled_study_method(normalized)
         )
-        if not starting:
+        if not starting and topic != GuideTopic.SCHEDULE_EDIT:
             topic = None
     if (outside or mixed) and not explicit_target and (
         not operation or topic in {None, GuideTopic.INTENT, GuideTopic.UNKNOWN}
@@ -493,7 +632,7 @@ def _handle_text(
         return
     st.session_state.pop(guide_key, None)
 
-    if message in {_CORRECTION_COMMAND, "記録の訂正", "記録を訂正したい"}:
+    if correction_request:
         options = _list_correction_options(db_path, participant_id, targets)
         st.session_state.pop(pending_key, None)
         st.session_state[correction_key] = bool(options)
@@ -506,28 +645,29 @@ def _handle_text(
         )
         return
 
-    if move and action is None:
-        reference_id = st.session_state.get(_key(participant_id, "selected_item_id"))
-        previous = st.session_state.get(context_key)
-        if reference_id is None:
-            reference_id = companion.adjustment_item_id() or (
-                previous.item_id if previous else None
-            )
-        if not candidates and move_refers_back(normalized):
-            candidates = [
-                item for item in items
-                if item.id == reference_id and not item.is_cancelled and item.study_target_id in targets
-            ]
-        if len(candidates) == 1:
-            item = candidates[0]
-            companion.offer_move(item, targets[item.study_target_id], normalized, now=now)
-        else:
-            st.session_state[followup_key] = (scoped_message, WHICH_TASK)
-            _append_message(participant_id, "assistant", WHICH_TASK)
+    if (
+        not (is_command or advice or move or operation or outside or mixed)
+        and action is None
+        and not other_request(normalized)
+        and _handle_schedule(
+            db_path=db_path, participant_id=participant_id, normalized=normalized, now=now,
+            plan_status=plan_status, items=items, targets=targets, companion=companion,
+            new_request=False,
+        )
+    ):
         return
 
     if companion.handle_text(
-        message, now=now, report=action is not None, read_destination=not advice
+        message, now=now, report=action is not None, read_destination=not (advice or move),
+        read_reflection=not move,
+        accept_confirmation=confirming,
+    ):
+        return
+
+    if move and action is None and not operation and not outside and not mixed and _handle_schedule(
+        db_path=db_path, participant_id=participant_id, normalized=normalized, now=now,
+        plan_status=plan_status, items=items, targets=targets, companion=companion,
+        new_request=move,
     ):
         return
 
@@ -1067,7 +1207,7 @@ def render_chat(
         chosen_action = None
         history = st.session_state.setdefault(
             _key(participant_id, "history"),
-            [{"role": "assistant", "content": "学習の相談や実績の記録を手伝うよ。"}],
+            [{"role": "assistant", "content": "勉強を記録したり、予定を変更したり、Manasukeの使い方を案内したりできるよ。"}],
         )
         # Streamlit enables autoscroll for pixel heights. The sidebar CSS flexes this container.
         with st.container(
@@ -1095,17 +1235,19 @@ def render_chat(
                                     key=f"chat-choice-{choices.token}-{label}",
                                     type="tertiary",
                                 ):
-                                    chosen_action = label
+                                    chosen_action = (choices.topic, label)
 
         if chosen_action is not None:
+            topic, label = chosen_action
             _handle_text(
                 db_path=database_path,
                 participant_id=participant_id,
-                text=chosen_action,
+                text=label,
                 plan_status=plan_status,
                 items=items,
                 targets=targets,
                 limits=limits,
+                choice_topic=topic,
             )
             st.rerun()
 
@@ -1152,8 +1294,9 @@ def render_chat(
                     "教材名と進捗も一緒に入力できます。例 /途中まで 数学問題集 15ページまで"
                 )
                 st.caption("「今日はここまで」「振り返る」も入力できます。")
+                st.caption("予定の変更例「明日の数学予習を明後日の18時に移して」")
             st.chat_input(
-                "使い方・今日の予定の相談・実績を入力",
+                "学習の記録・予定の変更・使い方を入力",
                 key=_key(participant_id, "prompt"),
                 max_chars=(limits or ChatLimits()).input_chars,
                 on_submit=_queue_prompt,

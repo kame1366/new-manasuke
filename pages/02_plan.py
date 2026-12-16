@@ -31,6 +31,7 @@ from services.plan_version_status_service import (
     PlanVersionStatusService,
 )
 from ui.chat import render_chat, select_chat_task
+from ui.chat_guide import SELECT_TASK_LABEL
 from ui.formatters import (
     format_datetime,
     format_plan_items_work,
@@ -593,8 +594,8 @@ for day_offset in range((end_date - start_date).days + 1):
                     st.caption(
                         f"{sum(entry.planned_minutes for entry in group)}分"
                     )
-                if version_status.active_plan is not None and not item.is_cancelled and st.button(
-                    "マナで記録する",
+                if not item.is_cancelled and st.button(
+                    SELECT_TASK_LABEL,
                     key=f"plan-item-chat-{item.id}",
                 ):
                     select_chat_task(participant_id, item.id)
