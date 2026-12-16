@@ -322,7 +322,7 @@ class ChatCompanion:
             else:
                 quote = text[:80] + ("…" if len(text) > 80 else "")
                 self._reply(
-                    f"「{quote}」って感じたんだね。教えてくれてありがとう。今日もお疲れ様！", None
+                    f"なるほど！「{quote}」と感じたんだね。教えてくれてありがとう。今日もお疲れ様！", None
                 )
             return True
 
