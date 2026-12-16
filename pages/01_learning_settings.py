@@ -21,7 +21,6 @@ from repositories.availability_repository import (
     AvailabilityRepository,
     EventKind,
 )
-from repositories.goal_repository import GoalRepository
 from repositories.learning_policy_repository import (
     LearningPolicyRepository,
 )
@@ -85,10 +84,6 @@ def refresh_settings_versions_after_save() -> int:
 
 
 study_target_repository = StudyTargetRepository(
-    db_path
-)
-
-goal_repository = GoalRepository(
     db_path
 )
 
@@ -210,13 +205,6 @@ try:
         )
     )
 
-    goals = (
-        goal_repository
-        .list_by_participant(
-            participant_id
-        )
-    )
-
     policies = (
         learning_policy_repository
         .list_by_participant(
@@ -271,24 +259,6 @@ archived_study_targets = [
     target
     for target in study_targets
     if target.archived_at is not None
-]
-
-active_goals = [
-    goal
-    for goal in goals
-    if (
-        goal.archived_at is None
-        and goal.study_target_id in targets_by_id
-        and targets_by_id[
-            goal.study_target_id
-        ].archived_at is None
-    )
-]
-
-archived_goals = [
-    goal
-    for goal in goals
-    if goal.archived_at is not None
 ]
 
 policies_by_target = {
@@ -916,7 +886,7 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
 
 with tab_archive:
     # =====================================================
-    # StudyTarget / Goal Archive Editor
+    # StudyTarget Archive Editor
     # =====================================================
 
     archive_service = StudyTargetArchiveService(db_path)
@@ -956,10 +926,10 @@ with tab_archive:
 
     def run_archive_operation(
         operation,
-        success_message,
+        success_message: str,
     ) -> None:
         try:
-            result = operation()
+            operation()
 
         except (
             ArchiveConflictError,
@@ -978,9 +948,7 @@ with tab_archive:
             )
 
         else:
-            reset_archive_editor(
-                success_message(result)
-            )
+            reset_archive_editor(success_message)
 
 
     def render_archive_form(
@@ -992,7 +960,7 @@ with tab_archive:
         confirm_label: str,
         submit_label: str,
         operation,
-        success_message,
+        success_message: str,
     ) -> None:
         st.markdown(f"**{title}**")
 
@@ -1049,174 +1017,59 @@ with tab_archive:
     st.subheader("アーカイブ・復元")
 
     with st.expander("アーカイブ・復元の管理"):
-        target_tab, goal_tab = st.tabs(
-            ["学習タスク", "目標"]
+        st.markdown("### 学習タスクの管理")
+
+        render_archive_form(
+            action_key="archive_target",
+            title="学習タスクをアーカイブ",
+            options=[
+                target.id
+                for target in active_study_targets
+            ],
+            format_option=lambda target_id: (
+                targets_by_id[target_id].title
+            ),
+            confirm_label=(
+                "この学習タスクを今後の計画から"
+                "除外することを確認しました"
+            ),
+            submit_label="学習タスクをアーカイブ",
+            operation=lambda target_id, version: (
+                archive_service.archive_study_target(
+                    participant_id=participant_id,
+                    study_target_id=target_id,
+                    expected_version=version,
+                )
+            ),
+            success_message="学習タスクをアーカイブしました。",
         )
 
-        # =============================================
-        # StudyTarget
-        # =============================================
+        st.divider()
 
-        with target_tab:
-            st.markdown("### 学習タスクの管理")
-
-            render_archive_form(
-                action_key="archive_target",
-                title="学習タスクをアーカイブ",
-                options=[
-                    target.id
-                    for target in active_study_targets
-                ],
-                format_option=lambda target_id: (
-                    targets_by_id[target_id].title
-                    + "（関連する有効目標："
-                    + str(
-                        sum(
-                            goal.study_target_id == target_id
-                            for goal in active_goals
-                        )
-                    )
-                    + "件）"
-                ),
-                confirm_label=(
-                    "関連する有効なGoalも同時に"
-                    "アーカイブされることを確認しました"
-                ),
-                submit_label="学習タスクをアーカイブ",
-                operation=lambda target_id, version: (
-                    archive_service.archive_study_target(
-                        participant_id=participant_id,
-                        study_target_id=target_id,
-                        expected_version=version,
-                    )
-                ),
-                success_message=lambda count: (
-                    "学習タスクをアーカイブしました。"
-                    f"関連するGoal：{count}件"
-                ),
-            )
-
-            st.divider()
-
-            render_archive_form(
-                action_key="restore_target",
-                title="学習タスクを復元",
-                options=[
-                    target.id
-                    for target in archived_study_targets
-                ],
-                format_option=lambda target_id: (
-                    targets_by_id[target_id].title
-                ),
-                confirm_label=(
-                    "Goalは自動復元されないことを"
-                    "確認しました"
-                ),
-                submit_label="学習タスクを復元",
-                operation=lambda target_id, version: (
-                    archive_service.restore_study_target(
-                        participant_id=participant_id,
-                        study_target_id=target_id,
-                        expected_version=version,
-                    )
-                ),
-                success_message=lambda _: (
-                    "学習タスクを復元しました。"
-                    "必要なGoalは別途復元してください。"
-                ),
-            )
-
-        # =============================================
-        # Goal
-        # =============================================
-
-        with goal_tab:
-            st.markdown("### 目標の管理")
-
-            goals_by_id = {
-                goal.id: goal
-                for goal in goals
-            }
-
-            render_archive_form(
-                action_key="archive_goal",
-                title="目標をアーカイブ",
-                options=[
-                    goal.id
-                    for goal in active_goals
-                ],
-                format_option=lambda goal_id: (
-                    goals_by_id[goal_id].title
-                ),
-                confirm_label=(
-                    "この目標を今後の計画から"
-                    "除外することを確認しました"
-                ),
-                submit_label="目標をアーカイブ",
-                operation=lambda goal_id, version: (
-                    archive_service.archive_goal(
-                        participant_id=participant_id,
-                        goal_id=goal_id,
-                        expected_version=version,
-                    )
-                ),
-                success_message=lambda _: (
-                    "目標をアーカイブしました。"
-                ),
-            )
-
-            st.divider()
-
-            restorable_goals = [
-                goal
-                for goal in archived_goals
-                if (
-                    goal.study_target_id in targets_by_id
-                    and targets_by_id[
-                        goal.study_target_id
-                    ].archived_at is None
+        render_archive_form(
+            action_key="restore_target",
+            title="学習タスクを復元",
+            options=[
+                target.id
+                for target in archived_study_targets
+            ],
+            format_option=lambda target_id: (
+                targets_by_id[target_id].title
+            ),
+            confirm_label=(
+                "この学習タスクを再び有効にすることを"
+                "確認しました"
+            ),
+            submit_label="学習タスクを復元",
+            operation=lambda target_id, version: (
+                archive_service.restore_study_target(
+                    participant_id=participant_id,
+                    study_target_id=target_id,
+                    expected_version=version,
                 )
-            ]
-
-            blocked_goal_count = (
-                len(archived_goals)
-                - len(restorable_goals)
-            )
-
-            if blocked_goal_count:
-                st.info(
-                    f"{blocked_goal_count}件の目標は、"
-                    "学習タスクがアーカイブ中のため"
-                    "復元できません。"
-                    "先に学習タスクを復元してください。"
-                )
-
-            render_archive_form(
-                action_key="restore_goal",
-                title="目標を復元",
-                options=[
-                    goal.id
-                    for goal in restorable_goals
-                ],
-                format_option=lambda goal_id: (
-                    goals_by_id[goal_id].title
-                ),
-                confirm_label=(
-                    "この目標を再び有効にすることを"
-                    "確認しました"
-                ),
-                submit_label="目標を復元",
-                operation=lambda goal_id, version: (
-                    archive_service.restore_goal(
-                        participant_id=participant_id,
-                        goal_id=goal_id,
-                        expected_version=version,
-                    )
-                ),
-                success_message=lambda _: (
-                    "目標を復元しました。"
-                ),
-            )
+            ),
+            success_message="学習タスクを復元しました。",
+        )
 
     if st.button(
         "アーカイブ情報を再読み込み",

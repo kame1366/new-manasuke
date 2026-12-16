@@ -631,7 +631,8 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     assert "毎週の学習時間" not in _messages(app)[-1]
     _send(app, "テストの目標はどこで登録する？")
     assert "達成期限を設定する" in _messages(app)[-1]
-    assert "目標の登録は任意" in _messages(app)[-1]
+    assert "達成期限の設定は任意" in _messages(app)[-1]
+    assert "アーカイブ・復元" not in _messages(app)[-1]
 
     app.switch_page("pages/02_plan.py").run()
     _send(app, "学習計画はどこで作る")

@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -21,6 +22,7 @@ from domain.models import (
     StudyTargetRange,
 )
 from domain.time_rules import JST, now_jst, to_db_utc
+from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
@@ -531,6 +533,61 @@ def test_study_target_creation_uses_latest_planning_version(
     else:
         assert target.next_position is None
         assert not target.ranges
+
+
+def test_archive_settings_only_manages_study_targets(
+    monkeypatch,
+    tmp_path,
+    theme_target,
+    goal,
+):
+    db_path = tmp_path / "archive-settings.db"
+    run_migrations(db_path)
+    participant_id = theme_target.participant_id
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    targets = StudyTargetRepository(db_path)
+    deadline = now_jst().date() + timedelta(days=7)
+    target_id = targets.create(replace(theme_target, deadline_date=deadline))
+    GoalRepository(db_path).create(replace(goal, study_target_id=target_id))
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
+    )
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.query_params["section"] = "archive"
+    app.run()
+
+    assert not app.exception
+    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
+    (manager,) = archive_tab.expander
+    assert not manager.tabs
+    assert [field.options for field in manager.selectbox] == [[theme_target.title]]
+    assert not any("目標" in field.value for field in manager.markdown)
+    (archive_button,) = manager.button
+    assert archive_button.label == "学習タスクをアーカイブ"
+    manager.checkbox[0].check()
+    archive_button.click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert targets.list_active_by_participant(participant_id) == []
+    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
+    (manager,) = archive_tab.expander
+    assert not manager.tabs
+    assert not manager.info
+    assert [field.options for field in manager.selectbox] == [[theme_target.title]]
+    (restore_button,) = manager.button
+    assert restore_button.label == "学習タスクを復元"
+    manager.checkbox[0].check()
+    restore_button.click().run()
+
+    assert not app.exception
+    assert not app.error
+    (restored,) = targets.list_active_by_participant(participant_id)
+    assert restored.id == target_id
+    assert restored.deadline_date == deadline
 
 
 def test_weekly_availability_editor_can_add_a_time_slot(

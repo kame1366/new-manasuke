@@ -155,8 +155,6 @@ def test_settings_archive_is_not_in_normal_lists():
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py").read_text(encoding="utf-8")
     assert "for target in active_study_targets:" in source
-    assert "for goal in active_goals:" not in source
-    assert "for goal in active_goals" in source
     assert "options=[target.id for target in active_study_targets]" in source
 
 
