@@ -91,7 +91,6 @@ def _item_sort_key(item):
 
 
 st.divider()
-st.subheader("過去の勉強記録")
 if not recorded_items:
     st.info("まだ記録はありません。")
 else:
