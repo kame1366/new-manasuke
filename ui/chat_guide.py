@@ -32,6 +32,7 @@ from ui.readiness import (
 )
 
 QUESTION_EXAMPLE = "最初に何をすればいい？"
+HELP_COMMAND = "/help"
 SELECT_TASK_LABEL = "マナで記録・変更"
 
 _TARGET_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['targets']}」"
@@ -90,9 +91,20 @@ _REFERENCE = re.compile(
 )
 _QUOTED_COMMAND = re.compile(r"[「『`'\"]\s*/(?:完了|途中まで|未着手|記録の訂正)")
 _START = re.compile(
-    r"(?:最初(?:に|は)?|はじめに|初めに|初回|まず|登録したばかり|登録したて)[はならって。、, ]*"
-    r"(?:何|なに|どう|どこ|やること|すること)"
-    r"|(?:何|なに|どこ)から(?:始|はじ|手を|進|や)|(?:アプリ|Manasuke).{0,9}(?:始め方|使い始め)"
+    r"(?:最初|さいしょ|はじめ|初め|初回|まず|登録したばかり|登録したて)"
+    r"(?:に|は|の|なら|から|って)?[。、, ]*"
+    r"(?:何|なに|どう|どこ|やる(?:べき)?こと|する(?:べき)?こと|すべきこと|手順|ステップ)"
+    r"|(?:何|なに|どこ)から(?:始|はじ|手を|進|や|取り組)"
+    r"|(?:何|なに)を(?:最初に|まず)(?:す|や)"
+    r"|^(?:何|なに)(?:を)?(?:すれば|したら|やれば)(?:いい|良い|よい)(?:の|ですか|でしょうか|かな)?[。!? ]*$",
+    re.IGNORECASE,
+)
+_ONBOARDING = re.compile(
+    r"(?:アプリ|Manasuke).{0,12}(?:始め方|使い始め|使い方|どう(?:やって)?使|初めて使|何から始|何をすれば)"
+    r"|(?:^|[。!?]\s*)(?:新規|アカウント)?登録した(?:ばかり|て|ところ|けど|のですが|んだけど)"
+    r"|(?:^|[。!?]\s*)初めて(?:使|利用|登録)|(?:登録|ログイン)(?:した|できた)?(?:後|あと).{0,12}(?:何|なに|どう|どこ)"
+    r"|^(?:使い方|始め方|はじめ方|操作方法|利用方法)(?:を?(?:教えて|おしえて|知りたい)(?:ください|です)?|は)?[。!? ]*$",
+    re.IGNORECASE,
 )
 _RECORD_SUBJECT = re.compile(r"記録|実績|進捗|完了|未着手|終(?:わっ|え)た|途中まで")
 _PLAN_SUBJECT = re.compile(r"計画|スケジュール|予定")
@@ -101,6 +113,11 @@ _PROBLEM = re.compile(
     r"見つから|見当たら|表示されない|出てこない|出ない|でき(?:な|ません)|エラー|押せない|進めない"
     r"|(?:予定|ボタン)[はが]?ありません"
 )
+
+
+def is_onboarding_request(message: str) -> bool:
+    text = unicodedata.normalize("NFKC", message).strip()
+    return text.casefold() == HELP_COMMAND or bool(_ONBOARDING.search(text))
 
 
 def guide_topic(
@@ -115,7 +132,7 @@ def guide_topic(
     help_requested = bool(
         _HELP.search(text) or _QUESTION.search(text) or _PROBLEM.search(text)
     )
-    if _START.search(text):
+    if is_onboarding_request(text) or _START.search(text):
         return GuideTopic.START
     if _QUOTED_COMMAND.search(text):
         help_requested = True

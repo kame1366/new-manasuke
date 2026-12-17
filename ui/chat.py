@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -38,7 +39,14 @@ from ui.chat_companion import (
     is_current_choice,
     is_current_confirmation,
 )
-from ui.chat_guide import QUESTION_EXAMPLE, GuideTopic, guide_reply, guide_topic
+from ui.chat_guide import (
+    HELP_COMMAND,
+    QUESTION_EXAMPLE,
+    GuideTopic,
+    guide_reply,
+    guide_topic,
+    is_onboarding_request,
+)
 from ui.chat_schedule import (
     ScheduleRequest,
     _requested_day,
@@ -54,10 +62,13 @@ from ui.chat_scope import (
     WHICH_RECORD_DAY,
     WHICH_TASK,
     AdviceContext,
+    greeting_reply,
     has_app_context,
     has_separate_request,
     is_advice,
+    is_imperative,
     is_outside,
+    is_prompt_request,
     matches_for_text,
     normalize,
     other_request,
@@ -94,6 +105,14 @@ _STATUS_LABELS = {
 }
 _REPORT_COMMANDS = {f"/{label}": status for status, label in _STATUS_LABELS.items()}
 _CORRECTION_COMMAND = "/記録の訂正"
+_COMMAND_DETAILS = {
+    HELP_COMMAND: "使い方・学習の始め方を案内",
+    "/完了": "予定を完了として記録",
+    "/途中まで": "途中までの進捗を記録",
+    "/未着手": "取り組めなかった予定を記録",
+    _CORRECTION_COMMAND: "過去の勉強記録を訂正",
+}
+_AUTOCOMPLETE_SCRIPT = Path(__file__).with_name("chat_autocomplete.js")
 _REPORT_PATTERNS = {
     StudyResultStatus.COMPLETED: re.compile(
         r"(?:完了(?:した|しました)?|終わった|終わりました|終えた|終えました)$"
@@ -326,6 +345,42 @@ def _queue_prompt(participant_id: str) -> None:
         st.session_state[_key(participant_id, "submission")] = (uuid4().hex, prompt)
 
 
+def _fill_command(participant_id: str, value: str) -> None:
+    st.session_state[_key(participant_id, "prompt")] = value
+    st.session_state[_key(participant_id, "command_menu")] = False
+
+
+def _render_command_menu(participant_id: str, input_chars: int) -> None:
+    commands = [
+        {
+            "name": name,
+            "description": description,
+            "value": name + (" " if name in _REPORT_COMMANDS and len(name) < input_chars else ""),
+        }
+        for name, description in _COMMAND_DETAILS.items()
+        if len(name) <= input_chars
+    ]
+    with st.popover(
+        "コマンド", type="tertiary", icon=":material/help_outline:",
+        key=_key(participant_id, "command_menu"), on_change="rerun",
+    ):
+        st.caption("クリックすると入力欄にコマンドが入ります。")
+        for command in commands:
+            st.button(
+                f"`{command['name']}`　{command['description']}",
+                key=_key(participant_id, f"fill-{command['name']}"),
+                type="tertiary", on_click=_fill_command,
+                args=(participant_id, command["value"]),
+            )
+        st.caption("教材名と進捗も一緒に入力できます。例 /途中まで 数学問題集 15ページまで")
+        st.caption("「今日はここまで」「振り返る」も入力できます。")
+        st.caption("予定の変更例「明日の数学予習を明後日の18時に移して」")
+    script = _AUTOCOMPLETE_SCRIPT.read_text(encoding="utf-8")
+    # Only fixed application commands are embedded in this trusted local script.
+    st.html(f"<script>({script})({json.dumps(commands, ensure_ascii=False)});</script>",
+            unsafe_allow_javascript=True)
+
+
 def _list_correction_options(
     db_path: Path,
     participant_id: str,
@@ -520,8 +575,15 @@ def _handle_text(
         )
         return
 
-    is_command = message.startswith("/")
+    if (greeting := greeting_reply(message)) is not None:
+        _append_message(participant_id, "assistant", greeting)
+        return
+
     command, *arguments = message.split(maxsplit=1)
+    command = normalize(command)
+    is_command = command.startswith("/")
+    if is_command:
+        message = command + (f" {arguments[0]}" if arguments else "")
     report = (arguments[0] if arguments else "") if is_command else message
     candidates = matches_for_text(report, items, targets)
     if is_command:
@@ -544,7 +606,7 @@ def _handle_text(
     companion = _companion(db_path, participant_id)
     scoped_message = message
     now = now_jst()
-    followup = st.session_state.pop(followup_key, None)
+    followup = st.session_state.get(followup_key)
     if followup is not None:
         question, clarification = followup
         short_reply = normalize(message).rstrip("。!? ")
@@ -572,7 +634,12 @@ def _handle_text(
     if action is not None:
         for item in candidates:
             # A report may mention a literal title such as "英訳ドリル".
-            scope_text = scope_text.replace(normalize(targets[item.study_target_id].title), "")
+            title = normalize(targets[item.study_target_id].title)
+            scope_text = re.sub(re.escape(title), "", scope_text, flags=re.IGNORECASE)
+    if is_prompt_request(scope_text):
+        _append_message(participant_id, "assistant", OUTSIDE)
+        return
+    st.session_state.pop(followup_key, None)
     outside = is_outside(scope_text)
     mixed = (advice or move) and has_separate_request(normalized)
     pending_topic = None
@@ -607,7 +674,8 @@ def _handle_text(
     )
     if (advice or move) and not operation and action is None:
         starting = topic == GuideTopic.START and not (
-            has_app_context(normalized) or candidates or reports_difficulty(normalized)
+            (has_app_context(normalized) and not is_onboarding_request(normalized))
+            or candidates or reports_difficulty(normalized)
             or refers_back(normalized) or unscheduled_study_method(normalized)
         )
         if not starting and topic != GuideTopic.SCHEDULE_EDIT:
@@ -638,6 +706,8 @@ def _handle_text(
             st.session_state[guide_key] = topic
         if topic == GuideTopic.TODAY and not st.session_state.get(_key(participant_id, "selected_item_id")):
             st.session_state[context_key] = AdviceContext(to_jst(now).date())
+        if outside and has_separate_request(normalized):
+            answer += "\n\nごめんね。学習管理に関係のないお願いには対応できないよ。"
         _append_message(participant_id, "assistant", answer)
         return
     st.session_state.pop(guide_key, None)
@@ -685,7 +755,7 @@ def _handle_text(
         _append_message(
             participant_id,
             "assistant",
-            "そのコマンドは使えないよ。入力欄の上にある「コマンド」を確認してね。",
+            "ごめんね。そのコマンドは使えないよ。入力欄の上にある「コマンド」を確認してね。",
         )
         return
 
@@ -706,7 +776,7 @@ def _handle_text(
         elif unscheduled_study_method(normalized) and not (has_app_context(normalized) or reference):
             answer = OUTSIDE
         elif not advice:
-            answer = OUTSIDE if other_request(normalized) else CLARIFY
+            answer = OUTSIDE if other_request(normalized) or is_imperative(normalized) else CLARIFY
         elif submission_id is None:
             answer = UNAVAILABLE
         else:
@@ -1086,6 +1156,45 @@ def render_chat(
             height: auto;
         }
 
+        #manasuke-command-suggestions {
+            position: fixed;
+            z-index: 1004;
+            box-sizing: border-box;
+            overflow-y: auto;
+            padding: 0.25rem;
+            border: 1px solid #d5dbe9;
+            border-radius: 0.75rem;
+            background: #ffffff;
+            box-shadow: 0 5px 20px rgba(32, 48, 56, 0.14);
+        }
+
+        #manasuke-command-suggestions button {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0.3rem 0.65rem;
+            width: 100%;
+            padding: 0.6rem 0.7rem;
+            border: 0;
+            border-radius: 0.45rem;
+            color: #25314a;
+            background: transparent;
+            text-align: left;
+            font: inherit;
+            font-size: 0.875rem;
+            cursor: pointer;
+        }
+
+        #manasuke-command-suggestions button[aria-selected="true"],
+        #manasuke-command-suggestions button:hover {
+            background: #e9ecff;
+        }
+
+        #manasuke-command-suggestions .manasuke-command-name {
+            color: #5365d9;
+            font-weight: 600;
+        }
+
         [data-testid="stSidebarCollapseButton"] {
             visibility: visible !important;
             position: absolute;
@@ -1217,7 +1326,7 @@ def render_chat(
         chosen_action = None
         history = st.session_state.setdefault(
             _key(participant_id, "history"),
-            [{"role": "assistant", "content": "勉強を記録したり、予定を変更したり、Manasukeの使い方を案内したりできるよ。"}],
+            [{"role": "assistant", "content": "こんにちは！マナだよ。勉強を記録したり、予定を変更したり、Manasukeの使い方を案内したりできるよ。"}],
         )
         # Streamlit enables autoscroll for pixel heights. The sidebar CSS flexes this container.
         with st.container(
@@ -1293,26 +1402,13 @@ def render_chat(
                         pending=pending,
                     )
 
-        with st.container(gap="xxsmall"):
-            with st.popover(
-                "コマンド", type="tertiary", icon=":material/help_outline:"
-            ):
-                st.caption("入力欄にコマンドを入力して送信します。")
-                st.markdown(
-                    "- `/完了`　予定を完了として記録\n"
-                    "- `/途中まで`　途中までの進捗を記録\n"
-                    "- `/未着手`　取り組めなかった予定を記録\n"
-                    "- `/記録の訂正`　過去の勉強記録を訂正"
-                )
-                st.caption(
-                    "教材名と進捗も一緒に入力できます。例 /途中まで 数学問題集 15ページまで"
-                )
-                st.caption("「今日はここまで」「振り返る」も入力できます。")
-                st.caption("予定の変更例「明日の数学予習を明後日の18時に移して」")
+        with st.container(key="manasuke-chat-composer", gap="xxsmall"):
+            input_chars = (limits or ChatLimits()).input_chars
+            _render_command_menu(participant_id, input_chars)
             st.chat_input(
                 "学習の記録・予定の変更・使い方を入力",
                 key=_key(participant_id, "prompt"),
-                max_chars=(limits or ChatLimits()).input_chars,
+                max_chars=input_chars,
                 on_submit=_queue_prompt,
                 args=(participant_id,),
             )

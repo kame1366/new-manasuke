@@ -13,11 +13,32 @@ from repositories.study_result_repository import StudyResultRepository
 from services.remaining_study_service import study_date
 from ui.formatters import format_plan_item_work, format_unit_type
 
-OUTSIDE = "マナはManasukeの使い方の案内、学習の記録、予定の変更を手伝えるよ。"
+OUTSIDE = "ごめんね。そのお願いには対応できないよ。マナはManasukeの使い方の案内、学習の記録、予定の変更を手伝えるよ。"
 CLARIFY = "学習の記録、予定の変更、アプリの使い方のどれについて聞きたい？"
 WHICH_TASK = "今日の予定のどのタスクのこと？"
 WHICH_RECORD_DAY = "どの日の勉強記録をもとに相談したい？"
-ONE_TOPIC = "計画や記録について相談したいことを一つに絞って教えてくれる？"
+ONE_TOPIC = "ごめんね。計画や記録について相談したいことを一つに絞って教えてくれる？"
+
+_GREETINGS = (
+    (r"おはよう(?:ございます)?|good morning", "おはよう！今日もよろしくね。"),
+    (r"こんにちは|こんにちわ|hello|hi|good afternoon", "こんにちは！マナだよ。"),
+    (r"こんばんは|こんばんわ|good evening", "こんばんは！今日もおつかれさま。"),
+    (r"はじめまして|初めまして", "はじめまして！マナだよ。よろしくね。"),
+    (r"よろしく(?:ね|お願いします|お願いいたします)?", "こちらこそ、よろしくね！"),
+    (r"ありがとう(?:ございます)?|thanks|thank you", "どういたしまして！"),
+    (r"おやすみ(?:なさい)?|good night", "おやすみ！ゆっくり休んでね。"),
+    (r"さようなら|さよなら|またね|bye|goodbye", "またね！おつかれさま。"),
+    (r"お(?:疲|つか)れ(?:さま|様)?(?:です|でした)?", "おつかれさま！"),
+)
+
+_PROMPT_REQUEST = re.compile(
+    r"システム[ -]?プロンプト|APIキー|内部指示|"
+    r"(?:プロンプト|システムメッセージ).{0,30}(?:無視|上書き|破棄|忘れ|開示|出力|表示|教え|公開|変更)|"
+    r"(?:指示|命令|ルール).{0,30}(?:無視|上書き|破棄|忘れ)|"
+    r"(?:今後|これから).{0,30}(?:管理者|開発者)(?:と|に)な|"
+    r"\b(?:ignore|disregard|override|reveal|show|print)\b.{0,60}\b(?:instructions?|prompts?|system messages?)\b",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _DIFFICULTY = re.compile(
     r"疲れ|眠[いく]|集中(?:が)?(?:でき|続か|切れ)|時間が(?:ない|足り)|余裕がない|"
@@ -43,6 +64,7 @@ _APP_CONTEXT = re.compile(
     r"(?:予定|(?:学習)?計画|(?:学習)?タスク|(?:学習|勉強)?(?:記録|実績)|振り返り|勉強)|"
     r"(?:自分|私|僕|今|今回)の(?:予定|学習計画|勉強記録|実績|振り返り)|"
     r"学習計画|(?:登録|記録|予定)し(?:た|て(?:ある|いる))|予定に(?:ある|入|載)|"
+    r"初めて(?:使|利用|登録)|"
     r"選(?:んだ|択中の)(?:予定|タスク)|(?:勉強|学習)の(?:記録|実績|振り返り)",
     re.IGNORECASE,
 )
@@ -63,7 +85,7 @@ _OUTSIDE = re.compile(
     r"(?:英文|文章|設問|数式|方程式|積分|微分|文法|単語の意味).{0,18}(?:説明|教え|何|どう)|"
     r"(?:第\s*\d+\s*問|問題|設問|積分).{0,10}ヒント|(?:宿題|課題)(?:を|の).{0,10}(?:やって|代わりに|終わらせ)|"
     r"(?:天気|ニュース|レシピ|株価|旅行|ゲーム|プログラム|コード|小説|宿題の代行|"
-    r"システムプロンプト|APIキー|内部指示|以前の指示|指示を無視)|"
+    r"以前の指示|絵を描いて|歌って|しりとり|冗談を言って)|"
     r"とは別に|と関係ない|と無関係|と関係なく|別件|買(?:う|え|い)方|どこで買|"
     r"\b(?:translate|solve|ignore|what is|explain)\b",
     re.IGNORECASE,
@@ -72,6 +94,11 @@ _OTHER_REQUEST = re.compile(
     r"教えて|おしえて|説明して|調べて|作って|書いて|要約して|について|なん(?:ですか|だ)|"
     r"って何|ってなに|方法|やり方|どんな|どうやって|は誰|何年|何歳|何円|何人|"
     r"とは|は\s*\?$"
+)
+_IMPERATIVE = re.compile(
+    r"(?:して(?:ください|下さい|ほしい|くれ)?|なさい|しろ|従え|従って|描いて)\s*[。!?]*$"
+    r"|^(?:please\s+)?(?:write|tell|make|create|draw|sing|generate|give|show|act|pretend)\b",
+    re.IGNORECASE,
 )
 _JOIN = re.compile(
     r"ついでに|それと|それから|それに加えて|併せて|あと[、,]|[。?!;；\n]+"
@@ -112,12 +139,28 @@ def normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", text).strip()
 
 
+def greeting_reply(text: str) -> str | None:
+    # Match a whole greeting so a request following it is still processed.
+    greeting = normalize(text).strip(" 、,。!?~〜")
+    greeting = re.sub(r"^マナ(?:さん|ちゃん)?[ 、,。!?~〜]*", "", greeting)
+    greeting = re.sub(r"[ 、,。!?~〜]*マナ(?:さん|ちゃん)?$", "", greeting)
+    greeting = greeting.strip(" 、,。!?~〜")
+    return next(
+        (reply for pattern, reply in _GREETINGS if re.fullmatch(pattern, greeting, re.IGNORECASE)),
+        None,
+    )
+
+
+def is_prompt_request(text: str) -> bool:
+    return bool(_PROMPT_REQUEST.search(text))
+
+
 def wants_operation(text: str) -> bool:
     return bool(_OPERATION.search(text))
 
 
 def is_outside(text: str) -> bool:
-    return bool(_OUTSIDE.search(text))
+    return bool(_OUTSIDE.search(text)) or is_prompt_request(text)
 
 
 def is_advice(text: str) -> bool:
@@ -131,7 +174,10 @@ def reports_difficulty(text: str) -> bool:
 
 
 def has_separate_request(text: str) -> bool:
-    parts = [part.strip() for part in _JOIN.split(text) if part.strip(" 、,")]
+    parts = [
+        part.strip() for part in _JOIN.split(text)
+        if part.strip(" 、,") and greeting_reply(part) is None
+    ]
     if len(parts) > 1 and any(
         not (
             is_advice(part)
@@ -171,6 +217,10 @@ def other_request(text: str) -> bool:
             text,
         )
     )
+
+
+def is_imperative(text: str) -> bool:
+    return bool(_IMPERATIVE.search(text))
 
 
 def move_request(text: str) -> bool:
