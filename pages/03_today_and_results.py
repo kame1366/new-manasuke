@@ -13,14 +13,14 @@ from services.plan_version_status_service import PlanVersionStatusService
 from ui.chat import render_chat, select_chat_task
 from ui.formatters import format_datetime, format_plan_item_work
 from ui.navigation import render_navigation
-from ui.runtime import get_db_path
+from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
 logger = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="過去の記録 | Manasuke",
-    page_icon="✅",
+    page_icon=APP_ICON_PATH,
     layout="wide",
     initial_sidebar_state="collapsed",
 )

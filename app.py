@@ -9,7 +9,7 @@ from domain.time_rules import now_jst
 from ui.chat import render_chat
 from ui.dashboard import render_dashboard
 from ui.navigation import render_navigation
-from ui.runtime import get_db_path
+from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import (
     authenticate,
     is_authenticated,
@@ -20,7 +20,7 @@ from ui.session import (
 
 st.set_page_config(
     page_title="Manasuke",
-    page_icon="📚",
+    page_icon=APP_ICON_PATH,
     layout="wide",
     initial_sidebar_state="collapsed",
 )

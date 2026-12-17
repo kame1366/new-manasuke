@@ -48,12 +48,12 @@ from ui.formatters import (
 )
 from ui.navigation import SETTINGS_TABS, render_navigation
 from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LABELS
-from ui.runtime import get_db_path
+from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
 st.set_page_config(
     page_title="学習設定 | Manasuke",
-    page_icon="⚙️",
+    page_icon=APP_ICON_PATH,
     layout="wide",
     initial_sidebar_state="collapsed",
 )

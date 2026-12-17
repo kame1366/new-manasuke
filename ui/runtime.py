@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+APP_ICON_PATH = Path(__file__).resolve().parents[1] / "static" / "mana-avatar.png"
 DEFAULT_DB_PATH = Path(
     "data/manasuke.db"
 )
