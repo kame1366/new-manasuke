@@ -650,6 +650,39 @@ def _handle_text(
     elif companion.has_adjustment():
         pending_topic = GuideTopic.ADJUSTMENT
 
+    # Read saved reasons before advice routing, while preserving pending actions.
+    if not (
+        is_command
+        or action is not None
+        or correction_request
+        or move
+        or outside
+        or mixed
+        or pending_topic
+        or confirming
+    ) and not re.search(r"作れない|エラー|ボタン|入力方法|登録方法", normalized):
+        from ui.chat_plan_reason import reason_reply
+
+        reason_key = _key(participant_id, "pending_plan_reason")
+        reason_question = st.session_state.pop(reason_key, None)
+        short_reason_reply = normalize(message).rstrip("。!? ")
+        is_reason_clarification = any(short_reason_reply == normalize(t.title) for t in targets.values()) or bool(
+            re.fullmatch(r"今日|明日|明後日|[月火水木金土日]曜日?|(?:\d{4}[-/年])?\d{1,2}[/月]\d{1,2}日?", short_reason_reply))
+        query = f"{reason_question} {message}" if reason_question and is_reason_clarification else scoped_message
+        reason_answer, clarify = reason_reply(
+            message=query,
+            participant_id=participant_id,
+            db_path=db_path,
+            status=plan_status,
+            targets=targets,
+            today=to_jst(now).date(),
+        )
+        if reason_answer is not None:
+            if clarify:
+                st.session_state[reason_key] = query
+            _append_message(participant_id, "assistant", reason_answer)
+            return
+
     # A literal task title in a slash command may itself contain question words.
     explicit_target = is_command and action is not None and any(
         report in {

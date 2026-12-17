@@ -142,3 +142,301 @@ ssl.SSLError: unknown error (_ssl.c:3134)
 2026-10-16 22:07:24,869 INFO plan_created participant_id=test-001 operation_type=INITIAL attempt_id=1 plan_id=1 version_no=1 effective_from=2026-10-16T22:10:00+09:00 horizon_end=2026-10-23T00:00:00+09:00
 2026-10-17 07:51:49,483 INFO plan_generation_started participant_id=test-001 operation_type=REPLAN_NOW
 2026-10-17 07:51:49,695 INFO plan_created participant_id=test-001 operation_type=REPLAN_NOW attempt_id=2 plan_id=2 version_no=2 effective_from=2026-10-17T07:55:00+09:00 horizon_end=2026-10-24T00:00:00+09:00
+2026-12-09 22:26:15,664 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-09 22:26:15,988 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=INITIAL
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 87, in generate
+    result = self._generate_impl(
+        participant_id=(
+    ...<5 lines>...
+        now=now,
+    )
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 174, in _generate_impl
+    return pipeline.generate(
+           ~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 701, in generate
+    ._run_after_goal_decision(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<11 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 1173, in _run_after_goal_decision
+    ._place_minimum_policy_chunks(
+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        source=(
+        ^^^^^^^^
+    ...<33 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2386, in _place_minimum_policy_chunks
+    ._build_one_minimum_chunk(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        target=target,
+        ^^^^^^^^^^^^^^
+    ...<20 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2653, in _build_one_minimum_chunk
+    raise (
+    ...<5 lines>...
+    )
+services.plan_generation_pipeline_service.MinimumPolicyInfeasibleError: no physical work remains for StudyTarget 6
+2026-12-09 22:26:25,745 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-09 22:26:25,904 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=INITIAL
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 87, in generate
+    result = self._generate_impl(
+        participant_id=(
+    ...<5 lines>...
+        now=now,
+    )
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 174, in _generate_impl
+    return pipeline.generate(
+           ~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 701, in generate
+    ._run_after_goal_decision(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<11 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 1173, in _run_after_goal_decision
+    ._place_minimum_policy_chunks(
+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        source=(
+        ^^^^^^^^
+    ...<33 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2386, in _place_minimum_policy_chunks
+    ._build_one_minimum_chunk(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        target=target,
+        ^^^^^^^^^^^^^^
+    ...<20 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2653, in _build_one_minimum_chunk
+    raise (
+    ...<5 lines>...
+    )
+services.plan_generation_pipeline_service.MinimumPolicyInfeasibleError: no physical work remains for StudyTarget 6
+2026-12-09 22:40:38,224 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-09 22:40:38,464 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=INITIAL
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 87, in generate
+    result = self._generate_impl(
+        participant_id=(
+    ...<5 lines>...
+        now=now,
+    )
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 174, in _generate_impl
+    return pipeline.generate(
+           ~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 701, in generate
+    ._run_after_goal_decision(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<11 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 1178, in _run_after_goal_decision
+    ._place_minimum_policy_chunks(
+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        source=(
+        ^^^^^^^^
+    ...<33 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2468, in _place_minimum_policy_chunks
+    ._build_one_minimum_chunk(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        target=target,
+        ^^^^^^^^^^^^^^
+    ...<20 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 2735, in _build_one_minimum_chunk
+    raise (
+    ...<5 lines>...
+    )
+services.plan_generation_pipeline_service.MinimumPolicyInfeasibleError: no physical work remains for StudyTarget 6
+2026-12-09 22:45:13,823 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-09 22:45:19,795 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=INITIAL
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 87, in generate
+    result = self._generate_impl(
+        participant_id=(
+    ...<5 lines>...
+        now=now,
+    )
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 174, in _generate_impl
+    return pipeline.generate(
+           ~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 701, in generate
+    ._run_after_goal_decision(
+     ~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<11 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_pipeline_service.py", line 1357, in _run_after_goal_decision
+    .finalize(
+     ~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<52 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_attempt_service.py", line 430, in finalize
+    raise PlanValidationFailedError(
+        validation.issues
+    )
+planning.attempt_errors.PlanValidationFailedError: generated Plan failed PlanValidator: MATERIAL_ORDER_VIOLATION, MATERIAL_ORDER_VIOLATION, MATERIAL_ORDER_VIOLATION
+2026-12-09 22:46:06,300 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-09 22:46:06,488 INFO plan_created participant_id=naoya-bessho operation_type=INITIAL attempt_id=7 plan_id=3 version_no=1 effective_from=2026-12-09T22:50:00+09:00 horizon_end=2026-12-16T00:00:00+09:00
+2026-12-10 21:26:03,214 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 21:26:10,728 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_TOMORROW attempt_id=8 plan_id=4 version_no=2 effective_from=2026-12-11T00:00:00+09:00 horizon_end=2026-12-18T00:00:00+09:00
+2026-12-10 21:27:41,265 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 21:27:41,391 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_TOMORROW attempt_id=9 plan_id=5 version_no=3 effective_from=2026-12-11T00:00:00+09:00 horizon_end=2026-12-18T00:00:00+09:00
+2026-12-10 21:27:48,964 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 21:27:49,111 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_TOMORROW attempt_id=10 plan_id=6 version_no=4 effective_from=2026-12-11T00:00:00+09:00 horizon_end=2026-12-18T00:00:00+09:00
+2026-12-10 21:28:10,007 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_NOW
+2026-12-10 21:28:10,130 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_NOW attempt_id=11 plan_id=7 version_no=5 effective_from=2026-12-10T21:30:00+09:00 horizon_end=2026-12-17T00:00:00+09:00
+2026-12-10 21:29:42,582 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 21:29:42,712 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_TOMORROW attempt_id=12 plan_id=8 version_no=6 effective_from=2026-12-11T00:00:00+09:00 horizon_end=2026-12-18T00:00:00+09:00
+2026-12-10 22:29:33,471 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_NOW
+2026-12-10 22:29:33,472 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=REPLAN_NOW
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 80, in generate
+    self._study_result_service.assert_replan_ready(
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<2 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/study_result_service.py", line 613, in assert_replan_ready
+    raise (
+    ...<5 lines>...
+    )
+planning.study_result_errors.MaterialUnrecordedBlockError: Material StudyResult is required before replan; plan_item_ids=[179]
+2026-12-10 22:30:09,582 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 22:30:09,583 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 80, in generate
+    self._study_result_service.assert_replan_ready(
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<2 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/study_result_service.py", line 613, in assert_replan_ready
+    raise (
+    ...<5 lines>...
+    )
+planning.study_result_errors.MaterialUnrecordedBlockError: Material StudyResult is required before replan; plan_item_ids=[179]
+2026-12-10 22:30:44,815 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-10 22:30:45,475 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_TOMORROW attempt_id=13 plan_id=9 version_no=7 effective_from=2026-12-11T00:00:00+09:00 horizon_end=2026-12-18T00:00:00+09:00
+2026-12-10 22:40:15,458 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_NOW
+2026-12-10 22:40:16,637 INFO plan_created participant_id=naoya-bessho operation_type=REPLAN_NOW attempt_id=14 plan_id=10 version_no=8 effective_from=2026-12-10T22:45:00+09:00 horizon_end=2026-12-17T00:00:00+09:00
+2026-12-14 22:51:21,299 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+2026-12-14 22:51:21,323 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=REPLAN_TOMORROW
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 80, in generate
+    self._study_result_service.assert_replan_ready(
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<2 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/study_result_service.py", line 613, in assert_replan_ready
+    raise (
+    ...<5 lines>...
+    )
+planning.study_result_errors.MaterialUnrecordedBlockError: Material StudyResult is required before replan; plan_item_ids=[370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422]
+2026-12-15 11:21:19,776 INFO plan_generation_started participant_id=naoya-bessho operation_type=REPLAN_NOW
+2026-12-15 11:21:19,782 ERROR plan_generation_failed participant_id=naoya-bessho operation_type=REPLAN_NOW
+Traceback (most recent call last):
+  File "/home/mataneko/developments/new-manasuke/services/plan_generation_application_service.py", line 80, in generate
+    self._study_result_service.assert_replan_ready(
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        participant_id=(
+        ^^^^^^^^^^^^^^^^
+    ...<2 lines>...
+        now=now,
+        ^^^^^^^^
+    )
+    ^
+  File "/home/mataneko/developments/new-manasuke/services/study_result_service.py", line 613, in assert_replan_ready
+    raise (
+    ...<5 lines>...
+    )
+planning.study_result_errors.MaterialUnrecordedBlockError: Material StudyResult is required before replan; plan_item_ids=[372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422]
+2026-12-17 23:29:12,295 INFO plan_generation_started participant_id=naoya-bessho operation_type=INITIAL
+2026-12-17 23:29:12,444 INFO plan_created participant_id=naoya-bessho operation_type=INITIAL attempt_id=15 plan_id=11 version_no=9 effective_from=2026-12-17T23:30:00+09:00 horizon_end=2026-12-24T00:00:00+09:00
+2026-12-18 08:17:26,477 INFO plan_generation_started operation_type=INITIAL
+2026-12-18 08:17:42,815 INFO plan_created operation_type=INITIAL attempt_id=16 plan_id=12 version_no=10 effective_from=2026-12-18T08:20:00+09:00 horizon_end=2026-12-25T00:00:00+09:00

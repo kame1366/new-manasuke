@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from ai.errors import (
+    AIConfigurationError,
     AIGenerationError,
     AIOutputInvalidError,
+    AIRequestTimeoutError,
     PlanningDataChangedError,
 )
 from planning.attempt_errors import (
@@ -102,6 +104,12 @@ def user_message_for_exception(
             "AIから有効な計画案を取得できませんでした。"
             "もう一度試してください。"
         )
+
+    if isinstance(exc, AIConfigurationError):
+        return "計画生成用AIの設定を確認する必要があります。開発者へ連絡してください。"
+
+    if isinstance(exc, AIRequestTimeoutError):
+        return "AIの応答が時間内に届きませんでした。もう一度試してください。"
 
     if isinstance(
         exc,

@@ -11,7 +11,6 @@ from domain.models import Goal, StudyTarget
 from domain.time_rules import ensure_aware, to_jst
 from planning.work_segment_builder import WorkSegment
 
-
 SCHEDULER_MINIMUM_MINUTES = 10
 TIME_GRID_MINUTES = 5
 
@@ -260,6 +259,7 @@ class WorkChunkBuilder:
             int,
         ],
         not_before: datetime,
+        target_deadlines: Mapping[int, datetime] | None = None,
     ) -> list[WorkChunk]:
         ensure_aware(
             not_before
@@ -405,18 +405,16 @@ class WorkChunkBuilder:
                     )
                 )
 
-                if not relevant_goal_ids:
+                target_deadline = (target_deadlines or {}).get(target.id)
+                if not relevant_goal_ids and target_deadline is None:
                     continue
-
-                deadline = min(
-                    to_jst(
-                        goals_by_id[
-                            goal_id
-                        ].deadline_at
-                    )
-                    for goal_id
-                    in relevant_goal_ids
-                )
+                deadlines = [
+                    to_jst(goals_by_id[goal_id].deadline_at)
+                    for goal_id in relevant_goal_ids
+                ]
+                if target_deadline is not None:
+                    deadlines.append(target_deadline)
+                deadline = min(deadlines)
 
                 if target.kind == StudyTargetKind.MATERIAL:
                     built = (

@@ -13,7 +13,7 @@ import pytest
 from openai import APITimeoutError
 from streamlit.testing.v1 import AppTest
 
-from config import ChatAPISettings, ChatLimits, ConfigurationError, Settings
+from config import ChatAPISettings, ChatLimits, ConfigurationError
 from db.connection import connect, transaction
 from domain.enums import (
     GoalType,
@@ -631,7 +631,7 @@ def test_daily_move_preserves_material_order_and_does_not_go_past_deadline(tmp_p
     ]
     assert tomorrow_items[-1].id == next_item_id
 
-
+@pytest.mark.usefixtures("mock_day_planning")
 def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch):
     db = tmp_path / "onboarding.db"
     run_migrations(db)
@@ -640,14 +640,6 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: clock[0])
     monkeypatch.setattr(chat, "now_jst", lambda: clock[0])
     monkeypatch.setattr(chat, "request_advice", lambda **_: pytest.fail("guide called AI"))
-    # The daily planner initializes its AI client before choosing the local algorithm.
-    monkeypatch.setattr(
-        "services.plan_generation_pipeline_service.get_settings",
-        lambda: Settings("test-key", "test-model", 1, 1),
-    )
-    monkeypatch.setattr(
-        "services.plan_generation_pipeline_service.OpenAI", lambda **_: None
-    )
     app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py").run()
     app.text_input(key="register_login_id").set_value(_USER)
     app.text_input(key="register_password").set_value("trial-user-1234")

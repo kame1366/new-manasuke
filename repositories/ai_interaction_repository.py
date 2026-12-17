@@ -26,7 +26,6 @@ from planning.attempt_errors import (
     AttemptStageError,
 )
 
-
 AI_OPERATION_LEARNING_POLICY = (
     "LEARNING_POLICY_GENERATION"
 )
@@ -63,6 +62,9 @@ class AIInteractionRecord:
 
     status: str
     error_type: str | None
+    request_status: str | None = None
+    provider_id: str | None = None
+    usage_json: str | None = None
 
 
 class AIInteractionRepository:
@@ -189,7 +191,7 @@ class AIInteractionRepository:
         RUNNING監査レコードだけ作る。
         """
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
             attempt = connection.execute(
                 """
@@ -458,7 +460,7 @@ class AIInteractionRepository:
                     model_name,
                     structured_output_json,
                     status,
-                    error_type
+                    error_type, request_status, provider_id, usage_json
                 FROM ai_interactions
                 WHERE participant_id = ?
                   AND id = ?
@@ -502,7 +504,7 @@ class AIInteractionRepository:
                     model_name,
                     structured_output_json,
                     status,
-                    error_type
+                    error_type, request_status, provider_id, usage_json
                 FROM ai_interactions
                 WHERE participant_id = ?
                   AND operation_type = ?
@@ -577,4 +579,7 @@ class AIInteractionRepository:
             error_type=(
                 row["error_type"]
             ),
+            request_status=row["request_status"],
+            provider_id=row["provider_id"],
+            usage_json=row["usage_json"],
         )

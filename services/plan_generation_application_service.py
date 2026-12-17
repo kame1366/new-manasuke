@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Mapping
 
 from domain.enums import (
+    GoalMode,
     PlanOperationType,
 )
 from domain.time_rules import (
     ensure_aware,
+)
+from repositories.goal_repository import GoalRepository
+from repositories.plan_generation_attempt_repository import (
+    PlanGenerationAttemptRepository,
 )
 from services.plan_generation_logging import (
     get_plan_generation_logger,
@@ -15,14 +21,6 @@ from services.plan_generation_logging import (
 from services.study_result_service import (
     StudyResultService,
 )
-
-from typing import Mapping
-
-from domain.enums import GoalMode
-from repositories.plan_generation_attempt_repository import (
-    PlanGenerationAttemptRepository,
-)
-from repositories.goal_repository import GoalRepository
 
 
 class PlanGenerationApplicationService:
@@ -67,8 +65,7 @@ class PlanGenerationApplicationService:
 
         self._logger.info(
             "plan_generation_started "
-            "participant_id=%s operation_type=%s",
-            participant_id,
+            "operation_type=%s",
             operation_type.value,
         )
 
@@ -93,23 +90,18 @@ class PlanGenerationApplicationService:
                 ),
                 now=now,
             )
-        except Exception:
-            self._logger.exception(
-                "plan_generation_failed "
-                "participant_id=%s operation_type=%s",
-                participant_id,
-                operation_type.value,
-            )
+        except Exception as exc:
+            self._logger.error("plan_generation_failed operation_type=%s error_type=%s",
+                operation_type.value, type(exc).__name__)
             raise
 
         if result.succeeded:
             plan = result.plan
             self._logger.info(
                 "plan_created "
-                "participant_id=%s operation_type=%s "
+                "operation_type=%s "
                 "attempt_id=%s plan_id=%s version_no=%s "
                 "effective_from=%s horizon_end=%s",
-                participant_id,
                 operation_type.value,
                 result.attempt_id,
                 plan.id if plan is not None else None,
@@ -124,18 +116,16 @@ class PlanGenerationApplicationService:
         elif result.awaiting_goal_decision:
             self._logger.info(
                 "plan_generation_waiting_for_goal_decision "
-                "participant_id=%s operation_type=%s "
+                "operation_type=%s "
                 "attempt_id=%s",
-                participant_id,
                 operation_type.value,
                 result.attempt_id,
             )
         else:
             self._logger.warning(
                 "plan_generation_finished_without_plan "
-                "participant_id=%s operation_type=%s "
+                "operation_type=%s "
                 "attempt_id=%s stage=%s",
-                participant_id,
                 operation_type.value,
                 result.attempt_id,
                 result.stage.value,
@@ -233,11 +223,16 @@ class PlanGenerationApplicationService:
                 goal_modes=goal_modes,
                 now=now,
             )
-        except Exception:
-            self._logger.exception(
-                "plan_generation_resume_failed "
-                "participant_id=%s attempt_id=%s",
-                participant_id,
-                attempt_id,
-            )
+        except Exception as exc:
+            self._logger.error("plan_generation_resume_failed attempt_id=%s error_type=%s",
+                attempt_id, type(exc).__name__)
             raise
+
+    def resume_scheduling(self, *, participant_id: str, attempt_id: int, now: datetime):
+        from services.plan_generation_pipeline_service import (
+            PlanGenerationPipelineService,
+        )
+
+        return PlanGenerationPipelineService(db_path=self._db_path).resume_scheduling(
+            participant_id=participant_id, attempt_id=attempt_id, now=now
+        )

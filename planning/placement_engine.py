@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Set, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from domain.errors import DomainValidationError
 from domain.time_rules import (
-    JST,
     ceil_to_5_minutes,
     ensure_aware,
     to_jst,
@@ -28,6 +27,9 @@ class ScheduledChunk:
 
     start_at: datetime
     end_at: datetime
+    reason: str | None = None
+    work_description: str | None = None
+    review_minutes: int = 0
 
     def __post_init__(self) -> None:
         ensure_aware(
@@ -226,8 +228,8 @@ class PlacementEngine:
             )
 
             if (
-                local_start.date()
-                != local_end.date()
+                local_start.date() != local_end.date()
+                and not (local_end.date() == local_start.date() + timedelta(days=1) and local_end.time() == time.min)
             ):
                 continue
 

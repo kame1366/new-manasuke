@@ -54,6 +54,8 @@ class CarryForwardPlanItem:
 
     range_start: int | None
     range_end: int | None
+    work_description: str | None = None
+    review_minutes: int = 0
 
     def __post_init__(self) -> None:
         ensure_aware(
@@ -103,6 +105,8 @@ class CarryForwardPlanItem:
             range_end=(
                 self.range_end
             ),
+            work_description=self.work_description,
+            review_minutes=self.review_minutes,
             is_cancelled=False,
             cancelled_at=None,
             carried_from_plan_item_id=(
@@ -202,6 +206,11 @@ class ReplanRules:
             if item.is_cancelled:
                 continue
 
+            # Clockless user edits are handled by the daily replan guard.
+            # Recorded or past daily work cannot become a fixed clock slot.
+            if item.start_at is None or item.end_at is None:
+                continue
+
             # すでに開始済みなら未来予定ではない。
             if now >= item.start_at:
                 continue
@@ -284,6 +293,8 @@ class ReplanRules:
                     range_end=(
                         item.range_end
                     ),
+                    work_description=item.work_description,
+                    review_minutes=item.review_minutes,
                 )
             )
 

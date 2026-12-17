@@ -246,6 +246,7 @@ class PlanGenerationAttemptService:
         ]
         | None = None,
         now: datetime,
+        expected_snapshot: str | None = None,
     ) -> Plan:
         ensure_aware(
             effective_from
@@ -291,118 +292,13 @@ class PlanGenerationAttemptService:
             )
         )
 
-        proposed_plan = Plan(
-            id=1,
-            participant_id=(
-                participant_id
-            ),
-            version_no=1,
-            created_at=now,
-            effective_from=(
-                effective_from
-            ),
-            horizon_end=(
-                horizon_end
-            ),
-            source_planning_data_version=(
-                attempt
-                .source_planning_data_version
-            ),
-        )
-
-        proposed_items: list[
-            PlanItem
-        ] = []
-
-        temporary_id = 1
-
-        # carry-forward USER_MODIFIEDを
-        # validatorへ含める。
-        for carried in carried_items:
-            proposed_items.append(
-                carried.to_plan_item(
-                    plan_id=1,
-                    temporary_id=(
-                        temporary_id
-                    ),
-                )
-            )
-
-            temporary_id += 1
-
-        for placement in sorted(
-            scheduled_chunks,
-            key=lambda item: (
-                item.start_at,
-                item.end_at,
-                item.chunk.chunk_id,
-            ),
-        ):
-            proposed_items.append(
-                PlanItem(
-                    id=temporary_id,
-                    plan_id=1,
-                    study_target_id=(
-                        placement
-                        .chunk
-                        .study_target_id
-                    ),
-                    start_at=(
-                        placement.start_at
-                    ),
-                    end_at=(
-                        placement.end_at
-                    ),
-                    origin=(
-                        PlanItemOrigin
-                        .SYSTEM_GENERATED
-                    ),
-                    planned_minutes=(
-                        placement
-                        .chunk
-                        .scheduled_duration_minutes
-                    ),
-                    range_start=(
-                        placement
-                        .chunk
-                        .range_start
-                    ),
-                    range_end=(
-                        placement
-                        .chunk
-                        .range_end
-                    ),
-                )
-            )
-
-            temporary_id += 1
-
-        validation = (
-            self._validator.validate(
-                plan=proposed_plan,
-                plan_items=(
-                    proposed_items
-                ),
-                study_targets=(
-                    study_targets
-                ),
-                goals=goals,
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                weekly_available_times=(
-                    weekly_available_times
-                ),
-                extra_available_times=(
-                    extra_available_times
-                ),
-                busy_events=(
-                    busy_events
-                ),
-                theme_completed_minutes_by_target=(
-                    theme_completed_minutes_by_target
-                ),
-            )
+        validation = self.validate_schedule(
+            participant_id=participant_id, source_version=attempt.source_planning_data_version,
+            effective_from=effective_from, scheduled_chunks=scheduled_chunks,
+            study_targets=study_targets, goals=goals, strict_goal_ids=strict_goal_ids,
+            weekly_available_times=weekly_available_times, extra_available_times=extra_available_times,
+            busy_events=busy_events, carried_items=carried_items,
+            theme_completed_minutes_by_target=theme_completed_minutes_by_target, now=now,
         )
 
         if not validation.is_valid:
@@ -446,6 +342,7 @@ class PlanGenerationAttemptService:
                         carried_items
                     ),
                     now=now,
+                    expected_snapshot=expected_snapshot,
                 )
             )
 
@@ -461,6 +358,89 @@ class PlanGenerationAttemptService:
             )
 
             raise
+
+    def validate_schedule(
+        self,
+        *,
+        participant_id,
+        source_version,
+        effective_from,
+        scheduled_chunks,
+        study_targets,
+        goals,
+        strict_goal_ids,
+        weekly_available_times,
+        extra_available_times,
+        busy_events,
+        carried_items,
+        theme_completed_minutes_by_target,
+        now,
+    ):
+        horizon_end = self._horizon_end(effective_from)
+        proposed_plan = Plan(
+            id=1,
+            participant_id=(participant_id),
+            version_no=1,
+            created_at=now,
+            effective_from=(effective_from),
+            horizon_end=(horizon_end),
+            source_planning_data_version=(source_version),
+        )
+
+        proposed_items: list[PlanItem] = []
+
+        temporary_id = 1
+
+        # carry-forward USER_MODIFIEDを
+        # validatorへ含める。
+        for carried in carried_items:
+            proposed_items.append(
+                carried.to_plan_item(
+                    plan_id=1,
+                    temporary_id=(temporary_id),
+                )
+            )
+
+            temporary_id += 1
+
+        for placement in sorted(
+            scheduled_chunks,
+            key=lambda item: (
+                item.start_at,
+                item.end_at,
+                item.chunk.chunk_id,
+            ),
+        ):
+            proposed_items.append(
+                PlanItem(
+                    id=temporary_id,
+                    plan_id=1,
+                    study_target_id=(placement.chunk.study_target_id),
+                    start_at=(placement.start_at),
+                    end_at=(placement.end_at),
+                    origin=(PlanItemOrigin.SYSTEM_GENERATED),
+                    planned_minutes=(placement.chunk.scheduled_duration_minutes),
+                    review_minutes=placement.review_minutes,
+                    range_start=(placement.chunk.range_start),
+                    range_end=(placement.chunk.range_end),
+                )
+            )
+
+            temporary_id += 1
+
+        validation = self._validator.validate(
+            plan=proposed_plan,
+            plan_items=(proposed_items),
+            study_targets=(study_targets),
+            goals=goals,
+            strict_goal_ids=(strict_goal_ids),
+            weekly_available_times=(weekly_available_times),
+            extra_available_times=(extra_available_times),
+            busy_events=(busy_events),
+            theme_completed_minutes_by_target=(theme_completed_minutes_by_target),
+        )
+
+        return validation
 
     def fail(
         self,

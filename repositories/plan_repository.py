@@ -36,6 +36,11 @@ from planning.replan_rules import (
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
 )
+from repositories.plan_generation_snapshot import (
+    assert_plan_snapshot,
+    item_signature,
+    save_item_reason,
+)
 
 
 class PlanRepository:
@@ -74,6 +79,11 @@ class PlanRepository:
                     AttemptStatus.IN_PROGRESS.value,
                 ),
             )
+            if stopped.rowcount:
+                connection.execute("""UPDATE ai_interactions SET status='FAILED', error_type='PlanCleared'
+                    WHERE participant_id=? AND status='RUNNING' AND attempt_id IN (
+                        SELECT id FROM plan_generation_attempts WHERE participant_id=? AND status='ABANDONED' AND error_type='PlanCleared')""",
+                    (participant_id, participant_id))
             return cleared.rowcount > 0 or stopped.rowcount > 0
 
     def save_generated_plan_atomic(
@@ -92,10 +102,12 @@ class PlanRepository:
         time_mode: PlanningTimeMode = PlanningTimeMode.DETAILED,
         daily_target_minutes: int | None = None,
         now: datetime,
+        expected_snapshot: str | None = None,
     ) -> Plan:
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
             attempt = (
                 PlanGenerationAttemptRepository
                 .assert_in_progress_in_transaction(
@@ -243,6 +255,8 @@ class PlanRepository:
                         planned_minutes,
                         range_start,
                         range_end,
+                        work_description,
+                        review_minutes,
                         created_at
                     )
                     VALUES (
@@ -250,7 +264,7 @@ class PlanRepository:
                         0,
                         NULL,
                         ?,
-                        ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -274,6 +288,8 @@ class PlanRepository:
                         carried.planned_minutes,
                         carried.range_start,
                         carried.range_end,
+                        carried.work_description,
+                        carried.review_minutes,
                         to_db_utc(
                             now
                         ),
@@ -317,7 +333,7 @@ class PlanRepository:
                         "StudyTarget outside participant"
                     )
 
-                connection.execute(
+                item_cursor = connection.execute(
                     """
                     INSERT INTO plan_items (
                         plan_id,
@@ -331,6 +347,8 @@ class PlanRepository:
                         planned_minutes,
                         range_start,
                         range_end,
+                        work_description,
+                        review_minutes,
                         created_at
                     )
                     VALUES (
@@ -338,7 +356,7 @@ class PlanRepository:
                         0,
                         NULL,
                         NULL,
-                        ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -374,11 +392,15 @@ class PlanRepository:
                             .chunk
                             .range_end
                         ),
+                        placement.work_description,
+                        placement.review_minutes,
                         to_db_utc(
                             now
                         ),
                     ),
                 )
+
+                save_item_reason(connection, item_cursor.lastrowid, placement.reason)
 
             cursor = connection.execute(
                 """
@@ -457,6 +479,7 @@ class PlanRepository:
         time_mode: PlanningTimeMode,
         daily_target_minutes: int | None,
         now: datetime,
+        expected_snapshot: str | None = None,
     ) -> Plan:
         if time_mode == PlanningTimeMode.DETAILED:
             raise DomainValidationError("daily plan requires a daily time mode")
@@ -467,7 +490,8 @@ class PlanRepository:
         ):
             raise DomainValidationError("invalid daily target")
 
-        with transaction(self._db_path) as connection:
+        with transaction(self._db_path, immediate=True) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
             attempt = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
                 connection,
                 participant_id=participant_id,
@@ -542,16 +566,16 @@ class PlanRepository:
                     raise DomainValidationError(
                         "daily task references a target outside participant"
                     )
-                connection.execute(
+                item_cursor = connection.execute(
                     """
                     INSERT INTO plan_items (
                         plan_id, study_target_id, start_at, end_at,
                         study_date, sequence_in_day, work_description,
                         origin, is_cancelled, cancelled_at,
                         carried_from_plan_item_id, planned_minutes,
-                        range_start, range_end, created_at
+                        range_start, range_end, review_minutes, created_at
                     )
-                    VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?)
+                    VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, ?)
                     """,
                     (
                         plan_id,
@@ -563,9 +587,12 @@ class PlanRepository:
                         task.planned_minutes,
                         task.range_start,
                         task.range_end,
+                        task.review_minutes,
                         to_db_utc(now),
                     ),
                 )
+
+                save_item_reason(connection, item_cursor.lastrowid, task.reason)
 
             cursor = connection.execute(
                 """
@@ -716,6 +743,7 @@ class PlanRepository:
                     pi.study_date,
                     pi.sequence_in_day,
                     pi.work_description,
+                    pi.review_minutes,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -809,6 +837,7 @@ class PlanRepository:
                         else None
                     ),
                     work_description=row["work_description"],
+                    review_minutes=row["review_minutes"],
                     is_cancelled=bool(
                         row[
                             "is_cancelled"
@@ -846,5 +875,22 @@ class PlanRepository:
                 for row in rows
             ]
 
+        finally:
+            connection.close()
+
+    def list_item_reasons(self, *, participant_id: str, plan_id: int) -> dict[int, str]:
+        connection = connect(self._db_path)
+        try:
+            rows = connection.execute("""
+                SELECT pi.*, r.reason, r.item_signature
+                FROM plan_items pi JOIN plans p ON p.id = pi.plan_id
+                JOIN plan_item_reasons r ON r.plan_item_id = pi.id
+                JOIN plan_generation_attempts a ON a.resulting_plan_id = p.id
+                WHERE p.id = ? AND p.participant_id = ? AND a.participant_id = ?
+                  AND a.status = 'SUCCEEDED' AND pi.is_cancelled = 0
+                  AND p.cleared_at IS NULL AND pi.origin = 'SYSTEM_GENERATED'
+                """, (plan_id, participant_id, participant_id))
+            return {int(row["id"]): row["reason"] for row in rows
+                    if item_signature(row) == row["item_signature"]}
         finally:
             connection.close()

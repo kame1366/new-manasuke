@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -10,20 +12,25 @@ from pathlib import Path
 
 from openai import OpenAI
 
+from ai.day_planning_models import DayPlanningOutput
 from ai.errors import (
+    AIConfigurationError,
     AIGenerationError,
     AIOutputInvalidError,
+    AIPlacementInvalidError,
+    AIRequestTimeoutError,
     PlanningDataChangedError,
 )
-from ai.planning_generator import PlanningGenerator
+from ai.planning_generator import DAY_PLANNING_PROMPT_VERSION, PlanningGenerator
 from ai.planning_models import (
+    PlanningAllocation,
     PlanningOutput,
 )
 from ai.planning_output_validator import (
     PlanningOutputValidator,
 )
-from config import get_settings
-from db.connection import transaction
+from config import ConfigurationError, get_settings
+from db.connection import connect, transaction
 from domain.enums import (
     AttemptStage,
     AttemptStatus,
@@ -48,7 +55,16 @@ from domain.models import (
 from domain.time_rules import (
     JST,
     ensure_aware,
+    from_db_utc,
+    to_db_utc,
     to_jst,
+)
+from planning.ai_day_allocation import (
+    allocate_daily,
+    build_payload,
+    daily_candidates,
+    detailed_candidates,
+    place_detailed,
 )
 from planning.attempt_errors import (
     AttemptNotActiveError,
@@ -56,11 +72,9 @@ from planning.attempt_errors import (
     DeadlineSelectionInfeasibleError,
     PlanValidationFailedError,
 )
-from planning.daily_plan_allocator import allocate_daily_work
 from planning.feasibility_analyzer import (
     DeadlineFeasibilityAnalyzer,
     FeasibilityResult,
-    GoalFeasibilityResult,
 )
 from planning.free_slot_builder import (
     FreeSlot,
@@ -72,14 +86,9 @@ from planning.greedy_scheduler import (
 )
 from planning.optional_allocation import (
     OptionalAllocationContextBuilder,
-    PlanningAIContext,
 )
 from planning.optional_work_chunk_builder import (
     OptionalWorkChunkBuilder,
-)
-from planning.placement_engine import (
-    PlacementEngine,
-    ScheduledChunk,
 )
 from planning.replan_rules import (
     CarryForwardPlanItem,
@@ -114,6 +123,7 @@ from repositories.plan_generation_attempt_repository import (
 from repositories.plan_generation_checkpoint_repository import (
     PlanGenerationCheckpointRepository,
 )
+from repositories.plan_generation_snapshot import assert_plan_snapshot, plan_snapshot
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import (
     StudyResultRepository,
@@ -257,6 +267,8 @@ class _SourceData:
 )
 class _PreparedContext:
     source: _SourceData
+    snapshot: str
+    reference_time: datetime
 
     effective_from: datetime
     horizon_end: datetime
@@ -298,14 +310,14 @@ class PlanGenerationPipelineService:
     5. WorkSegment
     6. baseline feasibility
     7. STRICT/BEST_EFFORT decision
-    8. mandatory WorkChunk
-    9. mandatory placement
-    10. optional allocation context
-    11. AI②
-    12. optional WorkChunk
-    13. Scheduler
-    14. PlanValidator
-    15. atomic final save
+    8. mandatory WorkChunk preflight
+    9. optional work candidates
+    10. AI allocation by day, amount and order
+    11. placement on the selected days
+    12. PlanValidator and atomic final save
+
+    Daily modes use registered work candidates and daily domain validation
+    without a projected calendar feasibility snapshot.
     """
 
     def __init__(
@@ -444,10 +456,6 @@ class PlanGenerationPipelineService:
             WorkChunkBuilder()
         )
 
-        self._placement_engine = (
-            PlacementEngine()
-        )
-
         self._scheduler = (
             GreedyScheduler()
         )
@@ -464,58 +472,203 @@ class PlanGenerationPipelineService:
         # AI②
         # ==========================================
 
-        self._planning_output_validator = (
-            planning_output_validator
-            or PlanningOutputValidator()
+        self._planning_generator = planning_generator
+
+    def _day_generator(self) -> PlanningGenerator:
+        if self._planning_generator is None:
+            try:
+                settings = get_settings()
+                client = OpenAI(
+                    api_key=settings.openai_api_key,
+                    max_retries=0,
+                    timeout=settings.openai_timeout_seconds,
+                )
+                self._planning_generator = PlanningGenerator(
+                    client=client, model_name=settings.openai_model
+                )
+            except ConfigurationError:
+                raise AIConfigurationError(
+                    "Planning API configuration is invalid"
+                ) from None
+        return self._planning_generator
+
+    def _generate_day_output(
+        self, *, participant_id, attempt_id, prepared, candidates, validator, now
+    ):
+        mode = prepared.source.time_mode
+        days = tuple(
+            to_jst(prepared.effective_from).date() + timedelta(days=i) for i in range(7)
         )
+        payload = build_payload(
+            candidates=candidates,
+            targets=prepared.source.study_targets,
+            policies=prepared.source.learning_policies,
+            goals=prepared.source.goals,
+            days=days,
+            mode=mode,
+            daily_target=prepared.source.daily_target_minutes
+            if mode == PlanningTimeMode.DAILY_TARGET
+            else None,
+            slots=prepared.free_slots,
+            completed=prepared.source.theme_completed_minutes_by_target,
+        )
+        payload_hash = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
 
-        if planning_generator is None:
-            settings = (
-                get_settings()
+        def checkpoint_json(output):
+            return json.dumps(
+                {
+                    "output": output.model_dump(mode="json"),
+                    "snapshot": prepared.snapshot,
+                    "payload_hash": payload_hash,
+                    "reference_at": to_db_utc(prepared.reference_time),
+                },
+                ensure_ascii=False,
             )
 
-            client = OpenAI(
-                api_key=(
-                    settings
-                    .openai_api_key
-                ),
-                max_retries=(
-                    settings
-                    .openai_max_retries
-                ),
-                timeout=(
-                    settings
-                    .openai_timeout_seconds
-                ),
+        current_attempt = self._attempt_repository.get_by_id(participant_id, attempt_id)
+        if current_attempt and current_attempt.stage == AttemptStage.SCHEDULING:
+            checkpoint = self._load_day_checkpoint(participant_id, attempt_id)
+            if (
+                checkpoint["snapshot"] != prepared.snapshot
+                or checkpoint["payload_hash"] != payload_hash
+            ):
+                raise PlanningDataChangedError(
+                    "Planning context changed before resuming allocation"
+                )
+            return validator(
+                DayPlanningOutput.model_validate(checkpoint["output"]), days
             )
 
-            planning_generator = (
-                PlanningGenerator(
-                    client=client,
-                    model_name=(
-                        settings
-                        .openai_model
+        if not candidates or (
+            mode == PlanningTimeMode.DETAILED and not prepared.free_slots
+        ):
+            with transaction(self._db_path, immediate=True) as connection:
+                current = (
+                    PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                        connection,
+                        participant_id=participant_id,
+                        attempt_id=attempt_id,
+                        expected_stage=AttemptStage.AI_PLANNING,
+                    )
+                )
+                PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                    connection, participant_id=participant_id, attempt=current
+                )
+                assert_plan_snapshot(connection, participant_id, prepared.snapshot)
+                connection.execute(
+                    """INSERT INTO ai_interactions
+                    (participant_id, attempt_id, operation_type, created_at, prompt_version, model_name, status, request_status, error_type, structured_output_json)
+                    VALUES (?, ?, 'PLANNING_GENERATION', ?, ?, '', 'SKIPPED', 'SKIPPED', 'NO_ALLOCATABLE_WORK', ?)""",
+                    (
+                        participant_id,
+                        attempt_id,
+                        to_db_utc(now),
+                        DAY_PLANNING_PROMPT_VERSION,
+                        checkpoint_json(DayPlanningOutput(allocations=[])),
                     ),
                 )
+                PlanGenerationAttemptRepository.advance_stage_in_transaction(
+                    connection,
+                    participant_id=participant_id,
+                    attempt_id=attempt_id,
+                    next_stage=AttemptStage.SCHEDULING,
+                    now=now,
+                )
+            return validator(DayPlanningOutput(allocations=[]), days)
+        try:
+            generator = self._day_generator()
+        except AIGenerationError:
+            with transaction(self._db_path) as connection:
+                connection.execute(
+                    """INSERT INTO ai_interactions
+                    (participant_id, attempt_id, operation_type, created_at, prompt_version, model_name, status, request_status, error_type)
+                    VALUES (?, ?, 'PLANNING_GENERATION', ?, ?, '', 'FAILED', 'CONFIG_ERROR', 'AI_CONFIGURATION')""",
+                    (
+                        participant_id,
+                        attempt_id,
+                        to_db_utc(now),
+                        DAY_PLANNING_PROMPT_VERSION,
+                    ),
+                )
+            raise
+        feedback = None
+        for index in range(2):
+            with transaction(self._db_path) as connection:
+                current = (
+                    PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                        connection,
+                        participant_id=participant_id,
+                        attempt_id=attempt_id,
+                        expected_stage=AttemptStage.AI_PLANNING,
+                    )
+                )
+                PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                    connection, participant_id=participant_id, attempt=current
+                )
+                assert_plan_snapshot(connection, participant_id, prepared.snapshot)
+            interaction_id = self._ai_interaction_repository.start_for_attempt(
+                participant_id=participant_id,
+                attempt_id=attempt_id,
+                prompt_version=DAY_PLANNING_PROMPT_VERSION,
+                model_name=generator.model_name,
+                now=now,
             )
-
-        self._planning_generator = (
-            planning_generator
-        )
-
-        self._planning_ai_service = (
-            planning_ai_service
-            or PlanningAIService(
-                generator=(
-                    self
-                    ._planning_generator
-                ),
-                validator=(
-                    self
-                    ._planning_output_validator
-                ),
-            )
-        )
+            try:
+                output = generator.generate_days(payload, correction_feedback=feedback)
+                with transaction(self._db_path) as connection:
+                    current = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                        connection,
+                        participant_id=participant_id,
+                        attempt_id=attempt_id,
+                        expected_stage=AttemptStage.AI_PLANNING,
+                    )
+                    PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                        connection, participant_id=participant_id, attempt=current
+                    )
+                    assert_plan_snapshot(connection, participant_id, prepared.snapshot)
+                result = validator(output, days)
+                self._checkpoint_repository.record_planning_ai_success(
+                    participant_id=participant_id,
+                    attempt_id=attempt_id,
+                    interaction_id=interaction_id,
+                    structured_output_json=checkpoint_json(output),
+                    now=now,
+                )
+                return result
+            except AIOutputInvalidError as exc:
+                self._safe_fail_ai_interaction(
+                    participant_id=participant_id,
+                    interaction_id=interaction_id,
+                    error_type=self._error_type(exc),
+                )
+                if index == 1:
+                    raise
+                feedback = str(exc)
+            except Exception as exc:
+                self._safe_fail_ai_interaction(
+                    participant_id=participant_id,
+                    interaction_id=interaction_id,
+                    error_type=self._error_type(exc),
+                )
+                raise
+            finally:
+                metadata = getattr(generator, "last_request_metadata", {})
+                with transaction(self._db_path) as connection:
+                    connection.execute(
+                        """UPDATE ai_interactions SET request_status=?, provider_id=?, usage_json=?
+                        WHERE id=? AND participant_id=? AND attempt_id=?""",
+                        (
+                            metadata.get("request_status"),
+                            metadata.get("provider_id"),
+                            metadata.get("usage_json"),
+                            interaction_id,
+                            participant_id,
+                            attempt_id,
+                        ),
+                    )
+        raise AIOutputInvalidError("No valid allocation")
 
     # =====================================================
     # Public API
@@ -551,6 +704,10 @@ class PlanGenerationPipelineService:
                 "participant_id "
                 "must not be empty"
             )
+
+        active = self._attempt_repository.get_current_in_progress(participant_id)
+        if active is not None and active.stage == AttemptStage.SCHEDULING and active.operation_type == operation_type and now - active.updated_at < self._stale_after:
+            return self.resume_scheduling(participant_id=participant_id, attempt_id=active.id, now=now)
 
         # ------------------------------------------
         # replan前のMaterial UNRECORDED block
@@ -712,6 +869,9 @@ class PlanGenerationPipelineService:
             )
 
         except Exception as exc:
+            latest = self._attempt_repository.get_by_id(participant_id, attempt.id)
+            if latest is not None and latest.status == AttemptStatus.SUCCEEDED:
+                return self._completed_result(latest)
             self._safe_fail_attempt(
                 participant_id=(
                     participant_id
@@ -944,12 +1104,13 @@ class PlanGenerationPipelineService:
                 )
             )
 
-        except (
-            DeadlineSelectionInfeasibleError
-        ):
+        except (DeadlineSelectionInfeasibleError, AttemptStageError, AttemptNotActiveError):
             raise
 
         except Exception as exc:
+            latest = self._attempt_repository.get_by_id(participant_id, attempt.id)
+            if latest is not None and latest.status == AttemptStatus.SUCCEEDED:
+                return self._completed_result(latest)
             self._safe_fail_attempt(
                 participant_id=(
                     participant_id
@@ -966,6 +1127,130 @@ class PlanGenerationPipelineService:
             )
 
             raise
+
+    def _load_day_checkpoint(self, participant_id: str, attempt_id: int) -> dict:
+        connection = connect(self._db_path)
+        try:
+            row = connection.execute(
+                """SELECT structured_output_json FROM ai_interactions
+                WHERE participant_id=? AND attempt_id=? AND prompt_version=?
+                AND status IN ('SUCCEEDED','SKIPPED') ORDER BY id DESC LIMIT 1""",
+                (participant_id, attempt_id, DAY_PLANNING_PROMPT_VERSION),
+            ).fetchone()
+            if row is None:
+                raise AIOutputInvalidError("No resumable allocation checkpoint")
+            return json.loads(row["structured_output_json"])
+        finally:
+            connection.close()
+
+    def resume_scheduling(self, *, participant_id: str, attempt_id: int, now: datetime):
+        attempt = self._attempt_repository.get_by_id(participant_id, attempt_id)
+        if attempt is None:
+            raise AttemptNotActiveError("Attempt not found")
+        if attempt.status == AttemptStatus.SUCCEEDED:
+            return self._completed_result(attempt)
+        if (
+            attempt.stage != AttemptStage.SCHEDULING
+            or attempt.status != AttemptStatus.IN_PROGRESS
+        ):
+            raise AttemptStageError("Attempt is not resumable")
+        try:
+            checkpoint = self._load_day_checkpoint(participant_id, attempt_id)
+            if (
+                ParticipantRepository(self._db_path).get_planning_data_version(
+                    participant_id
+                )
+                != attempt.source_planning_data_version
+            ):
+                raise PlanningDataChangedError(
+                    "Study settings changed since allocation"
+                )
+            effective = self._replan_rules.effective_from(
+                operation_type=attempt.operation_type, now=attempt.started_at
+            )
+            prepared = self._prepare_context(
+                participant_id=participant_id,
+                operation_type=attempt.operation_type,
+                effective_from=effective,
+                reference_time=from_db_utc(checkpoint["reference_at"]),
+            )
+            if (
+                prepared.snapshot != checkpoint["snapshot"]
+                or now >= prepared.horizon_end
+                or now - attempt.updated_at >= self._stale_after
+            ):
+                raise PlanningDataChangedError(
+                    "Planning context changed since allocation"
+                )
+            if prepared.source.time_mode != PlanningTimeMode.DETAILED:
+                return self._generate_daily_plan(
+                    participant_id=participant_id,
+                    attempt=attempt,
+                    prepared=prepared,
+                    strict_goal_ids={g.id for g in prepared.source.goals},
+                    now=now,
+                )
+            connection = connect(self._db_path)
+            try:
+                decisions = connection.execute(
+                    "SELECT goal_id, mode FROM plan_goal_decisions WHERE attempt_id=?",
+                    (attempt_id,),
+                ).fetchall()
+            finally:
+                connection.close()
+            strict = {
+                int(row["goal_id"])
+                for row in decisions
+                if row["mode"] == GoalMode.STRICT.value
+            }
+            best_effort = {
+                int(row["goal_id"])
+                for row in decisions
+                if row["mode"] == GoalMode.BEST_EFFORT.value
+            }
+            if strict | best_effort != {g.id for g in prepared.source.goals}:
+                raise AIOutputInvalidError("Missing saved goal decisions")
+            feasibility = self._analyze_feasibility(
+                prepared=prepared, strict_goal_ids=strict
+            )
+            return self._run_after_goal_decision(
+                participant_id=participant_id,
+                attempt=attempt,
+                prepared=prepared,
+                strict_goal_ids=strict,
+                best_effort_goal_ids=best_effort,
+                final_feasibility=feasibility,
+                now=now,
+            )
+        except Exception as exc:
+            # Another rerun may have finished the same checkpoint concurrently.
+            latest = self._attempt_repository.get_by_id(participant_id, attempt_id)
+            if latest is not None and latest.status == AttemptStatus.SUCCEEDED:
+                return self._completed_result(latest)
+            self._safe_fail_attempt(
+                participant_id=participant_id,
+                attempt_id=attempt_id,
+                error_type=self._error_type(exc),
+                now=now,
+            )
+            raise
+
+    def _completed_result(self, attempt: PlanGenerationAttempt):
+        plan = next(
+            (
+                p
+                for p in self._plan_repository.list_by_participant(
+                    attempt.participant_id
+                )
+                if p.id == attempt.resulting_plan_id
+            ),
+            None,
+        )
+        if plan is None:
+            raise AttemptNotActiveError("Completed plan not found")
+        return PlanGenerationPipelineResult(
+            attempt_id=attempt.id, stage=AttemptStage.SCHEDULING, plan=plan
+        )
 
     # =====================================================
     # Main pipeline after Goal decision
@@ -1030,35 +1315,62 @@ class PlanGenerationPipelineService:
         # STRICT deadline mandatory work
         # ------------------------------------------
 
-        mandatory_chunks = (
-            self
-            ._work_chunk_builder
-            .build_mandatory_deadline_chunks(
-                study_targets=(
-                    prepared
-                    .source
-                    .study_targets
-                ),
-                goals=(
-                    prepared
-                    .source
-                    .goals
-                ),
-                work_segments=(
-                    prepared
-                    .work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                preferred_chunk_minutes_by_target=(
-                    preferred_chunk_minutes
-                ),
-                not_before=(
-                    prepared
-                    .effective_from
-                ),
+        # The current learning-settings screen also stores a material deadline
+        # directly on the StudyTarget, independently of legacy Goal records.
+        target_deadlines = {
+            target.id: datetime.combine(
+                target.deadline_date + timedelta(days=1), time.min, JST
             )
+            for target in prepared.source.study_targets
+            if target.kind == StudyTargetKind.MATERIAL
+            and target.deadline_date is not None
+            and not any(g.study_target_id == target.id and g.id in best_effort_goal_ids for g in prepared.source.goals)
+            and to_jst(prepared.effective_from).date()
+            <= target.deadline_date
+            < to_jst(prepared.horizon_end).date()
+        }
+        mandatory_segments = list(prepared.work_segments)
+        for target in prepared.source.study_targets:
+            if target.id not in target_deadlines:
+                continue
+            existing = [
+                segment
+                for segment in mandatory_segments
+                if segment.study_target_id == target.id
+            ]
+            covered = {
+                position
+                for segment in existing
+                for position in range(segment.range_start, segment.range_end + 1)
+            }
+            for segment in self._work_segment_builder.build(
+                study_targets=[target], goals=[]
+            ):
+                # Existing goal segments form a prefix of the ordered material path.
+                remaining = [
+                    position
+                    for position in range(segment.range_start, segment.range_end + 1)
+                    if position not in covered
+                ]
+                if remaining:
+                    mandatory_segments.append(
+                        replace(
+                            segment,
+                            range_start=remaining[0],
+                            range_end=remaining[-1],
+                            estimated_minutes=len(remaining)
+                            * target.estimated_minutes_per_unit,
+                        )
+                    )
+
+        mandatory_chunks = self._work_chunk_builder.build_mandatory_deadline_chunks(
+            study_targets=(prepared.source.study_targets),
+            goals=(prepared.source.goals),
+            work_segments=(mandatory_segments),
+            target_deadlines=target_deadlines,
+            strict_goal_ids=(strict_goal_ids),
+            preferred_chunk_minutes_by_target=(preferred_chunk_minutes),
+            not_before=(prepared.effective_from),
         )
 
         policy_chunks = (
@@ -1120,6 +1432,7 @@ class PlanGenerationPipelineService:
         mandatory_chunks = (
             self
             ._apply_reserved_precedence(
+                study_targets=prepared.source.study_targets,
                 chunks=(
                     mandatory_chunks
                 ),
@@ -1175,6 +1488,10 @@ class PlanGenerationPipelineService:
             raise SchedulingFailedError(
                 diagnostic
             )
+
+        if any(item.study_target_id in target_deadlines and item.end_at > target_deadlines[item.study_target_id]
+               for item in prepared.carried_items):
+            raise UserModifiedConflictError("固定予定が教材の達成期限より後にあります。")
 
         all_mandatory_chunks = (
             tuple(
@@ -1240,71 +1557,77 @@ class PlanGenerationPipelineService:
         # AI② + optional scheduling
         # ------------------------------------------
 
-        optional_placements = (
-            self
-            ._generate_and_place_optional_work(
-                participant_id=(
-                    participant_id
-                ),
-                attempt_id=(
-                    attempt.id
-                ),
-                context=(
-                    optional_context
-                ),
-                source=(
-                    prepared.source
-                ),
-                work_segments=(
-                    prepared
-                    .work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                best_effort_goal_ids=(
-                    best_effort_goal_ids
-                ),
-                mandatory_chunks=(
-                    all_mandatory_chunks
-                ),
-                carried_items=(
-                    prepared.carried_items
-                ),
-                free_slots=(
-                    remaining_slots
-                ),
-                effective_from=(
-                    prepared
-                    .effective_from
-                ),
-                now=now,
-            )
+        # Offer concrete optional chunks alongside every mandatory chunk. The
+        # preflight schedule proves feasibility but never chooses the saved dates.
+        optional_output = PlanningOutput(
+            allocations=[
+                PlanningAllocation(
+                    study_target_id=bound.study_target_id,
+                    optional_extra_minutes=bound.maximum_optional_minutes,
+                    planning_priority_rank=index,
+                    reason="candidate",
+                )
+                for index, bound in enumerate(optional_context.bounds, 1)
+            ]
+        )
+        optional_chunks = self._optional_work_chunk_builder.build(
+            output=optional_output,
+            study_targets=prepared.source.study_targets,
+            learning_policies=prepared.source.learning_policies,
+            work_segments=prepared.work_segments,
+            strict_goal_ids=strict_goal_ids,
+            best_effort_goal_ids=best_effort_goal_ids,
+            mandatory_chunks=all_mandatory_chunks,
+            not_before=prepared.effective_from,
+            theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
+        )
+        optional_chunks = self._apply_reserved_precedence(
+            chunks=optional_chunks, carried_items=prepared.carried_items, study_targets=prepared.source.study_targets
+        )
+        candidates = detailed_candidates(
+            tuple(mandatory_chunks) + tuple(optional_chunks),
+            prepared.source.study_targets,
+            prepared.source.goals,
         )
 
-        # ------------------------------------------
-        # Final schedule
-        # ------------------------------------------
-
-        scheduled_chunks = tuple(
-            sorted(
-                (
-                    tuple(
-                        mandatory_schedule
-                        .placements
-                    )
-                    + tuple(
-                        optional_placements
-                    )
-                ),
-                key=lambda placement: (
-                    placement.start_at,
-                    placement.end_at,
-                    placement
-                    .chunk
-                    .chunk_id,
-                ),
+        def validate_placement(output, days):
+            placements = place_detailed(
+                output,
+                candidates,
+                days,
+                prepared.source.study_targets,
+                prepared.free_slots,
+                prepared.source.theme_completed_minutes_by_target,
             )
+            result = self._attempt_service.validate_schedule(
+                participant_id=participant_id,
+                source_version=attempt.source_planning_data_version,
+                effective_from=prepared.effective_from,
+                scheduled_chunks=placements,
+                study_targets=prepared.source.study_targets,
+                goals=prepared.source.goals,
+                strict_goal_ids=strict_goal_ids,
+                weekly_available_times=prepared.source.weekly_available_times,
+                extra_available_times=prepared.source.extra_available_times,
+                busy_events=prepared.source.busy_events,
+                carried_items=prepared.carried_items,
+                theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
+                now=now,
+            )
+            if not result.is_valid:
+                raise AIPlacementInvalidError(
+                    "Final plan validation failed: "
+                    + ", ".join(sorted({issue.code for issue in result.issues}))
+                )
+            return placements
+
+        scheduled_chunks = self._generate_day_output(
+            participant_id=participant_id,
+            attempt_id=attempt.id,
+            prepared=prepared,
+            candidates=candidates,
+            now=now,
+            validator=validate_placement,
         )
 
         # ------------------------------------------
@@ -1366,6 +1689,7 @@ class PlanGenerationPipelineService:
                     .theme_completed_minutes_by_target
                 ),
                 now=now,
+                expected_snapshot=prepared.snapshot,
             )
         )
 
@@ -1402,81 +1726,82 @@ class PlanGenerationPipelineService:
             PlanningTimeMode.DAILY_TARGET,
             PlanningTimeMode.UNSPECIFIED,
         }
-        allocation = allocate_daily_work(
-            study_targets=prepared.source.study_targets,
-            goals=prepared.source.goals,
-            learning_policies=prepared.source.learning_policies,
-            work_segments=prepared.work_segments,
-            effective_from=prepared.effective_from,
-            horizon_end=prepared.horizon_end,
-            mode=mode,
-            daily_target_minutes=(
-                prepared.source.daily_target_minutes
-                if mode == PlanningTimeMode.DAILY_TARGET
-                else None
-            ),
+        start = to_jst(prepared.effective_from).date()
+        end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
+        candidates = daily_candidates(
+            prepared.work_segments,
+            prepared.source.study_targets,
+            prepared.source.goals,
+            start,
+            end,
         )
+        daily_target = (
+            prepared.source.daily_target_minutes
+            if mode == PlanningTimeMode.DAILY_TARGET
+            else None
+        )
+        if mode == PlanningTimeMode.DAILY_TARGET and (
+            daily_target is None or daily_target <= 0 or daily_target % 5
+        ):
+            raise SourceDataIncompleteError("Invalid daily target")
+        if daily_target is not None:
+            candidates = [
+                c
+                for c in candidates
+                if c.required or math.ceil(c.minutes_per_unit) <= daily_target
+            ]
 
-        goal_results = tuple(
-            GoalFeasibilityResult(
-                goal_id=goal.id,
-                individually_feasible=True,
-                estimated_required_minutes=math.ceil(
-                    sum(
-                        segment.estimated_minutes
-                        for segment in prepared.work_segments
-                        if goal.id in segment.required_by_goal_ids
-                    )
-                ),
-                individual_shortage_minutes=0,
-                projected_capacity_minutes=0,
+        if prepared.carried_items:
+            raise UserModifiedConflictError(
+                "時刻つきの手動予定を日別計画に安全に引き継げません。"
             )
-            for goal in prepared.source.goals
-        )
-        required_minutes = math.ceil(
-            sum(segment.estimated_minutes for segment in prepared.work_segments)
-        )
-        feasibility = FeasibilityResult(
-            total_projected_capacity_minutes=required_minutes,
-            normalized_required_minutes=required_minutes,
-            aggregate_shortage_minutes=0,
-            strict_set_feasible=True,
-            goal_results=goal_results,
-            deadline_snapshots=(),
-        )
-        self._attempt_service.record_baseline(
+        # Daily modes have no projected calendar capacity. Do not create a
+        # feasibility snapshot that would imply deadline achievement.
+        if attempt.stage == AttemptStage.FEASIBILITY:
+            with transaction(self._db_path, immediate=True) as connection:
+                current = (
+                    PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
+                        connection,
+                        participant_id=participant_id,
+                        attempt_id=attempt.id,
+                        expected_stage=AttemptStage.FEASIBILITY,
+                    )
+                )
+                PlanGenerationAttemptRepository.assert_source_version_in_transaction(
+                    connection, participant_id=participant_id, attempt=current
+                )
+                assert_plan_snapshot(connection, participant_id, prepared.snapshot)
+                PlanGenerationAttemptRepository.advance_stage_in_transaction(
+                    connection,
+                    participant_id=participant_id,
+                    attempt_id=attempt.id,
+                    next_stage=AttemptStage.AI_PLANNING,
+                    now=now,
+                )
+
+        tasks = self._generate_day_output(
             participant_id=participant_id,
             attempt_id=attempt.id,
-            result=feasibility,
+            prepared=prepared,
+            candidates=candidates,
             now=now,
+            validator=lambda output, days: allocate_daily(
+                output,
+                candidates,
+                days,
+                prepared.source.study_targets,
+                daily_target,
+                prepared.source.theme_completed_minutes_by_target,
+            ),
         )
-
-        with transaction(self._db_path) as connection:
-            current_attempt = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
-                connection,
-                participant_id=participant_id,
-                attempt_id=attempt.id,
-                expected_stage=AttemptStage.AI_PLANNING,
-            )
-            PlanGenerationAttemptRepository.assert_source_version_in_transaction(
-                connection,
-                participant_id=participant_id,
-                attempt=current_attempt,
-            )
-            PlanGenerationAttemptRepository.advance_stage_in_transaction(
-                connection,
-                participant_id=participant_id,
-                attempt_id=attempt.id,
-                next_stage=AttemptStage.SCHEDULING,
-                now=now,
-            )
 
         plan = self._plan_repository.save_generated_daily_plan_atomic(
             participant_id=participant_id,
             attempt_id=attempt.id,
             effective_from=prepared.effective_from,
             horizon_end=prepared.horizon_end,
-            tasks=allocation.tasks,
+            tasks=tasks,
+            expected_snapshot=prepared.snapshot,
             time_mode=mode,
             daily_target_minutes=(
                 prepared.source.daily_target_minutes
@@ -1489,7 +1814,6 @@ class PlanGenerationPipelineService:
             attempt_id=attempt.id,
             stage=AttemptStage.SCHEDULING,
             plan=plan,
-            feasibility=feasibility,
         )
 
     def _prepare_context(
@@ -1500,6 +1824,12 @@ class PlanGenerationPipelineService:
         effective_from: datetime,
         reference_time: datetime,
     ) -> _PreparedContext:
+
+        connection = connect(self._db_path)
+        try:
+            snapshot = plan_snapshot(connection, participant_id)
+        finally:
+            connection.close()
 
         source = (
             self._load_source_data(
@@ -1592,6 +1922,8 @@ class PlanGenerationPipelineService:
 
         return _PreparedContext(
             source=source,
+            snapshot=snapshot,
+            reference_time=reference_time,
             effective_from=(
                 effective_from
             ),
@@ -1629,6 +1961,11 @@ class PlanGenerationPipelineService:
                 participant_id
             )
         )
+
+        if any(target.kind == StudyTargetKind.MATERIAL and (
+            target.estimated_minutes_per_unit is None or not math.isfinite(target.estimated_minutes_per_unit)
+            or target.estimated_minutes_per_unit <= 0) for target in study_targets):
+            raise SourceDataIncompleteError("Material estimate must be positive and finite")
 
         active_target_ids = {
             target.id
@@ -1965,478 +2302,6 @@ class PlanGenerationPipelineService:
     # AI② + optional Scheduler
     # =====================================================
 
-    def _generate_and_place_optional_work(
-        self,
-        *,
-        participant_id: str,
-        attempt_id: int,
-        context: PlanningAIContext,
-        source: _SourceData,
-        work_segments: Sequence[
-            WorkSegment
-        ],
-        strict_goal_ids: set[int],
-        best_effort_goal_ids: set[int],
-        mandatory_chunks: Sequence[
-            WorkChunk
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        effective_from: datetime,
-        now: datetime,
-    ) -> tuple[
-        ScheduledChunk,
-        ...,
-    ]:
-
-        # ------------------------------------------
-        # optionalなしでも
-        # SCHEDULING checkpointを作る。
-        # ------------------------------------------
-
-        if (
-            not context.bounds
-            or (
-                context
-                .total_soft_capacity_minutes
-                <= 0
-            )
-        ):
-            output = (
-                PlanningOutput(
-                    allocations=[]
-                )
-            )
-
-            interaction_id = (
-                self
-                ._ai_interaction_repository
-                .start_for_attempt(
-                    participant_id=(
-                        participant_id
-                    ),
-                    attempt_id=(
-                        attempt_id
-                    ),
-                    prompt_version=(
-                        self
-                        ._planning_generator
-                        .prompt_version
-                    ),
-                    model_name=(
-                        self
-                        ._planning_generator
-                        .model_name
-                    ),
-                    now=now,
-                )
-            )
-
-            (
-                self
-                ._checkpoint_repository
-                .record_planning_ai_success(
-                    participant_id=(
-                        participant_id
-                    ),
-                    attempt_id=(
-                        attempt_id
-                    ),
-                    interaction_id=(
-                        interaction_id
-                    ),
-                    structured_output_json=(
-                        output
-                        .model_dump_json()
-                    ),
-                    now=now,
-                )
-            )
-
-            return ()
-
-        # ------------------------------------------
-        # Initial AI②
-        # ------------------------------------------
-
-        first_interaction_id = (
-            self
-            ._ai_interaction_repository
-            .start_for_attempt(
-                participant_id=(
-                    participant_id
-                ),
-                attempt_id=(
-                    attempt_id
-                ),
-                prompt_version=(
-                    self
-                    ._planning_generator
-                    .prompt_version
-                ),
-                model_name=(
-                    self
-                    ._planning_generator
-                    .model_name
-                ),
-                now=now,
-            )
-        )
-
-        try:
-            output = (
-                self
-                ._planning_ai_service
-                .generate_validated_output(
-                    context=context,
-                    study_targets=(
-                        source.study_targets
-                    ),
-                    goals=source.goals,
-                    learning_policies=(
-                        source
-                        .learning_policies
-                    ),
-                )
-            )
-
-        except Exception:
-            self._safe_fail_ai_interaction(
-                participant_id=(
-                    participant_id
-                ),
-                interaction_id=(
-                    first_interaction_id
-                ),
-                error_type=(
-                    ERROR_AI_FAILED
-                ),
-            )
-
-            raise
-
-        schedule = (
-            self
-            ._schedule_optional_output(
-                output=output,
-                source=source,
-                work_segments=(
-                    work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                best_effort_goal_ids=(
-                    best_effort_goal_ids
-                ),
-                mandatory_chunks=(
-                    mandatory_chunks
-                ),
-                carried_items=(
-                    carried_items
-                ),
-                free_slots=(
-                    free_slots
-                ),
-                effective_from=(
-                    effective_from
-                ),
-            )
-        )
-
-        if schedule.success:
-            (
-                self
-                ._checkpoint_repository
-                .record_planning_ai_success(
-                    participant_id=(
-                        participant_id
-                    ),
-                    attempt_id=(
-                        attempt_id
-                    ),
-                    interaction_id=(
-                        first_interaction_id
-                    ),
-                    structured_output_json=(
-                        output
-                        .model_dump_json()
-                    ),
-                    now=now,
-                )
-            )
-
-            return (
-                schedule.placements
-            )
-
-        # ------------------------------------------
-        # scheduling corrective reallocation
-        # 最大1回
-        # ------------------------------------------
-
-        (
-            self
-            ._ai_interaction_repository
-            .mark_failed(
-                participant_id=(
-                    participant_id
-                ),
-                interaction_id=(
-                    first_interaction_id
-                ),
-                error_type=(
-                    ERROR_SCHEDULING_RETRY
-                ),
-            )
-        )
-
-        second_interaction_id = (
-            self
-            ._ai_interaction_repository
-            .start_for_attempt(
-                participant_id=(
-                    participant_id
-                ),
-                attempt_id=(
-                    attempt_id
-                ),
-                prompt_version=(
-                    self
-                    ._planning_generator
-                    .prompt_version
-                ),
-                model_name=(
-                    self
-                    ._planning_generator
-                    .model_name
-                ),
-                now=now,
-            )
-        )
-
-        feedback = (
-            "The previous optional allocation "
-            "passed semantic validation, but "
-            "its generated optional WorkChunks "
-            "could not all be placed in the "
-            "remaining FreeSlots. "
-            "Reallocate optional_extra_minutes "
-            "within exactly the same hard bounds. "
-            "Do not change source data, deadlines, "
-            "STRICT/BEST_EFFORT decisions, "
-            "or total_soft_capacity."
-        )
-
-        try:
-            corrected_output = (
-                self
-                ._planning_generator
-                .generate(
-                    context=context,
-                    study_targets=(
-                        source.study_targets
-                    ),
-                    goals=source.goals,
-                    learning_policies=(
-                        source
-                        .learning_policies
-                    ),
-                    correction_feedback=(
-                        feedback
-                    ),
-                )
-            )
-
-            (
-                self
-                ._planning_output_validator
-                .validate(
-                    context=context,
-                    output=(
-                        corrected_output
-                    ),
-                )
-            )
-
-        except Exception:
-            self._safe_fail_ai_interaction(
-                participant_id=(
-                    participant_id
-                ),
-                interaction_id=(
-                    second_interaction_id
-                ),
-                error_type=(
-                    ERROR_AI_OUTPUT_INVALID
-                ),
-            )
-
-            raise
-
-        corrected_schedule = (
-            self
-            ._schedule_optional_output(
-                output=(
-                    corrected_output
-                ),
-                source=source,
-                work_segments=(
-                    work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                best_effort_goal_ids=(
-                    best_effort_goal_ids
-                ),
-                mandatory_chunks=(
-                    mandatory_chunks
-                ),
-                carried_items=(
-                    carried_items
-                ),
-                free_slots=(
-                    free_slots
-                ),
-                effective_from=(
-                    effective_from
-                ),
-            )
-        )
-
-        if not corrected_schedule.success:
-            (
-                self
-                ._ai_interaction_repository
-                .mark_failed(
-                    participant_id=(
-                        participant_id
-                    ),
-                    interaction_id=(
-                        second_interaction_id
-                    ),
-                    error_type=(
-                        ERROR_SCHEDULING_FAILED
-                    ),
-                )
-            )
-
-            raise SchedulingFailedError(
-                "optional WorkChunks could "
-                "not be placed after "
-                "one AI reallocation"
-            )
-
-        (
-            self
-            ._checkpoint_repository
-            .record_planning_ai_success(
-                participant_id=(
-                    participant_id
-                ),
-                attempt_id=(
-                    attempt_id
-                ),
-                interaction_id=(
-                    second_interaction_id
-                ),
-                structured_output_json=(
-                    corrected_output
-                    .model_dump_json()
-                ),
-                now=now,
-            )
-        )
-
-        return (
-            corrected_schedule
-            .placements
-        )
-
-    def _schedule_optional_output(
-        self,
-        *,
-        output: PlanningOutput,
-        source: _SourceData,
-        work_segments: Sequence[
-            WorkSegment
-        ],
-        strict_goal_ids: set[int],
-        best_effort_goal_ids: set[int],
-        mandatory_chunks: Sequence[
-            WorkChunk
-        ],
-        carried_items: Sequence[
-            CarryForwardPlanItem
-        ],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        effective_from: datetime,
-    ) -> ScheduleResult:
-
-        chunks = (
-            self
-            ._optional_work_chunk_builder
-            .build(
-                output=output,
-                study_targets=(
-                    source.study_targets
-                ),
-                learning_policies=(
-                    source
-                    .learning_policies
-                ),
-                work_segments=(
-                    work_segments
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
-                best_effort_goal_ids=(
-                    best_effort_goal_ids
-                ),
-                mandatory_chunks=(
-                    mandatory_chunks
-                ),
-                not_before=(
-                    effective_from
-                ),
-                theme_completed_minutes_by_target=(
-                    source
-                    .theme_completed_minutes_by_target
-                ),
-            )
-        )
-
-        chunks = (
-            self
-            ._apply_reserved_precedence(
-                chunks=chunks,
-                carried_items=(
-                    carried_items
-                ),
-            )
-        )
-
-        return (
-            self._scheduler.schedule(
-                chunks=chunks,
-                free_slots=(
-                    free_slots
-                ),
-            )
-        )
-
-    # =====================================================
-    # USER_MODIFIED reserved work
-    # =====================================================
-
     def _reserved_chunks_from_carry_forward(
         self,
         *,
@@ -2502,7 +2367,7 @@ class PlanGenerationPipelineService:
 
                 theme_end = (
                     theme_start
-                    + item.planned_minutes
+                    + item.planned_minutes - item.review_minutes
                 )
 
                 theme_offsets[
@@ -2521,7 +2386,7 @@ class PlanGenerationPipelineService:
                     ),
                     kind=target.kind,
                     estimated_minutes=float(
-                        item.planned_minutes
+                        item.planned_minutes - item.review_minutes
                     ),
                     scheduled_duration_minutes=(
                         item.planned_minutes
@@ -2726,9 +2591,7 @@ class PlanGenerationPipelineService:
 
         return (
             self
-            ._resequence_material_chunks(
-                result
-            )
+            ._resequence_material_chunks(result, study_targets)
         )
 
     @staticmethod
@@ -2789,85 +2652,30 @@ class PlanGenerationPipelineService:
         return result
 
     @staticmethod
-    def _resequence_material_chunks(
-        chunks: Sequence[
-            WorkChunk
-        ],
-    ) -> list[
-        WorkChunk
-    ]:
+    def _material_positions(study_targets: Sequence[StudyTarget]) -> dict[int, dict[int, int]]:
+        return {target.id: {position: index for index, position in enumerate(
+            WorkSegmentBuilder._build_material_path(target))}
+            for target in study_targets if target.kind == StudyTargetKind.MATERIAL}
 
-        material_by_target: dict[
-            int,
-            list[
-                WorkChunk
-            ],
-        ] = {}
-
-        result: list[
-            WorkChunk
-        ] = []
-
+    @staticmethod
+    def _resequence_material_chunks(chunks: Sequence[WorkChunk], study_targets: Sequence[StudyTarget]) -> list[WorkChunk]:
+        positions = PlanGenerationPipelineService._material_positions(study_targets)
+        material_by_target: dict[int, list[WorkChunk]] = {}
+        result = []
         for chunk in chunks:
-            if (
-                chunk.kind
-                == StudyTargetKind.MATERIAL
-            ):
-                material_by_target.setdefault(
-                    chunk.study_target_id,
-                    [],
-                ).append(
-                    chunk
-                )
-
+            if chunk.kind == StudyTargetKind.MATERIAL:
+                material_by_target.setdefault(chunk.study_target_id, []).append(chunk)
             else:
-                result.append(
-                    chunk
-                )
-
-        for target_chunks in (
-            material_by_target.values()
-        ):
-            ordered = sorted(
-                target_chunks,
-                key=lambda chunk: (
-                    (
-                        chunk.range_start
-                        if (
-                            chunk.range_start
-                            is not None
-                        )
-                        else -1
-                    ),
-                    (
-                        chunk.range_end
-                        if (
-                            chunk.range_end
-                            is not None
-                        )
-                        else -1
-                    ),
-                    chunk.chunk_id,
-                ),
-            )
-
-            for sequence_no, chunk in enumerate(
-                ordered
-            ):
-                result.append(
-                    replace(
-                        chunk,
-                        sequence_no=(
-                            sequence_no
-                        ),
-                    )
-                )
-
+                result.append(chunk)
+        for target_id, target_chunks in material_by_target.items():
+            ordered = sorted(target_chunks, key=lambda chunk: (positions[target_id][chunk.range_start], chunk.chunk_id))
+            result.extend(replace(chunk, sequence_no=index) for index, chunk in enumerate(ordered))
         return result
 
     def _apply_reserved_precedence(
         self,
         *,
+        study_targets: Sequence[StudyTarget],
         chunks: Sequence[
             WorkChunk
         ],
@@ -2892,6 +2700,7 @@ class PlanGenerationPipelineService:
         -> not_before = fixed end
         """
 
+        positions = self._material_positions(study_targets)
         reserved_by_target: dict[
             int,
             list[
@@ -2915,19 +2724,8 @@ class PlanGenerationPipelineService:
                 item
             )
 
-        for values in (
-            reserved_by_target.values()
-        ):
-            values.sort(
-                key=lambda item: (
-                    item.range_start
-                    if (
-                        item.range_start
-                        is not None
-                    )
-                    else -1
-                )
-            )
+        for target_id, values in reserved_by_target.items():
+            values.sort(key=lambda item: positions[target_id][item.range_start])
 
         result: list[
             WorkChunk
@@ -2968,8 +2766,8 @@ class PlanGenerationPipelineService:
                 )
 
                 if (
-                    reserved.range_end
-                    < chunk.range_start
+                    positions[chunk.study_target_id][reserved.range_end]
+                    < positions[chunk.study_target_id][chunk.range_start]
                 ):
                     previous_reserved = (
                         reserved
@@ -2978,8 +2776,8 @@ class PlanGenerationPipelineService:
                     continue
 
                 if (
-                    reserved.range_start
-                    > chunk.range_end
+                    positions[chunk.study_target_id][reserved.range_start]
+                    > positions[chunk.study_target_id][chunk.range_end]
                 ):
                     next_reserved = (
                         reserved
@@ -3132,6 +2930,12 @@ class PlanGenerationPipelineService:
     def _error_type(
         exc: Exception,
     ) -> str:
+        if isinstance(exc, AIConfigurationError):
+            return "AI_CONFIGURATION"
+        if isinstance(exc, AIRequestTimeoutError):
+            return "AI_TIMEOUT"
+        if isinstance(exc, AIPlacementInvalidError):
+            return "AI_PLACEMENT_INVALID"
 
         if isinstance(
             exc,
@@ -3425,15 +3229,12 @@ class PlanGenerationPipelineService:
             for policy in learning_policies
         }
 
-        existing_material_ends: dict[int, int] = {}
+        existing_material_positions: dict[int, set[int]] = {}
         existing_theme_ends: dict[int, int] = {}
         for chunk in existing_mandatory_chunks:
             if chunk.kind == StudyTargetKind.MATERIAL:
-                if chunk.range_end is not None:
-                    existing_material_ends[chunk.study_target_id] = max(
-                        existing_material_ends.get(chunk.study_target_id, 0),
-                        chunk.range_end,
-                    )
+                if chunk.range_start is not None and chunk.range_end is not None:
+                    existing_material_positions.setdefault(chunk.study_target_id, set()).update(range(chunk.range_start, chunk.range_end+1))
             elif (
                 chunk.kind == StudyTargetKind.THEME
                 and chunk.theme_minute_end is not None
@@ -3456,7 +3257,6 @@ class PlanGenerationPipelineService:
                 10,
                 ((policy.minimum_minutes + 4) // 5) * 5,
             )
-            total_minutes = session_count * session_minutes
 
             if target.kind == StudyTargetKind.MATERIAL:
                 estimate = target.estimated_minutes_per_unit
@@ -3474,61 +3274,30 @@ class PlanGenerationPipelineService:
                 except ValueError:
                     continue
 
-                remaining = path[cursor:]
-                existing_end = existing_material_ends.get(target.id)
-                if existing_end is not None:
-                    remaining = [
-                        position
-                        for position in remaining
-                        if position > existing_end
-                    ]
-
-                if not remaining:
-                    continue
-
+                remaining = [position for position in path[cursor:]
+                             if position not in existing_material_positions.get(target.id, set())]
                 units_used = 0
                 for session_index in range(session_count):
-                    remaining_minutes = total_minutes - session_index * session_minutes
-                    if remaining_minutes <= 0:
-                        break
-                    unit_count = max(
-                        1,
-                        math.ceil(
-                            session_minutes
-                            / float(estimate)
-                        ),
-                    )
-                    unit_count = max(1, unit_count)
-                    if units_used + unit_count > len(remaining):
-                        unit_count = len(remaining) - units_used
+                    unit_count = min(len(remaining) - units_used, max(1, math.ceil(session_minutes / estimate)))
                     if unit_count <= 0:
                         break
-
-                    range_start = remaining[units_used]
-                    range_end = remaining[units_used + unit_count - 1]
-                    actual_estimate = unit_count * float(estimate)
-                    actual_duration = max(
-                        10,
-                        ((int(actual_estimate) + 4) // 5) * 5,
-                    )
-                    actual_duration = max(actual_duration, session_minutes)
-
-                    result.append(
-                        WorkChunk(
-                            chunk_id=f"{target.id}:POLICY:{session_index + 1}",
-                            study_target_id=target.id,
-                            kind=StudyTargetKind.MATERIAL,
-                            estimated_minutes=float(actual_estimate),
-                            scheduled_duration_minutes=actual_duration,
-                            sequence_no=1000 + session_index,
-                            mandatory=True,
-                            required_by_goal_ids=(),
-                            not_before=effective_from,
-                            must_finish_before=horizon_end,
-                            range_start=range_start,
-                            range_end=range_end,
-                        )
-                    )
+                    selected = remaining[units_used:units_used + unit_count]
+                    blocks = []
+                    for position in selected:
+                        if blocks and blocks[-1][-1] + 1 == position:
+                            blocks[-1].append(position)
+                        else:
+                            blocks.append([position])
+                    for index, block in enumerate(blocks):
+                        actual_estimate = len(block) * float(estimate)
+                        actual_duration = scheduled_duration_minutes(actual_estimate)
+                        if len(blocks) == 1:
+                            actual_duration = max(actual_duration, session_minutes)
+                        result.append(WorkChunk(chunk_id=f"{target.id}:POLICY:{session_index + 1}:{index}",
+                            study_target_id=target.id, kind=StudyTargetKind.MATERIAL, estimated_minutes=actual_estimate,
+                            scheduled_duration_minutes=actual_duration, sequence_no=1000 + session_index,
+                            mandatory=True, required_by_goal_ids=(), not_before=effective_from,
+                            must_finish_before=horizon_end, range_start=block[0], range_end=block[-1]))
                     units_used += unit_count
 
             elif target.kind == StudyTargetKind.THEME:
@@ -3674,9 +3443,7 @@ class PlanGenerationPipelineService:
 
             current_chunks = (
                 self
-                ._resequence_material_chunks(
-                    repaired
-                )
+                ._resequence_material_chunks(repaired, study_targets)
             )
 
             # --------------------------------------

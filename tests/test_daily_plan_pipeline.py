@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+pytestmark = pytest.mark.usefixtures("mock_day_planning")
+
 from db.connection import connect, transaction
 from domain.enums import (
     AttemptStatus,
@@ -131,7 +133,6 @@ def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(t
     now = datetime(2026, 12, 15, 10, 0, tzinfo=JST)
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
     monkeypatch.setattr("ui.chat.now_jst", lambda: now)
-    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **_: object())
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
     app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
     app.session_state[SESSION_AUTHENTICATED] = True
@@ -404,7 +405,6 @@ def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, m
     now = datetime(2026, 12, 15, 10, 1, tzinfo=JST)
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
     monkeypatch.setattr("ui.chat.now_jst", lambda: now)
-    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **_: object())
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
     app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
     app.session_state[SESSION_AUTHENTICATED] = True

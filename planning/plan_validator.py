@@ -1245,7 +1245,7 @@ class PlanValidator:
         planned_before_deadline = sum(
             PlanValidator._duration_minutes(
                 item
-            )
+            ) - item.review_minutes
             for item in active_items
             if (
                 item.study_target_id

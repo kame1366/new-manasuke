@@ -276,6 +276,7 @@ class PlanItem:
     is_cancelled: bool = False
     cancelled_at: datetime | None = None
     carried_from_plan_item_id: int | None = None
+    review_minutes: int = 0
 
     def work_description_for(self, target: StudyTarget) -> str | None:
         """Resolve the legacy generated theme description against the registered task."""
@@ -350,6 +351,9 @@ class PlanItem:
             raise DomainValidationError(
                 "planned_minutes must be positive"
             )
+
+        if not 0 <= self.review_minutes < self.planned_minutes:
+            raise DomainValidationError("review minutes must leave time for new work")
 
         if (
             self.range_start is not None

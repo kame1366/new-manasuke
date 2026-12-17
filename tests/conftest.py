@@ -165,3 +165,44 @@ def plan_attempt(
         started_at=jst_datetime,
         updated_at=jst_datetime,
     )
+
+@pytest.fixture
+def mock_day_planning(monkeypatch):
+    """SDK mock for existing UI/regression tests; no external requests."""
+    import json
+    import math
+    from types import SimpleNamespace
+
+    from config import Settings
+
+    calls = []
+
+    def parse(**kwargs):
+        payload = json.loads(kwargs["input"])
+        calls.append(payload)
+        days = payload["days"]
+        daily_target = payload["daily_target_minutes"]
+        loads = dict.fromkeys(days, 0)
+        allocations = []
+        for candidate in payload["candidates"]:
+            amount = candidate["amount"]
+            for day in days:
+                if not amount:
+                    break
+                if daily_target is None:
+                    quantity = amount
+                else:
+                    quantity = min(amount, math.floor((daily_target - loads[day]) / candidate["minutes_per_unit"]))
+                if quantity <= 0:
+                    continue
+                allocations.append(dict(day=day, candidate_id=candidate["id"], study_target_id=candidate["target_id"],
+                    amount=quantity, reason="balance", review_minutes=0, review_from=None))
+                loads[day] += math.ceil(quantity * candidate["minutes_per_unit"])
+                amount -= quantity
+        allocations.sort(key=lambda row: row["day"])
+        return SimpleNamespace(status="completed", output_parsed={"allocations": allocations}, id="mock-response")
+
+    client = SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    monkeypatch.setattr("services.plan_generation_pipeline_service.get_settings", lambda: Settings("mock-key", "mock-model", 1, 1))
+    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **_: client)
+    return calls

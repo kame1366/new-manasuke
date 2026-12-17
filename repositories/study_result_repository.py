@@ -155,6 +155,7 @@ class StudyResultRepository:
                     pi.study_date,
                     pi.sequence_in_day,
                     pi.work_description,
+                    pi.review_minutes,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -404,6 +405,7 @@ class StudyResultRepository:
                     pi.study_date,
                     pi.sequence_in_day,
                     pi.work_description,
+                    pi.review_minutes,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -556,6 +558,7 @@ class StudyResultRepository:
                         pi.study_date,
                         pi.sequence_in_day,
                         pi.work_description,
+                    pi.review_minutes,
                         pi.origin,
                         pi.is_cancelled,
                         pi.cancelled_at,
@@ -1656,6 +1659,7 @@ class StudyResultRepository:
                 else None
             ),
             work_description=row["work_description"],
+            review_minutes=row["review_minutes"],
             is_cancelled=bool(
                 row["is_cancelled"]
             ),

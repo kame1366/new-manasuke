@@ -207,6 +207,7 @@ class PlanItemLifecycleRepository:
                     pi.study_date,
                     pi.sequence_in_day,
                     pi.work_description,
+                    pi.review_minutes,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -290,6 +291,7 @@ class PlanItemLifecycleRepository:
                 pi.study_date,
                 pi.sequence_in_day,
                 pi.work_description,
+                pi.review_minutes,
                 pi.origin,
                 pi.is_cancelled,
                 pi.cancelled_at,
@@ -348,6 +350,7 @@ class PlanItemLifecycleRepository:
                 study_date = ?,
                 sequence_in_day = ?,
                 work_description = ?,
+                review_minutes = ?,
                 origin = ?,
                 is_cancelled = ?,
                 cancelled_at = ?,
@@ -365,6 +368,7 @@ class PlanItemLifecycleRepository:
                 updated.study_date.isoformat() if updated.study_date is not None else None,
                 updated.sequence_in_day,
                 updated.work_description,
+                updated.review_minutes,
                 updated.origin.value,
                 (
                     1
@@ -456,6 +460,7 @@ class PlanItemLifecycleRepository:
             study_date=date.fromisoformat(row["study_date"]) if row["study_date"] is not None else None,
             sequence_in_day=row["sequence_in_day"],
             work_description=row["work_description"],
+            review_minutes=row["review_minutes"],
             origin=PlanItemOrigin(
                 row["origin"]
             ),
@@ -528,6 +533,7 @@ class PlanItemLifecycleRepository:
             "study_date": item.study_date.isoformat() if item.study_date is not None else None,
             "sequence_in_day": item.sequence_in_day,
             "work_description": item.work_description,
+            "review_minutes": item.review_minutes,
             "origin": (
                 item.origin.value
             ),

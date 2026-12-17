@@ -22,6 +22,8 @@ class DailyPlanTask:
     range_start: int | None = None
     range_end: int | None = None
     work_description: str | None = None
+    reason: str | None = None
+    review_minutes: int = 0
 
 
 @dataclass(frozen=True, slots=True)

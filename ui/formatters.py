@@ -130,6 +130,7 @@ def format_plan_item_work(
         return (
             f"{target.title} "
             f"{unit_label}{position_label}"
+            + (f"｜{item.work_description}" if item.work_description and "復習。" in item.work_description else "")
         )
 
     description = (item.work_description_for(target) or "").strip()
@@ -270,4 +271,6 @@ def format_plan_items_work(
     return (
         f"{target.title} "
         f"{unit_label}{'、'.join(position_labels)}"
+        + "".join(f"｜{description}" for description in dict.fromkeys(
+            item.work_description for item in items if item.work_description and "復習。" in item.work_description))
     )

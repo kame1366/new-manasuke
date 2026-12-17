@@ -32,7 +32,6 @@ from planning.attempt_errors import (
     AttemptStageError,
 )
 
-
 ERROR_ATTEMPT_STALE_ABORTED = (
     "ATTEMPT_STALE_ABORTED"
 )
@@ -85,7 +84,7 @@ class PlanGenerationAttemptRepository:
             )
 
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
             participant_row = (
                 connection.execute(

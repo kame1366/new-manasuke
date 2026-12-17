@@ -31,3 +31,14 @@ class PlanningDataChangedError(
     AI処理中にSource Dataが変更されたため、
     staleなAI結果を保存できない場合。
     """
+
+class AIConfigurationError(AIGenerationError):
+    """Required planning API configuration is invalid or unavailable."""
+
+
+class AIRequestTimeoutError(AIGenerationError):
+    """The planning API request timed out."""
+
+
+class AIPlacementInvalidError(AIOutputInvalidError):
+    """An otherwise parsed allocation cannot be placed safely."""

@@ -387,28 +387,36 @@ class WorkSegmentBuilder:
             return []
 
         if not goals:
-            range_start = positions[current_index]
-            range_end = positions[-1]
-            unit_count = range_end - range_start + 1
-            estimate = (
-                float(unit_count)
-                * float(
-                    target.estimated_minutes_per_unit
-                )
-            )
-            if estimate <= 0:
-                return []
-            return [
-                WorkSegment(
-                    study_target_id=target.id,
-                    kind=StudyTargetKind.MATERIAL,
-                    estimated_minutes=estimate,
-                    required_by_goal_ids=(),
-                    direct_goal_ids=(),
-                    range_start=range_start,
-                    range_end=range_end,
-                )
-            ]
+            # Preserve registered path boundaries, including disjoint ranges.
+            result = []
+            for position in positions[current_index:]:
+                if result and position == result[-1].range_end + 1:
+                    previous = result.pop()
+                    result.append(
+                        WorkSegment(
+                            study_target_id=target.id,
+                            kind=StudyTargetKind.MATERIAL,
+                            estimated_minutes=(position - previous.range_start + 1)
+                            * target.estimated_minutes_per_unit,
+                            required_by_goal_ids=(),
+                            direct_goal_ids=(),
+                            range_start=previous.range_start,
+                            range_end=position,
+                        )
+                    )
+                else:
+                    result.append(
+                        WorkSegment(
+                            study_target_id=target.id,
+                            kind=StudyTargetKind.MATERIAL,
+                            estimated_minutes=target.estimated_minutes_per_unit,
+                            required_by_goal_ids=(),
+                            direct_goal_ids=(),
+                            range_start=position,
+                            range_end=position,
+                        )
+                    )
+            return result
 
         required_by: list[
             set[int]

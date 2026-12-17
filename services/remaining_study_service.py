@@ -39,8 +39,8 @@ def remaining_work(
     if result.status == StudyResultStatus.COMPLETED:
         return None
     first, last = item.range_start, item.range_end
-    minutes = item.planned_minutes
-    description = item.work_description_for(target)
+    minutes = item.planned_minutes - item.review_minutes
+    description = None if item.review_minutes else item.work_description_for(target)
     if first is not None and last is not None:
         if result.actual_end_position is not None:
             first = result.actual_end_position + 1
@@ -62,6 +62,7 @@ def remaining_work(
         planned_minutes=minutes,
         range_start=first,
         work_description=description,
+        review_minutes=0,
     )
 
 
@@ -373,6 +374,8 @@ class RemainingStudyService:
             if original.origin == PlanItemOrigin.USER_CREATED
             else PlanItemOrigin.USER_MODIFIED,
             planned_minutes=minutes if minutes is not None else original.planned_minutes,
+            review_minutes=original.review_minutes if minutes is None else 0,
+            work_description=original.work_description if minutes is None or not original.review_minutes else None,
         )
         replacement = None
         additional_moves: tuple[tuple[PlanItem, PlanItem], ...] = ()

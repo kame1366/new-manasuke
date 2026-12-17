@@ -5,9 +5,6 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
-from ai.errors import (
-    PlanningDataChangedError,
-)
 from db.connection import transaction
 from domain.enums import (
     AttemptStage,
@@ -29,7 +26,6 @@ from repositories.ai_interaction_repository import (
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
 )
-
 
 PHASE_BASELINE_ALL_STRICT = (
     "BASELINE_ALL_STRICT"
@@ -79,7 +75,7 @@ class PlanGenerationCheckpointRepository:
             + AWAITING_GOAL_DECISION
         """
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
             attempt = (
                 PlanGenerationAttemptRepository
@@ -229,7 +225,7 @@ class PlanGenerationCheckpointRepository:
             )
 
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
             attempt = (
                 PlanGenerationAttemptRepository
@@ -317,7 +313,7 @@ class PlanGenerationCheckpointRepository:
         を同じTransactionで行う。
         """
         with transaction(
-            self._db_path
+            self._db_path, immediate=True
         ) as connection:
             attempt = (
                 PlanGenerationAttemptRepository

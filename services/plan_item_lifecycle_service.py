@@ -261,8 +261,11 @@ class PlanItemLifecycleService:
             effective_range_start = None
             effective_range_end = None
 
+        keep_review = duration_minutes == item.planned_minutes and effective_range_end == item.range_end
         proposed = replace(
             item,
+            review_minutes=item.review_minutes if keep_review else 0,
+            work_description=item.work_description if keep_review or not item.review_minutes else None,
             start_at=new_start_at,
             end_at=new_end_at,
             origin=(

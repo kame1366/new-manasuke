@@ -84,9 +84,7 @@ def request_plan_generation(operation_type: PlanOperationType) -> None:
             st.error("計画を完成できませんでした。条件を見直して、もう一度お試しください。")
 
     except Exception as exc:
-        logger.exception(
-            "Plan generation failed"
-        )
+        logger.error("Plan generation failed (%s)", type(exc).__name__)
         st.error(
             user_message_for_exception(exc)
         )
@@ -168,6 +166,12 @@ if generation_flash:
 active_attempt = generation_service.get_active_attempt(
     participant_id=participant_id,
 )
+# A dead worker must not leave the normal retry controls hidden forever.
+# AttemptRepository.start atomically abandons the stale attempt on retry.
+if active_attempt is not None and active_attempt.stage != AttemptStage.AWAITING_GOAL_DECISION:
+    if now_jst() - active_attempt.updated_at >= timedelta(minutes=30):
+        active_attempt = None
+
 
 if active_attempt is not None:
 
@@ -253,13 +257,27 @@ if active_attempt is not None:
                         )
 
                 except Exception as exc:
-                    logger.exception(
-                        "Plan generation resume failed"
-                    )
+                    logger.error("Plan generation resume failed (%s)", type(exc).__name__)
                     st.error(
                         user_message_for_exception(exc)
                     )
 
+    elif active_attempt.stage == AttemptStage.SCHEDULING:
+        try:
+            with st.spinner("学習する日時を調整しています。"):
+                result = generation_service.resume_scheduling(
+                    participant_id=participant_id,
+                    attempt_id=active_attempt.id,
+                    now=now_jst(),
+                )
+            if result.succeeded:
+                st.session_state[f"plan-generation-flash-{participant_id}"] = (
+                    "学習計画を作成しました。"
+                )
+                st.rerun()
+        except Exception as exc:
+            logger.error("Plan generation resume failed (%s)", type(exc).__name__)
+            st.error(user_message_for_exception(exc))
 
     else:
         stage_labels = {
