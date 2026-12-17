@@ -7,6 +7,8 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from random import choice
+from urllib.parse import quote
 from uuid import uuid4
 
 import streamlit as st
@@ -77,6 +79,14 @@ logger = logging.getLogger(__name__)
 
 CHAT_STATE_PREFIX = "manasuke_chat_"
 
+_COMPLETION_STAMPS = (
+    "mana-complete.png",
+    "マナ-3.png",
+    "マナ-4.png",
+    "マナ-5.png",
+    "マナ-6.png",
+)
+
 _STATUS_LABELS = {
     StudyResultStatus.COMPLETED: "完了",
     StudyResultStatus.PARTIAL: "途中まで",
@@ -140,7 +150,7 @@ def _append_message(
             "role": role,
             "content": content,
             "choices": choices,
-            "completion_stamp": completion_stamp,
+            "completion_stamp": choice(_COMPLETION_STAMPS) if completion_stamp else None,
         }
     )
     # Keep a pending proposal and its buttons available through longer conversations.
@@ -1220,9 +1230,13 @@ def render_chat(
                     avatar="/app/static/mana-avatar.png" if is_mana else None,
                 ):
                     st.write(message["content"])
-                    if message.get("completion_stamp"):
+                    stamp = message.get("completion_stamp")
+                    if stamp is True:
+                        # Older chat histories stored a flag for the original stamp.
+                        stamp = _COMPLETION_STAMPS[0]
+                    if stamp in _COMPLETION_STAMPS:
                         st.html(
-                            '<img src="./app/static/mana-complete.png" '
+                            f'<img src="./app/static/{quote(stamp)}" '
                             'alt="マナの完了スタンプ" width="144" '
                             'style="max-width: 100%; height: auto;">'
                         )

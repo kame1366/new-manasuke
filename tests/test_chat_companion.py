@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import pytest
 from openai import APITimeoutError
@@ -169,15 +170,61 @@ def _messages(app):
     ]
 
 
-def _stamp_count(app):
-    return sum(
-        'src="./app/static/mana-complete.png"' in element.proto.body
+def _stamp_sources(app):
+    return [
+        element.proto.body.split('src="', 1)[1].split('"', 1)[0]
         for element in app.sidebar.get("html")
-    )
+        if 'alt="マナの完了スタンプ"' in element.proto.body
+    ]
+
+
+def _stamp_count(app):
+    return len(_stamp_sources(app))
 
 
 def _items(db, plan_id):
     return PlanRepository(db).list_items(participant_id=_USER, plan_id=plan_id)
+
+
+@pytest.mark.parametrize("filename", (
+    "mana-complete.png", "マナ-3.png", "マナ-4.png", "マナ-5.png", "マナ-6.png",
+))
+def test_completion_stamp_is_randomly_selected_once_and_preserved(tmp_path, monkeypatch, filename):
+    db, _, _ = _seed(tmp_path)
+    choose = MagicMock(return_value=filename)
+    monkeypatch.setattr(chat, "choice", choose)
+    app = _app(db, monkeypatch)
+    assert _stamp_sources(app) == []
+    choose.assert_not_called()
+
+    _send(app, "/完了 数学ワーク")
+    choose.assert_called_once_with((
+        "mana-complete.png", "マナ-3.png", "マナ-4.png", "マナ-5.png", "マナ-6.png",
+    ))
+    assert (Path(__file__).resolve().parents[1] / "static" / filename).is_file()
+    expected = [f"./app/static/{quote(filename)}"]
+    assert _stamp_sources(app) == expected
+
+    app.run()
+    assert _stamp_sources(app) == expected
+    app.switch_page("pages/03_today_and_results.py").run()
+    assert _stamp_sources(app) == expected
+    _send(app, "/完了 数学ワーク")
+    assert _stamp_sources(app) == expected
+    choose.assert_called_once()
+
+
+def test_legacy_completion_stamp_history_keeps_original_image(tmp_path, monkeypatch):
+    db, _, _ = _seed(tmp_path)
+    choose = MagicMock()
+    monkeypatch.setattr(chat, "choice", choose)
+    app = _app(db, monkeypatch)
+    app.session_state[f"manasuke_chat_{_USER}_history"].append({
+        "role": "assistant", "content": "前に完了した学習", "completion_stamp": True,
+    })
+    app.run()
+    assert _stamp_sources(app) == ["./app/static/mana-complete.png"]
+    choose.assert_not_called()
 
 
 def test_each_completion_is_saved_and_only_the_last_offers_reflection(
