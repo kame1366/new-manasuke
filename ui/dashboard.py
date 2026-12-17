@@ -301,6 +301,8 @@ def render_dashboard(
                 if result is None
                 else RESULT_LABELS[result.status]
             )
+            work = format_plan_item_work(item=item, target=target)
+            work_prefix = f"{work}　・" if work != target.title else ""
             with st.container(border=True):
                 if item.start_at is not None:
                     st.markdown(
@@ -308,14 +310,10 @@ def render_dashboard(
                         f"{target.title}**"
                     )
                     st.caption(
-                        f"{format_plan_item_work(item=item, target=target)}"
-                        f"　・予定 {item.planned_minutes}分　・記録 {result_label}"
+                        f"{work_prefix}予定 {item.planned_minutes}分　・記録 {result_label}"
                     )
                 else:
                     st.markdown(f"**{target.title}**")
-                    st.caption(
-                        f"{format_plan_item_work(item=item, target=target)}"
-                        f"　・記録 {result_label}"
-                    )
+                    st.caption(f"{work_prefix}記録 {result_label}")
     else:
         st.info("今日の学習予定はありません。")

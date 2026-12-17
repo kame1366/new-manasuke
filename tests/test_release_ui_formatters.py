@@ -3,15 +3,19 @@
 from dataclasses import replace
 from datetime import datetime
 
+import pytest
+
 from domain.enums import (
     GoalType,
     Importance,
     PlanItemOrigin,
+    StudyResultStatus,
     StudyTargetKind,
     UnitType,
 )
-from domain.models import Goal, PlanItem, StudyTarget
+from domain.models import Goal, PlanItem, StudyResult, StudyTarget
 from domain.time_rules import JST
+from services.remaining_study_service import remaining_work
 from ui.formatters import (
     format_goal_deadline,
     format_importance,
@@ -81,6 +85,38 @@ def test_adjacent_material_plan_items_render_as_one_combined_range():
         items=(first, second),
         target=_target(UnitType.PROBLEM),
     ) == "数学 基礎問題集 問題3〜7"
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, "英作文練習"),
+        ("目的に沿った演習に取り組み、要点を3つ記録する", "英作文練習"),
+        ("目的に沿った演習に取り組み、要点を3つ記録するの続き", "英作文練習の続き"),
+        ("時制を使い分ける練習", "英作文練習｜時制を使い分ける練習"),
+        ("英作文練習の続き", "英作文練習の続き"),
+    ],
+)
+def test_theme_cards_use_the_registered_name_and_preserve_meaningful_descriptions(description, expected):
+    target = StudyTarget(id=1, participant_id="test", kind=StudyTargetKind.THEME, title="英作文練習")
+    item = replace(_item(), range_start=None, range_end=None, work_description=description)
+    assert format_plan_item_work(item=item, target=target) == expected
+    assert format_plan_items_work(items=(item, replace(item, id=2)), target=target) == expected
+
+
+@pytest.mark.parametrize("status", [StudyResultStatus.PARTIAL, StudyResultStatus.NOT_DONE])
+def test_rescheduling_a_legacy_theme_uses_its_name_for_remaining_work(status):
+    target = StudyTarget(id=1, participant_id="test", kind=StudyTargetKind.THEME, title="日本史の復習")
+    item = replace(
+        _item(), range_start=None, range_end=None,
+        work_description="目的に沿った演習に取り組み、要点を3つ記録する",
+    )
+    result = StudyResult(id=1, participant_id="test", plan_item_id=item.id, study_target_id=target.id, status=status)
+    remainder = remaining_work(item, target, result)
+    assert remainder is not None
+    expected = "日本史の復習の続き" if status == StudyResultStatus.PARTIAL else "日本史の復習"
+    assert format_plan_item_work(item=remainder, target=target) == expected
+    assert remainder.carried_from_plan_item_id == item.id
 
 
 def test_plan_item_cards_group_only_adjacent_same_day_targets():

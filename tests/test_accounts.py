@@ -1,8 +1,13 @@
+import hashlib
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import streamlit as st
+from streamlit.testing.v1 import AppTest
 
+from db.connection import transaction
 from domain.time_rules import JST
 from repositories.account_repository import AccountRepository
 from repositories.participant_repository import ParticipantRepository
@@ -14,6 +19,7 @@ from services.account_service import (
 from services.passwords import hash_password, verify_password
 
 PASSWORD = "correct horse battery staple"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_password_hash_is_salted_and_verifiable():
@@ -96,10 +102,14 @@ def test_session_registration_and_login(monkeypatch, tmp_path):
         session_state={
             "manasuke_authenticated": True,
             "manasuke_participant_id": "legacy-user",
-        }
+        },
+        context=SimpleNamespace(cookies={}),
+        get_option=lambda _: "",
+        html=lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(session, "st", fake_st)
     monkeypatch.setattr(session, "get_db_path", lambda: db_path)
+    monkeypatch.setattr(session, "_read_browser_cookie", lambda: None)
 
     assert not session.is_authenticated()
     assert (
@@ -121,3 +131,163 @@ def test_session_registration_and_login(monkeypatch, tmp_path):
         password=PASSWORD,
     )
     assert session.current_participant_id() == "session-user"
+
+
+def test_persistent_session_restores_after_refresh_and_logout_revokes_it(monkeypatch, tmp_path):
+    from ui import session
+
+    db_path = tmp_path / "sessions.db"
+    run_migrations(db_path)
+    html = []
+    fake_st = SimpleNamespace(
+        session_state={},
+        context=SimpleNamespace(cookies={}),
+        get_option=lambda _: "",
+        html=lambda body, **kwargs: html.append(body),
+    )
+    monkeypatch.setattr(session, "st", fake_st)
+    monkeypatch.setattr(session, "get_db_path", lambda: db_path)
+    monkeypatch.setattr(session, "_read_browser_cookie", lambda: None)
+    AccountService(db_path).create_account("student-01", PASSWORD)
+
+    assert not session.is_authenticated()
+    assert not session.authenticate(login_id="student-01", password="wrong password")
+    assert session.authenticate(login_id="student-01", password=PASSWORD)
+    assert session.is_authenticated()
+    token = fake_st.session_state["manasuke_session_token"]
+    assert token in html[-1]
+    assert '"maxAge": 2592000' in html[-1]
+    with transaction(db_path) as connection:
+        row = connection.execute("SELECT token_hash, participant_id FROM account_sessions").fetchone()
+        assert tuple(row) == (hashlib.sha256(token.encode("ascii")).hexdigest(), "student-01")
+
+    # A new WebSocket connection has empty Streamlit session state.
+    fake_st.context.cookies[session.SESSION_COOKIE] = token
+    fake_st.session_state = {}
+    assert session.is_authenticated()
+    assert session.current_participant_id() == "student-01"
+
+    # Logging out must also invalidate other connections using this same token.
+    other_tab_state = fake_st.session_state.copy()
+    session.logout()
+    assert not session.is_authenticated()
+    assert '"maxAge": 0' in html[-1]
+    assert session.current_participant_id() is None
+    fake_st.session_state = other_tab_state
+    assert not session.is_authenticated()
+    fake_st.session_state = {}
+    assert not session.is_authenticated()
+
+
+def test_session_expiry_tampering_and_independent_logins(tmp_path):
+    db_path = tmp_path / "sessions.db"
+    run_migrations(db_path)
+    service = AccountService(db_path)
+    login_id, first_token = service.create_account_and_session("student-01", PASSWORD)
+    second_token = service.authenticate_and_create_session(login_id, PASSWORD)
+    assert second_token is not None and second_token != first_token
+    assert service.resolve_session(first_token) == login_id
+    assert service.resolve_session(second_token) == login_id
+    assert service.resolve_session("student-01") is None
+    assert service.resolve_session("0" * 64) is None
+
+    service.revoke_session(first_token)
+    assert service.resolve_session(first_token) is None
+    assert service.resolve_session(second_token) == login_id
+    with transaction(db_path) as connection:
+        connection.execute("UPDATE account_sessions SET expires_at = '2000-01-01T00:00:00Z'")
+    assert service.resolve_session(second_token) is None
+
+    third_token = service.authenticate_and_create_session(login_id, PASSWORD)
+    assert service.resolve_session(third_token) == login_id
+    new_password = "another sufficiently long password"
+    with transaction(db_path) as connection:
+        connection.execute(
+            "UPDATE participant_credentials SET password_hash = ? WHERE participant_id = ?",
+            (hash_password(new_password), login_id),
+        )
+    assert service.resolve_session(third_token) is None
+    fourth_token = service.authenticate_and_create_session(login_id, new_password)
+    assert service.resolve_session(fourth_token) == login_id
+    with transaction(db_path) as connection:
+        connection.execute("DELETE FROM participant_credentials WHERE participant_id = ?", (login_id,))
+    assert service.resolve_session(fourth_token) is None
+
+
+def test_password_change_during_authentication_cannot_create_a_session(monkeypatch, tmp_path):
+    db_path = tmp_path / "changed-password.db"
+    run_migrations(db_path)
+    service = AccountService(db_path)
+    service.create_account("student-01", PASSWORD)
+
+    def verify_and_change_password(password, password_hash):
+        matches = verify_password(password, password_hash)
+        with transaction(db_path) as connection:
+            connection.execute(
+                "UPDATE participant_credentials SET password_hash = ? WHERE participant_id = ?",
+                (hash_password("replacement password"), "student-01"),
+            )
+        return matches
+
+    monkeypatch.setattr("services.account_service.verify_password", verify_and_change_password)
+    assert service.authenticate_and_create_session("student-01", PASSWORD) is None
+    with transaction(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM account_sessions").fetchone()[0] == 0
+
+
+def test_login_ui_restores_on_each_page_and_rejects_revoked_cookie(monkeypatch, tmp_path):
+    from ui import session
+
+    db_path = tmp_path / "browser.db"
+    run_migrations(db_path)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    cookies = {}
+    monkeypatch.setattr(type(st.context), "cookies", property(lambda _: cookies))
+    app = AppTest.from_file(ROOT / "app.py").run()
+    app.text_input(key="register_login_id").set_value("browser-user")
+    app.text_input(key="register_password").set_value(PASSWORD)
+    app.text_input(key="register_password_confirmation").set_value(PASSWORD)
+    next(button for button in app.button if button.label == "アカウントを作成してログイン").click().run()
+    assert not app.exception
+    assert "ホーム" in {heading.value for heading in app.title}
+
+    token = app.session_state["manasuke_session_token"]
+    assert any(token in element.proto.body for element in app.get("html"))
+    cookies[session.SESSION_COOKIE] = token
+
+    for relative_path, title in (
+        ("app.py", "ホーム"),
+        ("pages/01_learning_settings.py", "学習設定"),
+        ("pages/02_plan.py", "学習計画"),
+        ("pages/03_today_and_results.py", "過去の記録"),
+    ):
+        reopened = AppTest.from_file(ROOT / relative_path).run()
+        assert not reopened.exception
+        assert reopened.session_state[session.SESSION_PARTICIPANT_ID] == "browser-user"
+        assert title in {heading.value for heading in reopened.title}
+
+    # Restore when the reverse proxy omits the cookie from the initial request.
+    with monkeypatch.context() as browser_only:
+        cookies.clear()
+        browser_only.setattr(session, "_read_browser_cookie", lambda: token)
+        reopened = AppTest.from_file(ROOT / "app.py").run()
+        assert not reopened.exception
+        assert "ホーム" in {heading.value for heading in reopened.title}
+        assert reopened.session_state[session.SESSION_PARTICIPANT_ID] == "browser-user"
+    cookies[session.SESSION_COOKIE] = token
+
+    next(button for button in app.button if button.label == "ログアウト").click().run()
+    assert not app.exception
+    assert "Manasuke" in {heading.value for heading in app.title}
+    assert any('"maxAge": 0' in element.proto.body for element in app.get("html"))
+
+    # Even if the browser sends the old cookie, it cannot log in again.
+    reopened = AppTest.from_file(ROOT / "app.py").run()
+    assert not reopened.exception
+    assert "Manasuke" in {heading.value for heading in reopened.title}
+    reopened.text_input(key="login_id").set_value("browser-user")
+    reopened.text_input(key="login_password").set_value(PASSWORD)
+    next(button for button in reopened.button if button.label == "ログイン").click().run()
+    assert not reopened.exception
+    assert "ホーム" in {heading.value for heading in reopened.title}
+    assert reopened.session_state["manasuke_session_token"] != token

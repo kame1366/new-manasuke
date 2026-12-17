@@ -132,7 +132,12 @@ def format_plan_item_work(
             f"{unit_label}{position_label}"
         )
 
-    return item.work_description or target.title
+    description = (item.work_description_for(target) or "").strip()
+    if not description:
+        return target.title
+    if description.startswith(target.title):
+        return description
+    return f"{target.title}｜{description}"
 
 
 def scheduled_remainder_sources(items: Sequence[PlanItem]) -> set[int]:
@@ -219,7 +224,7 @@ def format_plan_items_work(
 
     if target.kind != StudyTargetKind.MATERIAL:
         descriptions = list(dict.fromkeys(
-            item.work_description or target.title
+            format_plan_item_work(item=item, target=target)
             for item in items
         ))
         return "、".join(descriptions)

@@ -41,7 +41,6 @@ class _WorkAtom:
     segment_order: int
     unit_order: int
     position: int | None = None
-    work_description: str | None = None
 
 
 def allocate_daily_work(
@@ -143,9 +142,6 @@ def allocate_daily_work(
                         priority_rank=priority_rank,
                         segment_order=segment_order,
                         unit_order=unit_order,
-                        work_description=(
-                            "目的に沿った演習に取り組み、要点を3つ記録する"
-                        ),
                     )
                 )
                 remaining -= minutes
@@ -216,11 +212,6 @@ def allocate_daily_work(
                     planned_minutes=planned_minutes,
                     range_start=min(positions) if positions else None,
                     range_end=max(positions) if positions else None,
-                    work_description=(
-                        first.work_description
-                        if first.kind == StudyTargetKind.THEME
-                        else None
-                    ),
                 )
             )
 

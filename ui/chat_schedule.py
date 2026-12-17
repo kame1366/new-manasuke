@@ -206,7 +206,7 @@ def schedule_candidates(
             _name(value)
             for value in (
                 target.title,
-                item.work_description,
+                item.work_description_for(target),
                 format_plan_item_work(item=item, target=target),
             )
             if value

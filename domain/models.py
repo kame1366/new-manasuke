@@ -277,6 +277,16 @@ class PlanItem:
     cancelled_at: datetime | None = None
     carried_from_plan_item_id: int | None = None
 
+    def work_description_for(self, target: StudyTarget) -> str | None:
+        """Resolve the legacy generated theme description against the registered task."""
+        if target.kind == StudyTargetKind.THEME:
+            legacy_description = "目的に沿った演習に取り組み、要点を3つ記録する"
+            if self.work_description == legacy_description:
+                return None
+            if self.work_description == f"{legacy_description}の続き":
+                return f"{target.title}の続き"
+        return self.work_description
+
     def __post_init__(self) -> None:
         if (self.start_at is None) != (self.end_at is None):
             raise DomainValidationError(

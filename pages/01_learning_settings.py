@@ -58,9 +58,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-render_navigation("学習設定")
-
 participant_id = require_participant()
+render_navigation("学習設定")
 db_path = get_db_path()
 render_chat(participant_id=participant_id, db_path=db_path)
 
@@ -1080,6 +1079,9 @@ with tab_archive:
 
 with tab_time:
     st.subheader("計画で時間をどう扱うか")
+    time_settings_flash_key = f"planning-time-settings-flash-{participant_id}"
+    if st.session_state.pop(time_settings_flash_key, False):
+        st.success("時間設定を保存しました。")
     if not active_study_targets:
         st.info("先に学習タスクを登録してください。")
     else:
@@ -1103,6 +1105,7 @@ with tab_time:
         st.caption(
             "参加者に共通して適用されます。保存した変更は、次の計画作成・更新から反映されます。"
         )
+        daily_target_minutes: int | None = None
         if selected_time_mode == PlanningTimeMode.DETAILED:
             st.write("曜日・日付ごとの利用可能時間を使って、時刻つきで計画します。")
         elif selected_time_mode == PlanningTimeMode.DAILY_TARGET:
@@ -1122,13 +1125,9 @@ with tab_time:
             )
             st.write("日ごとの教材量を配分し、必要な場合だけ目安超過を表示します。")
         elif selected_time_mode == PlanningTimeMode.UNSPECIFIED:
-            daily_target_minutes = None
             st.write("時間枠や日次目安を使わず、締切と学習量から日ごとに配分します。")
-        else:
-            daily_target_minutes = None
 
         if selected_time_mode is None:
-            daily_target_minutes = None
             st.warning("計画を作る前に時間設定モードを選んでください。")
         elif st.button(
             SAVE_TIME_MODE_LABEL,
@@ -1139,15 +1138,9 @@ with tab_time:
                 ParticipantRepository(db_path).save_time_settings(
                     participant_id=participant_id,
                     mode=selected_time_mode,
-                    daily_target_minutes=(
-                        daily_target_minutes
-                        if selected_time_mode == PlanningTimeMode.DAILY_TARGET
-                        else None
-                    ),
+                    daily_target_minutes=daily_target_minutes,
                 )
                 refresh_settings_versions_after_save()
-                st.success("時間設定を保存しました。")
-                st.rerun()
             except (ValueError, DomainValidationError) as exc:
                 st.error(str(exc))
             except Exception:
@@ -1155,6 +1148,10 @@ with tab_time:
                     "Planning time settings save failed"
                 )
                 st.error("時間設定を保存できませんでした。")
+            else:
+                st.session_state[time_settings_flash_key] = True
+                st.session_state[f"manasuke_learning_settings_section_{participant_id}"] = "time"
+                st.rerun()
 
     if participant_time_settings is None:
         st.info("時間帯入力は詳細モードを選んで保存すると表示されます。")

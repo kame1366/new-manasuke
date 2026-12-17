@@ -40,7 +40,7 @@ def remaining_work(
         return None
     first, last = item.range_start, item.range_end
     minutes = item.planned_minutes
-    description = item.work_description
+    description = item.work_description_for(target)
     if first is not None and last is not None:
         if result.actual_end_position is not None:
             first = result.actual_end_position + 1

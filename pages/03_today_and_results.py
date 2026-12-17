@@ -25,9 +25,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-render_navigation("過去の記録")
-
 participant_id = require_participant()
+render_navigation("過去の記録")
 db_path = get_db_path()
 now = now_jst()
 render_chat(participant_id=participant_id, db_path=db_path)

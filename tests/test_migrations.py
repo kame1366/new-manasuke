@@ -28,6 +28,7 @@ EXPECTED_TABLES = {
     "plan_feasibility_deadline_snapshots",
     "ai_interactions",
     "participant_credentials",
+    "account_sessions",
     "chat_ai_usage",
 }
 
@@ -41,7 +42,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12]
+    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13]
 
     connection = connect(
         db_path
@@ -94,7 +95,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12]
+    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13]
     assert second == []
 
     connection = connect(
@@ -131,7 +132,7 @@ def test_chat_usage_migration_preserves_a_version_11_database(tmp_path):
             """
         )
 
-    assert run_migrations(db_path) == [12]
+    assert run_migrations(db_path) == [12, 13]
     assert run_migrations(db_path) == []
     with connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM chat_ai_usage").fetchone()[0] == 0
@@ -183,7 +184,7 @@ def test_account_migration_preserves_existing_participant_data(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11, 12]
+    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11, 12, 13]
 
     connection = connect(db_path)
 
@@ -290,7 +291,7 @@ def test_daily_item_migration_preserves_plan_items_and_result_history(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [9, 10, 11, 12]
+    assert run_migrations(db_path) == [9, 10, 11, 12, 13]
     connection = connect(db_path)
     try:
         item = connection.execute(

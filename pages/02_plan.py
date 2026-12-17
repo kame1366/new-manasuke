@@ -120,9 +120,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-render_navigation("学習計画")
-
 participant_id = require_participant()
+render_navigation("学習計画")
 db_path = get_db_path()
 now = now_jst()
 render_chat(participant_id=participant_id, db_path=db_path)
@@ -293,16 +292,28 @@ except Exception:
     st.stop()
 
 
-plan = version_status.active_plan
+display_plans = {}
+if version_status.active_plan is not None:
+    display_plans["現在の学習計画"] = version_status.active_plan
+for future_plan in version_status.future_plans:
+    label = "適用予定の学習計画"
+    if len(version_status.future_plans) > 1:
+        label += f"（第{future_plan.version_no}版・{format_datetime(future_plan.effective_from)}から）"
+    display_plans[label] = future_plan
+
+# The latest generated applicable plan is immediately visible, including
+# plans whose effective time has not arrived yet.
+plan = (
+    version_status.future_plans[-1]
+    if version_status.future_plans
+    else version_status.active_plan
+)
 
 if version_status.next_plan is not None:
-    if plan is None:
-        pass
-    else:
-        st.info(
-            "次の学習計画は"
-            f"{format_datetime(version_status.next_plan.effective_from)}から適用されます。"
-        )
+    st.info(
+        "次の学習計画は"
+        f"{format_datetime(version_status.next_plan.effective_from)}から適用されます。"
+    )
     if version_status.next_has_changes:
         st.warning(
             "適用予定の計画は古い設定で"
@@ -393,10 +404,27 @@ if plan is None:
 
     st.stop()
 
-if version_status.active_plan is not None:
+if len(display_plans) > 1:
+    labels = list(display_plans)
+    selected = st.radio(
+        "表示する計画",
+        options=labels,
+        index=len(labels) - 1,
+        horizontal=True,
+        key=f"plan-view-{participant_id}-{plan.id}",
+    )
+    plan = display_plans[selected]
+
+can_select_chat_task = plan in (version_status.active_plan, version_status.next_plan)
+if plan == version_status.active_plan:
     st.subheader("現在の学習計画")
 else:
     st.subheader("適用予定の学習計画")
+    if (
+        plan != version_status.next_plan
+        and plan.source_planning_data_version != version_status.current_version
+    ):
+        st.warning("適用予定の計画は古い設定で作成されています。再計画をおすすめします。")
 
 with st.container(horizontal=True):
     with st.popover(
@@ -416,7 +444,7 @@ with st.container(horizontal=True):
 
 
 if (
-    version_status.active_plan is not None
+    plan == version_status.active_plan
     and plan.source_planning_data_version
     != version_status.current_version
 ):
@@ -451,6 +479,7 @@ try:
     )
 
 except Exception:
+    logger.exception("Failed to load plan items")
     st.error(
         "計画を読み込めませんでした。"
     )
@@ -473,11 +502,10 @@ moved_sources = scheduled_remainder_sources(plan_items)
 for item in plan_items:
     if item.id in moved_sources:
         continue
-    local_date = (
-        item.study_date
-        if item.study_date is not None
-        else to_jst(item.start_at).date()
-    )
+    local_date = item.study_date
+    if local_date is None:
+        assert item.start_at is not None
+        local_date = to_jst(item.start_at).date()
 
     items_by_date.setdefault(
         local_date,
@@ -594,7 +622,7 @@ for day_offset in range((end_date - start_date).days + 1):
                     st.caption(
                         f"{sum(entry.planned_minutes for entry in group)}分"
                     )
-                if not item.is_cancelled and st.button(
+                if can_select_chat_task and not item.is_cancelled and st.button(
                     SELECT_TASK_LABEL,
                     key=f"plan-item-chat-{item.id}",
                 ):

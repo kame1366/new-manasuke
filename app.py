@@ -26,10 +26,8 @@ st.set_page_config(
 )
 
 if is_authenticated():
-    render_navigation("ホーム")
-
-if is_authenticated():
     participant_id = require_participant()
+    render_navigation("ホーム")
     render_chat(
         participant_id=participant_id,
         db_path=get_db_path(),
@@ -42,8 +40,13 @@ if is_authenticated():
     with st.expander("アカウント"):
         st.caption("アカウントの管理")
         if st.button("ログアウト"):
-            logout()
-            st.rerun()
+            try:
+                logout()
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("Account logout failed")
+                st.error("ログアウトに失敗しました。時間をおいて再度お試しください。")
+            else:
+                st.rerun()
 
 else:
     st.title("Manasuke")

@@ -627,3 +627,47 @@ def test_weekly_availability_editor_can_add_a_time_slot(
     assert not app.exception
     assert app.selectbox(key=f"weekly_{participant_id}_start_1")
     assert app.selectbox(key=f"weekly_{participant_id}_end_1")
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mode):
+    db_path = tmp_path / "time-settings.db"
+    run_migrations(db_path)
+    participant_id = "time-settings-user"
+    participants = ParticipantRepository(db_path)
+    participants.create(participant_id, now_jst())
+    StudyTargetRepository(db_path).create(
+        StudyTarget(id=0, participant_id=participant_id, kind=StudyTargetKind.THEME, title="英作文")
+    )
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    assert not app.success
+
+    app.radio(key=f"planning-time-mode-{participant_id}").set_value(mode).run()
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        app.number_input(key=f"planning-daily-target-{participant_id}").set_value(62).run()
+        app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
+        assert app.error and not app.success
+        assert participants.get_time_settings(participant_id).mode is None
+        app.number_input(key=f"planning-daily-target-{participant_id}").set_value(75).run()
+
+    app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
+
+    assert not app.exception
+    assert not app.error
+    time_tab = next(tab for tab in app.tabs if tab.label == "学習できる時間")
+    assert [message.value for message in time_tab.success] == ["時間設定を保存しました。"]
+    (tabs,) = app.get("tab_container")
+    assert tabs.proto.tab_container.default_tab_index == 1
+    settings = participants.get_time_settings(participant_id)
+    assert settings.mode == mode
+    assert settings.daily_target_minutes == (75 if mode == PlanningTimeMode.DAILY_TARGET else None)
+    assert ("毎週の学習時間" in {heading.value for heading in time_tab.subheader}) == (
+        mode == PlanningTimeMode.DETAILED
+    )
+    app.run()
+    assert not app.success

@@ -18,6 +18,7 @@ class PlanVersionStatus:
     current_version: int
     active_plan: Plan | None
     next_plan: Plan | None
+    future_plans: tuple[Plan, ...] = ()
 
     @property
     def active_has_changes(self) -> bool:
@@ -105,17 +106,21 @@ class PlanVersionStatusService:
             )
         ]
 
-        next_plan = min(
+        # A future plan is only applicable if a newer version will not already
+        # have started by then. At the same start time, the highest version wins.
+        future_plans: list[Plan] = []
+        selected_version = latest_started_version
+        for candidate in sorted(
             future_candidates,
-            key=lambda plan: (
-                plan.effective_from,
-                -plan.version_no,
-            ),
-            default=None,
-        )
+            key=lambda plan: (plan.effective_from, -plan.version_no),
+        ):
+            if candidate.version_no > selected_version:
+                future_plans.append(candidate)
+                selected_version = candidate.version_no
 
         return PlanVersionStatus(
             current_version=current_version,
             active_plan=active_plan,
-            next_plan=next_plan,
+            next_plan=future_plans[0] if future_plans else None,
+            future_plans=tuple(future_plans),
         )

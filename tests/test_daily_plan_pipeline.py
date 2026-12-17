@@ -118,6 +118,66 @@ def test_unspecified_generation_ignores_saved_daily_target_and_availability(tmp_
     assert sum(item.planned_minutes for item in items) == 90
 
 
+@pytest.mark.parametrize("mode", [PlanningTimeMode.UNSPECIFIED, PlanningTimeMode.DAILY_TARGET])
+def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(tmp_path, monkeypatch, mode):
+    db_path = _database(tmp_path, mode, 60 if mode == PlanningTimeMode.DAILY_TARGET else None)
+    participant_id = "participant-daily"
+    titles = ("英作文の練習", "日本史の復習")
+    targets = StudyTargetRepository(db_path)
+    theme_ids = [
+        targets.create(StudyTarget(id=0, participant_id=participant_id, kind=StudyTargetKind.THEME, title=title))
+        for title in titles
+    ]
+    now = datetime(2026, 12, 15, 10, 0, tzinfo=JST)
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **_: object())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert [message.value for message in app.success] == ["学習計画を作成しました。"]
+    legacy_description = "目的に沿った演習に取り組み、要点を3つ記録する"
+    labels = [message.value for message in app.markdown]
+    assert all(title in labels for title in titles)
+    assert any("数学ワーク ページ" in label for label in labels)
+    assert all(legacy_description not in label for label in labels)
+
+    plans = PlanRepository(db_path)
+    (plan,) = plans.list_by_participant(participant_id)
+    items = plans.list_items(participant_id=participant_id, plan_id=plan.id)
+    theme_items = [item for item in items if item.study_target_id in theme_ids]
+    assert {item.study_target_id for item in theme_items} == set(theme_ids)
+    assert all(item.work_description is None for item in theme_items)
+    assert all(item.range_start is None and item.range_end is None for item in theme_items)
+
+    # Simulate a plan saved by the previous version without regenerating it.
+    with transaction(db_path) as connection:
+        connection.executemany(
+            "UPDATE plan_items SET work_description = ? WHERE id = ?",
+            [(legacy_description, item.id) for item in theme_items],
+        )
+    app.run()
+    assert not app.exception
+    labels = [message.value for message in app.markdown]
+    assert all(title in labels for title in titles)
+    assert all(legacy_description not in label for label in labels)
+    assert len(plans.list_by_participant(participant_id)) == 1
+
+    if mode == PlanningTimeMode.UNSPECIFIED:
+        # The record selector also needs to distinguish the two themes.
+        app.sidebar.chat_input[0].set_value("/完了").run()
+        assert not app.exception
+        selector = next(field for field in app.sidebar.selectbox if "記録するタスク" in field.label)
+        assert all(any(title in label for label in selector.options) for title in titles)
+        assert all(legacy_description not in label for label in selector.options)
+
+
 def test_daily_task_can_be_recorded_today_and_replanned_without_duplicate_range(
     tmp_path,
 ):
@@ -336,6 +396,102 @@ def test_plan_page_can_clear_a_plan_when_unrecorded_work_blocks_replan(
     ).click().run()
     assert not app.exception
     assert any(message.value == "学習計画を作成しました。" for message in app.success)
+
+
+def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, monkeypatch):
+    db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
+    participant_id = "participant-daily"
+    now = datetime(2026, 12, 15, 10, 1, tzinfo=JST)
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **_: object())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert [message.value for message in app.success] == ["学習計画を作成しました。"]
+    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    assert "7日間の予定" in {heading.value for heading in app.subheader}
+    assert any("数学ワーク" in message.value for message in app.markdown)
+    status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
+    assert status.active_plan is None
+    assert status.next_plan is not None
+    assert status.next_plan.effective_from == now.replace(minute=5)
+    assert all(button.label != "学習計画を作成する" for button in app.button)
+
+    app.run()
+    assert not app.exception
+    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    assert any("数学ワーク" in message.value for message in app.markdown)
+
+    now = now.replace(minute=5)
+    app.run()
+    assert not app.exception
+    assert "現在の学習計画" in {heading.value for heading in app.subheader}
+    assert any("数学ワーク" in message.value for message in app.markdown)
+    assert len(PlanRepository(db_path).list_by_participant(participant_id)) == 1
+
+
+@pytest.mark.parametrize("with_pending_replan", [False, True])
+def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_current_one(tmp_path, monkeypatch, with_pending_replan):
+    db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
+    participant_id = "participant-daily"
+    initial = _generate(db_path)
+    now = datetime(2026, 12, 15, 10, 6, tzinfo=JST)
+    today_item, _ = PlanRepository(db_path).list_items(participant_id=participant_id, plan_id=initial.plan.id)
+    StudyResultService(db_path=db_path).record(
+        participant_id=participant_id,
+        plan_item_id=today_item.id,
+        status=StudyResultStatus.COMPLETED,
+        now=now,
+    )
+    if with_pending_replan:
+        early_replan = PlanGenerationApplicationService(db_path=db_path).generate(
+            participant_id=participant_id, operation_type=PlanOperationType.REPLAN_NOW, now=now
+        )
+        assert early_replan.succeeded
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    next(radio for radio in app.radio if radio.label == "いつから見直すか").set_value(
+        PlanOperationType.REPLAN_TOMORROW
+    ).run()
+    next(button for button in app.button if button.label == "再計画を実行").click().run()
+
+    assert not app.exception
+    assert not app.error
+    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
+    assert status.active_plan is not None and status.active_plan.id == initial.plan.id
+    assert status.next_plan is not None
+    newest_plan = status.future_plans[-1]
+    assert len(status.future_plans) == (2 if with_pending_replan else 1)
+    assert newest_plan.version_no == initial.plan.version_no + len(status.future_plans)
+    assert newest_plan.effective_from.astimezone(JST).date() == now.date() + timedelta(days=1)
+    assert any(f"計画の版：{newest_plan.version_no}" in caption.value for caption in app.caption)
+
+    if with_pending_replan:
+        radio = next(radio for radio in app.radio if radio.label == "表示する計画")
+        earlier_label = next(label for label in radio.options if f"第{status.next_plan.version_no}版" in label)
+        radio.set_value(earlier_label).run()
+        assert not app.exception
+        assert any(f"計画の版：{status.next_plan.version_no}" in caption.value for caption in app.caption)
+
+    next(radio for radio in app.radio if radio.label == "表示する計画").set_value("現在の学習計画").run()
+    assert not app.exception
+    assert "現在の学習計画" in {heading.value for heading in app.subheader}
+    assert any("対象期間：" in caption.value and "12/15" in caption.value for caption in app.caption)
 
 
 def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
