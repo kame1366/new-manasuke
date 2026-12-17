@@ -2,6 +2,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
+from itertools import pairwise
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -21,11 +22,20 @@ from domain.enums import (
     StudyTargetKind,
     UnitType,
 )
-from domain.models import AvailableTime, Goal, GoalRange, StudyTarget, StudyTargetRange
+from domain.models import (
+    AvailableTime,
+    BusyEvent,
+    ExtraAvailableTime,
+    Goal,
+    GoalRange,
+    StudyTarget,
+    StudyTargetRange,
+)
 from domain.time_rules import JST, to_db_utc
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
+from repositories.plan_item_lifecycle_repository import PlanItemLifecycleRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -1144,6 +1154,271 @@ def test_scheduled_moves_competing_for_same_slot_are_atomic(tmp_path):
         assert sorted(pool.map(approve, changes)) == [False, True]
     with connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 1
+
+
+def _seed_material_schedule(tmp_path):
+    db, plan_id, math_id = _seed(tmp_path, PlanningTimeMode.DETAILED, empty=True)
+    now = datetime(2026, 12, 17, 13, tzinfo=JST)
+    AvailabilityRepository(db).replace_available_times(
+        _USER,
+        [AvailableTime(day, start, end) for day in range(7)
+         for start, end in ((8 * 60 + 30, 9 * 60 + 30), (18 * 60, 23 * 60))],
+    )
+    with transaction(db) as conn:
+        conn.execute("UPDATE study_targets SET title = ? WHERE id = ?", ("数学リベンジャーズ", math_id))
+        for day, hour, minute, first, last in ((17, 18, 0, 12, 13), (18, 8, 30, 14, 15),
+                                               (19, 8, 30, 16, 17), (20, 8, 30, 18, 20)):
+            start = datetime(2026, 12, day, hour, minute, tzinfo=JST)
+            conn.execute(
+                """INSERT INTO plan_items (plan_id, study_target_id, start_at, end_at,
+                       origin, planned_minutes, range_start, range_end, created_at)
+                   VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 30, ?, ?, ?)""",
+                (plan_id, math_id, to_db_utc(start), to_db_utc(start + timedelta(minutes=30)),
+                 first, last, to_db_utc(_NOW)),
+            )
+    return db, plan_id, math_id, now
+
+
+def test_chat_moves_material_to_free_later_time_and_previews_related_changes(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    app = _app(db, monkeypatch, lambda: now)
+    before = _items(db, plan_id)
+
+    _send(app, "今日の数学リベンジャーズを明日の20:00に移して")
+    reply = _messages(app)[-1]
+    assert "変更後 12/18 20:00〜20:30" in reply
+    assert "12/18 08:30〜09:00" in reply and "12/18 20:30〜21:00" in reply
+    assert "教材の順番を守るため" in reply
+    assert _items(db, plan_id) == before
+
+    _click(app, "別の日を指定する")
+    _send(app, "12/18の22:00")
+    assert "変更後 12/18 22:00〜22:30" in _messages(app)[-1]
+    assert "12/18 22:30〜23:00" in _messages(app)[-1]
+    assert _items(db, plan_id) == before
+    _click(app, "反映する")
+    after = _items(db, plan_id)
+    assert [item.id for item in after] == [item.id for item in before]
+    assert [item.range_start for item in after] == [12, 14, 16, 18]
+    assert after[0].start_at == datetime(2026, 12, 18, 22, tzinfo=JST)
+    assert after[1].start_at == datetime(2026, 12, 18, 22, 30, tzinfo=JST)
+    assert after[2:] == before[2:]
+    assert "関連する1件" in _messages(app)[-1]
+    assert StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id) == {}
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 2
+    api.assert_not_called()
+
+
+def test_material_move_shifts_multiple_successors_across_days_and_respects_busy_time(tmp_path):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    AvailabilityRepository(db).add_busy_event(
+        _USER, BusyEvent(datetime(2026, 12, 18, 20, 30, tzinfo=JST),
+                         datetime(2026, 12, 18, 23, tzinfo=JST)),
+    )
+    before = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=before[0].id, now=now,
+        destination=now.date() + timedelta(days=1), requested_time=RequestedTime(time(20)),
+    )
+    assert [(old.id, new.start_at) for old, new in change.additional_moves] == [
+        (before[1].id, datetime(2026, 12, 19, 8, 30, tzinfo=JST)),
+        (before[2].id, datetime(2026, 12, 19, 9, tzinfo=JST)),
+    ]
+    service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    after = _items(db, plan_id)
+    assert after[-1] == before[-1]
+    assert all(left.end_at <= right.start_at for left, right in pairwise(after))
+    assert [(item.id, item.range_start, item.range_end, item.planned_minutes) for item in after] == [
+        (item.id, item.range_start, item.range_end, item.planned_minutes) for item in before
+    ]
+
+
+def test_material_move_earlier_shifts_predecessor_to_latest_free_slot(tmp_path):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    before = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=before[2].id, now=now,
+        destination=now.date(), requested_time=RequestedTime(time(20)),
+    )
+    assert [(old.id, new.start_at) for old, new in change.additional_moves] == [
+        (before[1].id, datetime(2026, 12, 17, 19, 30, tzinfo=JST)),
+    ]
+    service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    assert [item.id for item in _items(db, plan_id)] == [item.id for item in before]
+
+
+@pytest.mark.parametrize("blocker", ["fixed", "deadline", "busy", "occupied", "outside"])
+def test_material_move_rejects_real_constraints_without_writing(tmp_path, blocker):
+    db, plan_id, math_id, now = _seed_material_schedule(tmp_path)
+    original, successor, *_ = _items(db, plan_id)
+    requested = time(20)
+    match = "教材の順番"
+    if blocker == "fixed":
+        with transaction(db) as conn:
+            conn.execute("UPDATE plan_items SET origin = 'USER_MODIFIED' WHERE id = ?", (successor.id,))
+    elif blocker == "deadline":
+        GoalRepository(db).create(Goal(
+            id=0, participant_id=_USER, study_target_id=math_id, goal_type=GoalType.TEST,
+            title="締切", importance=Importance.HIGH,
+            deadline_at=datetime(2026, 12, 18, 20, 30, tzinfo=JST), ranges=[GoalRange(14, 15)],
+        ))
+    elif blocker == "busy":
+        AvailabilityRepository(db).add_busy_event(
+            _USER, BusyEvent(datetime(2026, 12, 18, 20, tzinfo=JST), datetime(2026, 12, 18, 21, tzinfo=JST)),
+        )
+        match = "学習できない予定"
+    elif blocker == "occupied":
+        requested, match = time(8, 30), "別の学習予定"
+    else:
+        requested, match = time(17, 30), "学習可能時間"
+    before = _items(db, plan_id)
+    with pytest.raises(RemainingStudyError, match=match):
+        RemainingStudyService(db).propose_scheduled(
+            participant_id=_USER, item_id=original.id, now=now,
+            destination=now.date() + timedelta(days=1), requested_time=RequestedTime(requested),
+        )
+    assert _items(db, plan_id) == before
+
+
+def test_material_move_rechecks_all_related_items_before_applying(tmp_path):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    first, successor, *_ = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=first.id, now=now,
+        destination=now.date() + timedelta(days=1), requested_time=RequestedTime(time(20)),
+    )
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET origin = 'USER_MODIFIED' WHERE id = ?", (successor.id,))
+    before = _items(db, plan_id)
+    with pytest.raises(RemainingStudyError):
+        service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    assert _items(db, plan_id) == before
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 0
+
+
+def test_material_move_rolls_back_every_update_when_related_save_fails(tmp_path, monkeypatch):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    before = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=before[0].id, now=now,
+        destination=now.date() + timedelta(days=1), requested_time=RequestedTime(time(20)),
+    )
+    save = PlanItemLifecycleRepository.replace_in_transaction
+
+    def fail_on_related(repository, connection, *, participant_id, previous, updated, now):
+        if previous.id == before[1].id:
+            raise sqlite3.OperationalError("simulated related update failure")
+        save(repository, connection, participant_id=participant_id, previous=previous, updated=updated, now=now)
+
+    monkeypatch.setattr(PlanItemLifecycleRepository, "replace_in_transaction", fail_on_related)
+    with pytest.raises(sqlite3.OperationalError):
+        service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    assert _items(db, plan_id) == before
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plan_item_adjustments").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("requested_time,expected_start", [(None, time(9)), (RequestedTime(time(16, 1), True), time(16, 5))])
+def test_material_move_finds_free_slot_for_date_or_after_time_request(tmp_path, requested_time, expected_start):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    AvailabilityRepository(db).add_extra_available_time(
+        _USER, ExtraAvailableTime(datetime(2026, 12, 18, 16, tzinfo=JST), datetime(2026, 12, 18, 17, tzinfo=JST)),
+    )
+    before = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=before[0].id, now=now,
+        destination=now.date() + timedelta(days=1), requested_time=requested_time,
+    )
+    assert change.replacement.start_at.astimezone(JST).time() == expected_start
+    assert len(change.additional_moves) == 1
+    service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    assert [item.id for item in _items(db, plan_id)] == [item.id for item in before]
+
+
+def test_material_move_cannot_push_successors_past_next_plan_boundary(tmp_path):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    with transaction(db) as conn:
+        conn.execute(
+            """INSERT INTO plans (participant_id, version_no, created_at, effective_from,
+                   horizon_end, source_planning_data_version, planning_time_mode)
+               SELECT participant_id, 2, created_at, ?, horizon_end, source_planning_data_version,
+                   planning_time_mode FROM plans WHERE id = ?""",
+            (to_db_utc(datetime(2026, 12, 19, tzinfo=JST)), plan_id),
+        )
+    before = _items(db, plan_id)
+    with pytest.raises(RemainingStudyError, match="教材の順番"):
+        RemainingStudyService(db).propose_scheduled(
+            participant_id=_USER, item_id=before[0].id, now=now,
+            destination=now.date() + timedelta(days=1), requested_time=RequestedTime(time(22, 30)),
+        )
+    assert _items(db, plan_id) == before
+
+
+def test_material_move_warns_when_related_change_passes_best_effort_deadline(tmp_path):
+    db, plan_id, math_id, now = _seed_material_schedule(tmp_path)
+    goal_id = GoalRepository(db).create(Goal(
+        id=0, participant_id=_USER, study_target_id=math_id, goal_type=GoalType.TEST,
+        title="締切", importance=Importance.HIGH,
+        deadline_at=datetime(2026, 12, 18, 20, 30, tzinfo=JST), ranges=[GoalRange(14, 15)],
+    ))
+    with transaction(db) as conn:
+        attempt_id = conn.execute(
+            """INSERT INTO plan_generation_attempts (participant_id, operation_type,
+                   source_planning_data_version, status, stage, started_at, updated_at, resulting_plan_id)
+               VALUES (?, 'INITIAL', 0, 'SUCCEEDED', 'SCHEDULING', ?, ?, ?)""",
+            (_USER, to_db_utc(_NOW), to_db_utc(_NOW), plan_id),
+        ).lastrowid
+        conn.execute(
+            """INSERT INTO plan_goal_decisions (attempt_id, goal_id, mode, decision_source,
+                   individually_feasible, estimated_required_minutes, individual_shortage_minutes, created_at)
+               VALUES (?, ?, 'BEST_EFFORT', 'USER_CONFIRMED', 1, 30, 0, ?)""",
+            (attempt_id, goal_id, to_db_utc(_NOW)),
+        )
+    before = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=before[0].id, now=now,
+        destination=now.date() + timedelta(days=1), requested_time=RequestedTime(time(20)),
+    )
+    assert change.after_goal_deadline
+    assert change.additional_moves[0][1].end_at == datetime(2026, 12, 18, 21, tzinfo=JST)
+    service.approve_scheduled(participant_id=_USER, change=change, now=now)
+
+
+def test_chat_time_only_retry_keeps_requested_day_after_failure(tmp_path, monkeypatch, chat_api):
+    db, plan_id, _, now = _seed_material_schedule(tmp_path)
+    app = _app(db, monkeypatch, lambda: now)
+    before = _items(db, plan_id)
+    _send(app, "今日の数学リベンジャーズを明日の8:30に移して")
+    assert "別の学習予定" in _messages(app)[-1]
+    _click(app, "別の日を指定する")
+    _send(app, "12/18の17:30")
+    assert "学習可能時間" in _messages(app)[-1]
+    _send(app, "20:00")
+    assert "変更後 12/18 20:00〜20:30" in _messages(app)[-1]
+    assert _items(db, plan_id) == before
+
+
+def test_scheduled_five_minute_task_fits_five_minute_slot(tmp_path):
+    db, plan_id, now = _seed_preview_schedule(tmp_path)
+    AvailabilityRepository(db).replace_available_times(_USER, [AvailableTime(4, 18 * 60, 18 * 60 + 5)])
+    (original,) = _items(db, plan_id)
+    service = RemainingStudyService(db)
+    change = service.propose_scheduled(
+        participant_id=_USER, item_id=original.id, now=now,
+        destination=now.date() + timedelta(days=2), requested_time=RequestedTime(time(18)), minutes=5,
+    )
+    assert change.replacement.end_at - change.replacement.start_at == timedelta(minutes=5)
+    service.approve_scheduled(participant_id=_USER, change=change, now=now)
+    assert _items(db, plan_id) == [change.replacement]
 
 
 def test_daily_material_edit_preserves_order_of_sections(tmp_path):

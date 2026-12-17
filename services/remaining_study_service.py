@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from itertools import pairwise
 from math import ceil
 from pathlib import Path
 
 from db.connection import transaction
 from domain.enums import PlanItemOrigin, PlanningTimeMode, StudyResultStatus
 from domain.models import Goal, Plan, PlanItem, StudyResult, StudyTarget
-from domain.time_rules import JST, to_jst
-from planning.free_slot_builder import FreeSlotBuilder
+from domain.time_rules import JST, ceil_to_5_minutes, floor_to_5_minutes, to_jst
+from planning.free_slot_builder import FreeSlot, FreeSlotBuilder
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
@@ -100,6 +101,7 @@ class ScheduledPlanChange:
     target: StudyTarget
     exceeds_daily_target: bool
     after_goal_deadline: bool
+    additional_moves: tuple[tuple[PlanItem, PlanItem], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -341,6 +343,12 @@ class RemainingStudyService:
         detailed = original.start_at is not None
         if requested_time is not None and not detailed:
             raise RemainingStudyError("この計画は日付ごとに組まれているよ。日付を指定してね。")
+        if requested_time is not None and not requested_time.at_or_after and (
+            requested_time.start.minute % 5
+            or requested_time.start.second
+            or requested_time.start.microsecond
+        ):
+            raise RemainingStudyError("開始時刻は5分単位で指定してね。")
         if minutes is not None and (
             not 1 <= minutes <= 1440 or (detailed and minutes % 5)
         ):
@@ -355,7 +363,7 @@ class RemainingStudyService:
         if minutes is not None and destination is None and requested_time is None and original.start_at:
             requested_time = RequestedTime(to_jst(original.start_at).time())
         days = (
-            (first_day + timedelta(days=offset) for offset in range((end_day - first_day).days + 1))
+            tuple(first_day + timedelta(days=offset) for offset in range((end_day - first_day).days + 1))
             if search_alternatives else (first_day,)
         )
         work = replace(
@@ -366,6 +374,8 @@ class RemainingStudyService:
             else PlanItemOrigin.USER_MODIFIED,
             planned_minutes=minutes if minutes is not None else original.planned_minutes,
         )
+        replacement = None
+        additional_moves: tuple[tuple[PlanItem, PlanItem], ...] = ()
         for day in days:
             if search_alternatives and not detailed and day == source_day:
                 continue
@@ -374,20 +384,49 @@ class RemainingStudyService:
                 moving=True, avoid_original=search_alternatives,
             )
             if replacement is not None:
-                if (
-                    replacement.start_at == original.start_at
-                    and replacement.study_date == original.study_date
-                    and replacement.planned_minutes == original.planned_minutes
-                ):
-                    raise RemainingStudyError("その予定はすでに、指定された日程と時間に入っているよ。")
-                return ScheduledPlanChange(
-                    participant_id, context.version, original, replacement, context.target,
-                    self._exceeds_daily_target(context, replacement, exclude_original=True),
-                    any(
-                        self._misses_deadline(replacement, deadline)
-                        for deadline in self._deadlines(context, replacement)
-                    ),
+                break
+
+        order_conflict = False
+        if replacement is None and detailed and work.range_start is not None:
+            for day in days:
+                replacement, additional_moves, conflict = self._place_with_material_moves(
+                    participant_id, context, work, day, now, requested_time,
+                    avoid_original=search_alternatives,
                 )
+                order_conflict = order_conflict or conflict
+                if replacement is not None:
+                    break
+
+        if replacement is not None:
+            if (
+                replacement.start_at == original.start_at
+                and replacement.study_date == original.study_date
+                and replacement.planned_minutes == original.planned_minutes
+            ):
+                raise RemainingStudyError("その予定はすでに、指定された日程と時間に入っているよ。")
+            return ScheduledPlanChange(
+                participant_id, context.version, original, replacement, context.target,
+                self._exceeds_daily_target(context, replacement, exclude_original=True),
+                any(
+                    self._misses_deadline(task, deadline)
+                    for task in (replacement, *(updated for _, updated in additional_moves))
+                    for deadline in self._deadlines(context, task)
+                ),
+                additional_moves,
+            )
+        if order_conflict:
+            raise RemainingStudyError(
+                "希望の日程に空きはあるけれど、教材の順番を守るために必要な前後の予定を調整できなかったよ。"
+                "学習できる時間、締切、変更済みの予定も考慮しているよ。別の日時を指定してね。"
+            )
+        if detailed and not search_alternatives:
+            if requested_time is not None and not requested_time.at_or_after:
+                raise RemainingStudyError(
+                    self._exact_time_failure(participant_id, context, work, first_day, now, requested_time)
+                )
+            raise RemainingStudyError(
+                "希望の日程に必要な学習時間を確保できなかったよ。学習できる時間、他の予定、締切を確認して、別の日時を指定してね。"
+            )
         raise RemainingStudyError(
             "空き時間や教材の順番、締切を確認したけれど、その条件で入れられる枠が見つからなかったよ。"
         )
@@ -407,10 +446,12 @@ class RemainingStudyService:
             )
             if current != change:
                 raise RemainingStudyError("計画や記録が変わったので、変更案を作り直してね。")
-            PlanItemLifecycleRepository(self._db_path).replace_in_transaction(
-                connection, participant_id=participant_id, previous=change.original,
-                updated=item, now=now,
-            )
+            repository = PlanItemLifecycleRepository(self._db_path)
+            for previous, updated in ((change.original, item), *change.additional_moves):
+                repository.replace_in_transaction(
+                    connection, participant_id=participant_id, previous=previous,
+                    updated=updated, now=now,
+                )
 
     def _context(
         self, participant_id: str, item_id: int, now: datetime, *, scheduled: bool = False
@@ -574,18 +615,13 @@ class RemainingStudyService:
                 start, end = max(start, within[0]), min(end, within[1])
             if start >= end:
                 return None
-            availability = AvailabilityRepository(self._db_path)
-            slots = FreeSlotBuilder().build(
-                window_start=start,
-                window_end=end,
-                weekly_available_times=availability.list_available_times(
-                    participant_id
-                ),
-                extra_available_times=availability.list_extra_available_times(
-                    participant_id
-                ),
-                busy_events=availability.list_busy_events(participant_id),
-                fixed_plan_items=outstanding + ([context.original] if avoid_original else []),
+            fixed_items = (
+                [item for item in context.items if not item.is_cancelled and item.id != work.id]
+                if moving else outstanding
+            )
+            slots = self._available_slots(
+                participant_id, start, end,
+                fixed_items + ([context.original] if avoid_original else []),
             )
             duration = ceil(work.planned_minutes / 5) * 5
             slot = next(
@@ -655,6 +691,185 @@ class RemainingStudyService:
         ):
             return None
         return proposed
+
+    def _available_slots(
+        self,
+        participant_id: str,
+        start: datetime,
+        end: datetime,
+        fixed_items: list[PlanItem],
+    ) -> list[FreeSlot]:
+        if start >= end:
+            return []
+        availability = AvailabilityRepository(self._db_path)
+        return FreeSlotBuilder().build(
+            window_start=start,
+            window_end=end,
+            weekly_available_times=availability.list_available_times(participant_id),
+            extra_available_times=availability.list_extra_available_times(participant_id),
+            busy_events=availability.list_busy_events(participant_id),
+            fixed_plan_items=fixed_items,
+            minimum_slot_minutes=5,
+        )
+
+    def _hard_deadline_end(self, context: _RemainingContext, task: PlanItem) -> datetime:
+        deadlines = [context.end]
+        if context.target.deadline_date is not None:
+            deadlines.append(datetime.combine(context.target.deadline_date + timedelta(days=1), time.min, JST))
+        for goal in self._relevant_goals(context, task):
+            if goal.id not in context.best_effort_ids:
+                day, exact = self._goal_deadline(goal)
+                deadlines.append(exact or datetime.combine(day + timedelta(days=1), time.min, JST))
+        return min(deadlines)
+
+    def _exact_time_failure(
+        self, participant_id: str, context: _RemainingContext, work: PlanItem,
+        day: date, now: datetime, requested_time: RequestedTime,
+    ) -> str:
+        start = datetime.combine(day, requested_time.start, JST)
+        end = start + timedelta(minutes=ceil(work.planned_minutes / 5) * 5)
+        day_end = datetime.combine(day + timedelta(days=1), time.min, JST)
+        if start < max(now, context.plan.effective_from) or end > min(day_end, context.end):
+            return "指定時刻から学習を終えるまでの時間が、これからの計画期間の中に収まらないよ。"
+        if end > self._hard_deadline_end(context, work):
+            return "指定時刻に始めると、教材や目標の締切までに学習を終えられないよ。"
+        if any(
+            item.id != work.id and not item.is_cancelled
+            and item.start_at is not None and item.end_at is not None
+            and item.start_at < end and start < item.end_at
+            for item in context.items
+        ):
+            return "指定した時間帯は別の学習予定と重なっているよ。別の時刻を指定してね。"
+        if any(
+            event.start_at < end and start < event.end_at
+            for event in AvailabilityRepository(self._db_path).list_busy_events(participant_id)
+        ):
+            return "指定した時間帯は学習できない予定と重なっているよ。別の時刻を指定してね。"
+        return "指定時刻から必要な学習時間が、設定されている学習可能時間に収まらないよ。"
+
+    def _place_with_material_moves(
+        self,
+        participant_id: str,
+        context: _RemainingContext,
+        work: PlanItem,
+        day: date,
+        now: datetime,
+        requested_time: RequestedTime | None,
+        *,
+        avoid_original: bool,
+    ) -> tuple[PlanItem | None, tuple[tuple[PlanItem, PlanItem], ...], bool]:
+        """Try a free requested slot, then restore material order around it."""
+        day_start = datetime.combine(day, time.min, JST)
+        earliest = max(now, context.plan.effective_from)
+        start = max(day_start, earliest)
+        end = min(day_start + timedelta(days=1), self._hard_deadline_end(context, work))
+        preferred = datetime.combine(day, requested_time.start, JST) if requested_time else None
+        if preferred is not None:
+            start = max(start, preferred)
+
+        other_items = [item for item in context.items if not item.is_cancelled and item.id != work.id]
+        anchor_slots = self._available_slots(
+            participant_id, start, end,
+            other_items + ([context.original] if avoid_original else []),
+        )
+        duration = timedelta(minutes=ceil(work.planned_minutes / 5) * 5)
+        exact_time = preferred if requested_time and not requested_time.at_or_after else None
+        anchor_slots = [
+            slot for slot in anchor_slots
+            if slot.end_at - slot.start_at >= duration
+            and (exact_time is None or slot.start_at == exact_time)
+        ]
+        if not anchor_slots:
+            return None, (), False
+
+        ordered = [work] + [
+            item for item in context.outstanding
+            if item.id != work.id and item.study_target_id == work.study_target_id
+            and item.range_start is not None
+        ]
+        if any(item.range_start is None or item.range_end is None for item in ordered):
+            return None, (), True
+        ordered.sort(key=lambda item: (item.range_start or 0, item.id))
+        for previous, following in pairwise(ordered):
+            assert previous.range_end is not None and following.range_start is not None
+            if previous.range_end >= following.range_start:
+                return None, (), True
+        index = next(index for index, item in enumerate(ordered) if item.id == work.id)
+        movable_ids = {
+            item.id for item in ordered if item.id != work.id
+            and item.origin == PlanItemOrigin.SYSTEM_GENERATED
+            and item.start_at is not None and item.start_at > now
+            and item.end_at == item.start_at + timedelta(minutes=item.planned_minutes)
+            and item.planned_minutes % 5 == 0
+            and item.range_start is not None and item.range_end is not None
+            and (context.target.next_position is None or item.range_start >= context.target.next_position)
+            and all(
+                any(span.start_position <= position <= span.end_position for span in context.target.ranges)
+                for position in range(item.range_start, item.range_end + 1)
+            )
+        }
+        # Only related, unstarted generated tasks may be automatically adjusted.
+        # Existing manual changes and all other tasks remain fixed obstacles.
+        free_slots = self._available_slots(
+            participant_id, earliest, context.end,
+            [item for item in other_items if item.id not in movable_ids],
+        )
+        for slot in anchor_slots:
+            begins = slot.start_at
+            while begins + duration <= slot.end_at:
+                anchor = replace(
+                    work, start_at=begins, end_at=begins + duration,
+                    planned_minutes=int(duration.total_seconds() // 60),
+                )
+                moves = self._restore_material_order(
+                    context, anchor, ordered[:index], ordered[index + 1:], movable_ids, free_slots,
+                )
+                if moves is not None:
+                    return anchor, moves, True
+                if exact_time is not None:
+                    break
+                begins += timedelta(minutes=5)
+        return None, (), True
+
+    def _restore_material_order(
+        self,
+        context: _RemainingContext,
+        anchor: PlanItem,
+        before: list[PlanItem],
+        after: list[PlanItem],
+        movable_ids: set[int],
+        free_slots: list[FreeSlot],
+    ) -> tuple[tuple[PlanItem, PlanItem], ...] | None:
+        assert anchor.start_at is not None and anchor.end_at is not None
+        moves = []
+        for backwards, tasks, boundary in (
+            (True, list(reversed(before)), anchor.start_at),
+            (False, after, anchor.end_at),
+        ):
+            for task in tasks:
+                assert task.start_at is not None and task.end_at is not None
+                updated = task
+                if (backwards and task.end_at > boundary) or (not backwards and task.start_at < boundary):
+                    if task.id not in movable_ids:
+                        return None
+                    deadline = self._hard_deadline_end(context, task)
+                    duration = timedelta(minutes=task.planned_minutes)
+                    for slot in reversed(free_slots) if backwards else free_slots:
+                        start = slot.start_at if backwards else max(slot.start_at, ceil_to_5_minutes(boundary))
+                        end = min(slot.end_at, floor_to_5_minutes(deadline))
+                        if backwards:
+                            end = min(end, floor_to_5_minutes(boundary))
+                        if end - start >= duration:
+                            begins = end - duration if backwards else start
+                            updated = replace(task, start_at=begins, end_at=begins + duration)
+                            moves.append((task, updated))
+                            break
+                    else:
+                        return None
+                next_boundary = updated.start_at if backwards else updated.end_at
+                assert next_boundary is not None
+                boundary = next_boundary
+        return tuple(sorted(moves, key=lambda pair: pair[0].range_start or 0))
 
     @staticmethod
     def _relevant_goals(context: _RemainingContext, work: PlanItem) -> list[Goal]:

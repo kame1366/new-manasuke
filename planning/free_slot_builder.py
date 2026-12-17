@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import (
-    date,
     datetime,
     time,
     timedelta,
@@ -26,7 +25,6 @@ from domain.time_rules import (
     split_at_midnight,
     to_jst,
 )
-
 
 MINIMUM_SLOT_MINUTES = 10
 
@@ -111,6 +109,7 @@ class FreeSlotBuilder:
         fixed_plan_items: Sequence[
             PlanItem
         ],
+        minimum_slot_minutes: int = MINIMUM_SLOT_MINUTES,
     ) -> list[FreeSlot]:
         """
         FreeSlotを構築する。
@@ -122,7 +121,7 @@ class FreeSlotBuilder:
         4. BusyEvent / fixed PlanItemをsubtract
         5. midnightでsplit
         6. start ceil5 / end floor5
-        7. 10分未満drop
+        7. minimum_slot_minutes未満drop（既定は10分）
         """
 
         ensure_aware(
@@ -252,7 +251,7 @@ class FreeSlotBuilder:
 
             if (
                 duration_minutes
-                < MINIMUM_SLOT_MINUTES
+                < minimum_slot_minutes
             ):
                 continue
 
@@ -442,6 +441,8 @@ class FreeSlotBuilder:
         ):
             if plan_item.is_cancelled:
                 continue
+
+            assert plan_item.start_at is not None and plan_item.end_at is not None
 
             clipped = (
                 FreeSlotBuilder

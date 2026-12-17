@@ -550,6 +550,7 @@ class ChatCompanion:
             self._set_adjustment(
                 replace(
                     state, phase="date", proposal=None, split_after=split_after,
+                    requested_day=destination if state.scheduled else state.requested_day,
                     requested_time=None if state.scheduled else state.requested_time,
                 )
             )
@@ -574,10 +575,19 @@ class ChatCompanion:
                 f"変更前 {self._when(change.original)}",
                 f"変更後 {self._when(change.replacement)}",
             ]
+            if change.additional_moves:
+                lines.append("教材の順番を守るため、次の予定も一緒に調整するよ。")
+                for previous, updated in change.additional_moves:
+                    related_task = format_plan_item_work(item=previous, target=change.target)
+                    lines.append(
+                        f"- {related_task}　{self._when(previous)} → {self._when(updated)}"
+                    )
             if change.exceeds_daily_target:
                 lines.append("変更先の日は、設定した学習時間の目安を超えるよ。")
             if change.after_goal_deadline:
                 lines.append("この日程は、必須条件にしていない締切より後になるよ。")
+            if change.additional_moves:
+                lines.append("この内容をまとめて反映する？")
             self._offer("adjustment", "\n\n".join(lines), _APPLY, _CHANGE_DAY, _CANCEL)
             return
         lines = [
@@ -648,7 +658,10 @@ class ChatCompanion:
         if isinstance(state.proposal, ScheduledPlanChange):
             item = state.proposal.replacement
             task = format_plan_item_work(item=item, target=state.proposal.target)
-            self._reply(f"「{task}」を{self._when(item)}に変更したよ。", None)
+            reply = f"「{task}」を{self._when(item)}に変更したよ。"
+            if state.proposal.additional_moves:
+                reply += f" 教材の順番を守るため、関連する{len(state.proposal.additional_moves)}件の予定も調整したよ。"
+            self._reply(reply, None)
         else:
             self._reply("選んだ日程に残りを反映したよ。学習計画で確認できるよ。", None)
 
