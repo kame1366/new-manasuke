@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, time, timedelta
+from html import escape
 
 import streamlit as st
 
@@ -65,21 +67,33 @@ db_path = get_db_path()
 
 create_flash_key = f"study_target_create_{participant_id}_flash"
 edit_flash_key = f"study_target_edit_{participant_id}_flash"
-archive_flash_key = f"archive_settings_{participant_id}_flash"
+archive_prefix = f"archive_settings_{participant_id}"
+archive_flash_key = f"{archive_prefix}_flash"
+archive_pending_key = f"{archive_prefix}_pending"
+archive_operation_key = f"{archive_prefix}_operation"
+archive_error_key = f"{archive_prefix}_error"
 time_settings_flash_key = f"planning-time-settings-flash-{participant_id}"
 weekly_copied_key = f"weekly_{participant_id}_copied"
 weekly_saved_key = f"weekly_{participant_id}_saved"
 event_flash_key = f"dated_events_{participant_id}_flash"
 
+if st.session_state.get(archive_flash_key):
+    # Streamlit は表示中のトーストをデルタの位置で重複判定する。
+    # 連続操作でも各通知を表示できるよう、操作ごとに異なる位置を使う。
+    archive_flash_index_key = f"{archive_prefix}_flash_index"
+    archive_flash_index = st.session_state.get(archive_flash_index_key, 0)
+    archive_notifications = st.container(gap=None)
+    for _ in range(archive_flash_index):
+        archive_notifications.empty()
+    show_flash(archive_flash_key, container=archive_notifications)
+    st.session_state[archive_flash_index_key] = archive_flash_index + 1
+
 show_flash(create_flash_key)
 show_flash(edit_flash_key)
-show_flash(archive_flash_key)
 show_flash(time_settings_flash_key, message="時間設定を保存しました。")
 show_flash(weekly_copied_key, message="選択した曜日に時間帯をコピーしました。")
 show_flash(weekly_saved_key, message="学習可能時間を保存しました。")
 show_flash(event_flash_key)
-
-render_chat(participant_id=participant_id, db_path=db_path)
 
 
 def refresh_settings_versions_after_save() -> int:
@@ -210,11 +224,20 @@ else:
 
     if needs_review:
         st.info(
-            "変更した設定を反映するには、"
-            "学習計画ページで再計画してください。"
+            "変更した設定は次回の計画作成・再計画で反映されます。"
+            "必要に応じて学習計画ページで再計画してください。"
         )
 
 try:
+    render_chat(participant_id=participant_id, db_path=db_path)
+
+    # 一覧を読み込む前の版を、行の操作と確認に紐づける。
+    archive_list_version = ParticipantRepository(db_path).get_planning_data_version(
+        participant_id
+    )
+    if archive_list_version is None:
+        raise RuntimeError("参加者情報が見つかりません。")
+
     study_targets = (
         study_target_repository
         .list_by_participant(
@@ -249,12 +272,18 @@ try:
             participant_id
         )
     )
-
-except Exception:
-    st.error(
-        "学習設定を読み込めませんでした。"
+    participant_time_settings = ParticipantRepository(db_path).get_time_settings(
+        participant_id
     )
 
+except Exception:
+    logging.getLogger(__name__).exception("Failed to load learning settings")
+    st.session_state.pop(archive_pending_key, None)
+    st.session_state.pop(archive_operation_key, None)
+    st.error("学習設定を読み込めませんでした。")
+    if st.button("最新の学習設定を読み込む", key=f"{archive_prefix}_retry_load"):
+        st.session_state.pop(archive_error_key, None)
+        st.rerun()
     st.stop()
 
 
@@ -268,10 +297,6 @@ active_study_targets = [
     for target in study_targets
     if target.archived_at is None
 ]
-participant_time_settings = ParticipantRepository(
-    db_path
-).get_time_settings(participant_id)
-
 archived_study_targets = [
     target
     for target in study_targets
@@ -887,188 +912,173 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
 
 
 with tab_archive:
-    # =====================================================
-    # StudyTarget Archive Editor
-    # =====================================================
-
+    st.html("""
+        <style>
+        @media (max-width: 480px) {
+            .st-key-archive-confirmation-actions {
+                max-width: calc(100% - 8rem);
+            }
+        }
+        </style>
+        """)
     archive_service = StudyTargetArchiveService(db_path)
+    archive_state_key = f"{archive_prefix}_state"
 
-    archive_prefix = f"archive_settings_{participant_id}"
-    archive_version_key = f"{archive_prefix}_version"
-    archive_revision_key = f"{archive_prefix}_revision"
+    def clear_archive_confirmation() -> None:
+        st.session_state.pop(archive_pending_key, None)
 
-    if archive_revision_key not in st.session_state:
-        st.session_state[archive_revision_key] = 0
+    def open_archive_confirmation(target_id: int, version: int) -> None:
+        st.session_state[archive_pending_key] = (target_id, version)
 
-    if archive_version_key not in st.session_state:
-        current_version = ParticipantRepository(
-            db_path
-        ).get_planning_data_version(participant_id)
+    def queue_archive_operation(target: StudyTarget, version: int, restore: bool) -> None:
+        # コールバックには操作ボタンを表示した時点の対象と版が渡される。
+        if restore or st.session_state.get(archive_pending_key) == (target.id, version):
+            st.session_state[archive_operation_key] = (target, version, restore)
 
-        if current_version is None:
-            st.error("参加者情報が見つかりません。")
-            st.stop()
+    def reload_archive_settings() -> None:
+        clear_archive_confirmation()
+        st.session_state.pop(archive_operation_key, None)
+        st.session_state.pop(archive_error_key, None)
 
-        st.session_state[archive_version_key] = current_version
-
-
-    def reset_archive_editor(
-        message: str | None = None,
-    ) -> None:
-        st.session_state[archive_revision_key] += 1
-        refresh_settings_versions_after_save()
-        st.session_state.pop(archive_version_key, None)
-
-        if message:
-            st.session_state[archive_flash_key] = message
-
-        st.rerun()
-
-
-    def run_archive_operation(
-        operation,
-        success_message: str,
-    ) -> None:
+    operation = st.session_state.pop(archive_operation_key, None)
+    if operation is not None:
+        target, expected_version, restore = operation
+        clear_archive_confirmation()
         try:
-            operation()
-
-        except (
-            ArchiveConflictError,
-            ArchiveOperationError,
-            ValueError,
-        ) as exc:
-            st.error(str(exc))
-
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "Archive operation failed"
-            )
-            st.error(
-                "アーカイブ・復元処理に失敗しました。"
-                "開発ログを確認してください。"
-            )
-
-        else:
-            reset_archive_editor(success_message)
-
-
-    def render_archive_form(
-        *,
-        action_key: str,
-        title: str,
-        options: list[int],
-        format_option,
-        confirm_label: str,
-        submit_label: str,
-        operation,
-        success_message: str,
-    ) -> None:
-        st.markdown(f"**{title}**")
-
-        if not options:
-            st.caption("対象となるデータはありません。")
-            return
-
-        revision = st.session_state[archive_revision_key]
-        form_prefix = (
-            f"{archive_prefix}_{revision}_{action_key}"
-        )
-
-        with st.form(key=f"{form_prefix}_form"):
-            selected_id = st.selectbox(
-                "対象を選択",
-                options=options,
-                format_func=format_option,
-                key=f"{form_prefix}_selected",
-            )
-
-            confirmed = st.checkbox(
-                confirm_label,
-                key=f"{form_prefix}_confirmed",
-            )
-
-            submitted = st.form_submit_button(
-                submit_label,
-            )
-
-        if submitted:
-            if not confirmed:
-                st.error(
-                    "操作内容を確認し、チェックを"
-                    "入れてください。"
-                )
-            else:
-                run_archive_operation(
-                    operation=lambda: operation(
-                        selected_id,
-                        st.session_state[archive_version_key],
-                    ),
-                    success_message=success_message,
-                )
-
-
-    st.subheader("アーカイブ・復元")
-
-    with st.expander("アーカイブ・復元の管理"):
-        st.markdown("### 学習タスクの管理")
-
-        render_archive_form(
-            action_key="archive_target",
-            title="学習タスクをアーカイブ",
-            options=[
-                target.id
-                for target in active_study_targets
-            ],
-            format_option=lambda target_id: (
-                targets_by_id[target_id].title
-            ),
-            confirm_label=(
-                "この学習タスクを今後の計画から"
-                "除外することを確認しました"
-            ),
-            submit_label="学習タスクをアーカイブ",
-            operation=lambda target_id, version: (
-                archive_service.archive_study_target(
-                    participant_id=participant_id,
-                    study_target_id=target_id,
-                    expected_version=version,
-                )
-            ),
-            success_message="学習タスクをアーカイブしました。",
-        )
-
-        st.divider()
-
-        render_archive_form(
-            action_key="restore_target",
-            title="学習タスクを復元",
-            options=[
-                target.id
-                for target in archived_study_targets
-            ],
-            format_option=lambda target_id: (
-                targets_by_id[target_id].title
-            ),
-            confirm_label=(
-                "この学習タスクを再び有効にすることを"
-                "確認しました"
-            ),
-            submit_label="学習タスクを復元",
-            operation=lambda target_id, version: (
+            if restore:
                 archive_service.restore_study_target(
                     participant_id=participant_id,
-                    study_target_id=target_id,
-                    expected_version=version,
+                    study_target_id=target.id,
+                    expected_version=expected_version,
                 )
-            ),
-            success_message="学習タスクを復元しました。",
+            else:
+                archive_service.archive_study_target(
+                    participant_id=participant_id,
+                    study_target_id=target.id,
+                    expected_version=expected_version,
+                )
+        except (ArchiveConflictError, ArchiveOperationError, ValueError) as exc:
+            st.session_state[archive_error_key] = str(exc)
+        except Exception:
+            logging.getLogger(__name__).exception("Archive operation failed")
+            st.session_state[archive_error_key] = "アーカイブ・復元処理に失敗しました。"
+        else:
+            action = "復元" if restore else "アーカイブ"
+            st.session_state[archive_flash_key] = f"{target.title}を{action}しました。"
+            try:
+                refresh_settings_versions_after_save()
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to refresh settings versions")
+                st.session_state[archive_error_key] = "最新の学習設定を読み込めませんでした。"
+            st.rerun()
+
+    state_labels = {
+        "active": f"学習中 {len(active_study_targets)}件",
+        "archived": f"アーカイブ済み {len(archived_study_targets)}件",
+    }
+    archive_state = st.segmented_control(
+        "学習タスクの状態",
+        options=list(state_labels),
+        format_func=state_labels.__getitem__,
+        default=(
+            "active" if active_study_targets or not archived_study_targets else "archived"
+        ),
+        required=True,
+        key=archive_state_key,
+        on_change=clear_archive_confirmation,
+        label_visibility="collapsed",
+        wrap=True,
+    )
+    showing_archived = archive_state == "archived"
+    visible_targets = archived_study_targets if showing_archived else active_study_targets
+
+    pending = st.session_state.get(archive_pending_key)
+    if pending is not None and (
+        pending[1] != archive_list_version
+        or pending[0] not in {target.id for target in active_study_targets}
+    ):
+        clear_archive_confirmation()
+        pending = None
+        st.session_state[archive_error_key] = (
+            "学習設定が別の操作で更新されました。最新の設定を読み込んでください。"
         )
 
-    if st.button(
-        "アーカイブ情報を再読み込み",
-        key=f"{archive_prefix}_reload",
-    ):
-        reset_archive_editor()
+    archive_error = st.session_state.get(archive_error_key)
+    if archive_error:
+        st.error(archive_error)
+        st.button(
+            "最新の学習設定を読み込む",
+            key=f"{archive_prefix}_reload",
+            on_click=reload_archive_settings,
+        )
+
+    if showing_archived:
+        st.caption(
+            "復元したタスクは次回の計画作成・再計画で対象になります。"
+            "関連目標の状態は維持されます。"
+        )
+    if not visible_targets:
+        st.info(
+            "アーカイブ済みのタスクはありません。"
+            if showing_archived else "学習中のタスクはありません。"
+        )
+
+    title_counts = Counter(target.title for target in visible_targets)
+    for target in visible_targets:
+        row_key = f"{archive_prefix}_target_{target.id}"
+        confirming = pending is not None and pending[0] == target.id and not showing_archived
+        with st.container(border=True, key=row_key, gap="xsmall"):
+            details, actions = st.columns([4, 1], vertical_alignment="center")
+            with details, st.container(gap="xxsmall"):
+                st.html(
+                    f'<strong style="overflow-wrap: anywhere">{escape(target.title)}</strong>'
+                )
+                metadata = ["教材" if target.kind == StudyTargetKind.MATERIAL else "テーマ"]
+                if target.deadline_date is not None:
+                    metadata.append(f"達成期限：{target.deadline_date:%Y/%m/%d}")
+                if title_counts[target.title] > 1:
+                    metadata.append(f"ID: {target.id}")
+                st.caption(" ｜ ".join(metadata))
+            with actions:
+                if showing_archived:
+                    st.button(
+                        "復元",
+                        key=f"{row_key}_restore",
+                        on_click=queue_archive_operation,
+                        args=(target, archive_list_version, True),
+                        disabled=bool(archive_error),
+                        width="content",
+                    )
+                elif not confirming:
+                    st.button(
+                        "アーカイブ",
+                        key=f"{row_key}_archive",
+                        on_click=open_archive_confirmation,
+                        args=(target.id, archive_list_version),
+                        disabled=bool(archive_error),
+                        width="content",
+                    )
+            if confirming:
+                st.caption(
+                    "次回の計画作成・再計画の対象から外れます。学習記録は残ります。"
+                    "関連する有効な目標がある場合は、一緒にアーカイブされます。"
+                )
+                with st.container(
+                    horizontal=True, wrap=True, key="archive-confirmation-actions"
+                ):
+                    st.button(
+                        "アーカイブする",
+                        key=f"{row_key}_confirm",
+                        type="primary",
+                        on_click=queue_archive_operation,
+                        args=(target, pending[1], False),
+                        disabled=bool(archive_error),
+                    )
+                    st.button(
+                        "取り消す",
+                        key=f"{row_key}_cancel",
+                        on_click=clear_archive_confirmation,
+                    )
 
 
 with tab_time:

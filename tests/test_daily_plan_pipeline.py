@@ -38,6 +38,7 @@ from services.plan_generation_application_service import (
 )
 from services.plan_version_status_service import PlanVersionStatusService
 from services.study_result_service import StudyResultService
+from services.study_target_archive_service import StudyTargetArchiveService
 from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
 
 
@@ -221,6 +222,57 @@ def test_daily_task_can_be_recorded_today_and_replanned_without_duplicate_range(
     assert updated_items
     assert min(item.range_start for item in updated_items) == 21
     assert all(item.range_start >= 21 for item in updated_items)
+
+
+def test_archived_task_is_excluded_from_explicit_replan_and_keeps_history(tmp_path):
+    db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
+    participant_id = "participant-daily"
+    targets = StudyTargetRepository(db_path)
+    participants = ParticipantRepository(db_path)
+    (original,) = targets.list_active_by_participant(participant_id)
+    initial = _generate(db_path)
+    plans = PlanRepository(db_path)
+    initial_items = plans.list_items(participant_id=participant_id, plan_id=initial.plan.id)
+    today_item = min(initial_items, key=lambda item: item.study_date)
+    StudyResultService(db_path=db_path).record(
+        participant_id=participant_id,
+        plan_item_id=today_item.id,
+        status=StudyResultStatus.PARTIAL,
+        actual_end_position=today_item.range_start + 9,
+        now=datetime(2026, 12, 15, 10, 5, tzinfo=JST),
+    )
+    results = StudyResultRepository(db_path)
+    recorded = results.get_by_plan_item(participant_id=participant_id, plan_item_id=today_item.id)
+    progress = targets.get_by_id(participant_id, original.id)
+    assert recorded is not None
+    assert progress is not None and progress.next_position == 11
+    other_id = targets.create(StudyTarget(
+        id=0, participant_id=participant_id, kind=StudyTargetKind.MATERIAL,
+        title="英語ワーク", unit_type=UnitType.PAGE, next_position=1,
+        estimated_minutes_per_unit=3, ranges=[StudyTargetRange(0, 1, 30)],
+    ))
+    archive = StudyTargetArchiveService(db_path)
+    archive.archive_study_target(
+        participant_id=participant_id, study_target_id=original.id,
+        expected_version=participants.get_planning_data_version(participant_id),
+    )
+    assert len(plans.list_by_participant(participant_id)) == 1
+    assert plans.list_items(participant_id=participant_id, plan_id=initial.plan.id) == initial_items
+
+    updated = PlanGenerationApplicationService(db_path=db_path).generate(
+        participant_id=participant_id,
+        operation_type=PlanOperationType.REPLAN_TOMORROW,
+        now=datetime(2026, 12, 15, 10, 10, tzinfo=JST),
+    )
+    assert updated.succeeded
+    updated_items = plans.list_items(participant_id=participant_id, plan_id=updated.plan.id)
+    assert {item.study_target_id for item in updated_items} == {other_id}
+    archive.restore_study_target(
+        participant_id=participant_id, study_target_id=original.id,
+        expected_version=participants.get_planning_data_version(participant_id),
+    )
+    assert targets.get_by_id(participant_id, original.id) == progress
+    assert results.get_by_plan_item(participant_id=participant_id, plan_item_id=today_item.id) == recorded
 
 
 def test_daily_today_task_blocks_replan_until_result_is_recorded(tmp_path):

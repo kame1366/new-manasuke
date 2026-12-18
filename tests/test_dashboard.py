@@ -565,17 +565,30 @@ def test_study_target_creation_uses_latest_planning_version(
 def test_archive_settings_only_manages_study_targets(
     monkeypatch,
     tmp_path,
-    theme_target,
+    material_target,
     goal,
 ):
     db_path = tmp_path / "archive-settings.db"
     run_migrations(db_path)
-    participant_id = theme_target.participant_id
-    ParticipantRepository(db_path).create(participant_id, now_jst())
+    participant_id = material_target.participant_id
+    participants = ParticipantRepository(db_path)
+    participants.create(participant_id, now_jst())
     targets = StudyTargetRepository(db_path)
     deadline = now_jst().date() + timedelta(days=7)
-    target_id = targets.create(replace(theme_target, deadline_date=deadline))
-    GoalRepository(db_path).create(replace(goal, study_target_id=target_id))
+    title = "長い日本語の学習タスク名" * 10
+    original = replace(
+        material_target,
+        title=title,
+        deadline_date=deadline,
+        next_position=4,
+        ranges=[StudyTargetRange(0, 1, 10), StudyTargetRange(1, 20, 30)],
+    )
+    target_id = targets.create(original)
+    other_id = targets.create(replace(original, deadline_date=None))
+    goals = GoalRepository(db_path)
+    goals.create(replace(goal, study_target_id=target_id))
+    _insert_active_plan(db_path, participant_id)
+    initial_version = participants.get_planning_data_version(participant_id)
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
 
     app = AppTest.from_file(
@@ -585,48 +598,208 @@ def test_archive_settings_only_manages_study_targets(
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.query_params["section"] = "archive"
     app.run()
-
     assert not app.exception
+    prefix = f"archive_settings_{participant_id}"
+    row = f"{prefix}_target_{target_id}"
+    other_row = f"{prefix}_target_{other_id}"
+    state_key = f"{prefix}_state"
+
     archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
-    (manager,) = archive_tab.expander
-    assert not manager.tabs
-    assert [field.options for field in manager.selectbox] == [[theme_target.title]]
-    assert not any("目標" in field.value for field in manager.markdown)
-    (archive_button,) = manager.button
-    assert archive_button.label == "学習タスクをアーカイブ"
-    archive_button.click().run()
-    assert any("チェックを入れてください。" in error.value for error in app.error)
+    assert not archive_tab.expander
+    assert not archive_tab.selectbox
+    assert not archive_tab.checkbox
+    assert app.segmented_control(key=state_key).options == ["学習中 2件", "アーカイブ済み 0件"]
+    assert app.segmented_control(key=state_key).value == "active"
+    assert any(deadline.strftime("%Y/%m/%d") in c.value for c in archive_tab.caption)
+    assert app.button(key=f"{row}_archive").label == "アーカイブ"
+
+    app.button(key=f"{row}_archive").click().run()
+    assert app.button(key=f"{row}_confirm").label == "アーカイブする"
+    assert not any(button.key == f"{other_row}_confirm" for button in app.button)
+    assert any("関連する有効な目標" in c.value for c in app.caption)
+    app.button(key=f"{row}_cancel").click().run()
+    assert not any(button.label == "アーカイブする" for button in app.button)
+    assert participants.get_planning_data_version(participant_id) == initial_version
+    assert len(targets.list_active_by_participant(participant_id)) == 2
     assert not app.toast
-    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
-    (manager,) = archive_tab.expander
-    (archive_button,) = manager.button
-    manager.checkbox[0].check()
-    archive_button.click().run()
+
+    app.button(key=f"{row}_archive").click().run()
+    app.segmented_control(key=state_key).set_value("archived").run()
+    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
+    app.segmented_control(key=state_key).set_value("active").run()
+    assert not any(button.label == "アーカイブする" for button in app.button)
+    app.button(key=f"{row}_archive").click().run()
+    app.button(key=f"{row}_confirm").click().run()
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.toast] == ["学習タスクをアーカイブしました。"]
+    assert [message.value for message in app.main.toast] == [f"{title}をアーカイブしました。"]
+    assert len(app.toast) == 1
+    assert app.segmented_control(key=state_key).value == "active"
+    assert app.segmented_control(key=state_key).options == ["学習中 1件", "アーカイブ済み 1件"]
+    assert [t.id for t in targets.list_active_by_participant(participant_id)] == [other_id]
+    assert goals.list_by_participant(participant_id)[0].archived_at is not None
+    assert len(PlanRepository(db_path).list_by_participant(participant_id)) == 1
+    assert any("次回の計画作成・再計画で反映" in info.value for info in app.info)
     app.run()
     assert not app.toast
-    assert targets.list_active_by_participant(participant_id) == []
-    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
-    (manager,) = archive_tab.expander
-    assert not manager.tabs
-    assert not manager.info
-    assert [field.options for field in manager.selectbox] == [[theme_target.title]]
-    (restore_button,) = manager.button
-    assert restore_button.label == "学習タスクを復元"
-    manager.checkbox[0].check()
-    restore_button.click().run()
 
+    app.segmented_control(key=state_key).set_value("archived").run()
+    assert app.button(key=f"{row}_restore").label == "復元"
+    app.button(key=f"{row}_restore").click().run()
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.toast] == ["学習タスクを復元しました。"]
+    assert [message.value for message in app.main.toast] == [f"{title}を復元しました。"]
+    assert len(app.toast) == 1
+    assert app.segmented_control(key=state_key).value == "archived"
+    assert app.segmented_control(key=state_key).options == ["学習中 2件", "アーカイブ済み 0件"]
+    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
     app.run()
     assert not app.toast
-    (restored,) = targets.list_active_by_participant(participant_id)
-    assert restored.id == target_id
-    assert restored.deadline_date == deadline
+    restored = next(t for t in targets.list_active_by_participant(participant_id) if t.id == target_id)
+    assert restored == replace(original, id=target_id)
+    assert goals.list_by_participant(participant_id)[0].archived_at is not None
+    assert participants.get_planning_data_version(participant_id) == initial_version + 2
+
+
+@pytest.mark.parametrize("initially_archived", [False, True])
+def test_archive_settings_conflict_requires_reload(monkeypatch, tmp_path, theme_target, initially_archived):
+    db_path = tmp_path / "archive-conflict.db"
+    run_migrations(db_path)
+    participant_id = theme_target.participant_id
+    participants = ParticipantRepository(db_path)
+    participants.create(participant_id, now_jst())
+    targets = StudyTargetRepository(db_path)
+    target_id = targets.create(theme_target)
+    service = StudyTargetArchiveService(db_path)
+    if initially_archived:
+        service.archive_study_target(
+            participant_id=participant_id, study_target_id=target_id,
+            expected_version=participants.get_planning_data_version(participant_id),
+        )
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.query_params["section"] = "archive"
+    app.run()
+    prefix = f"archive_settings_{participant_id}"
+    row = f"{prefix}_target_{target_id}"
+    state_key = f"{prefix}_state"
+    assert app.segmented_control(key=state_key).value == ("archived" if initially_archived else "active")
+    if not initially_archived:
+        app.button(key=f"{row}_archive").click().run()
+
+    # 別セッションが同じ対象を操作した場合も、古い操作で上書きしない。
+    external_operation = service.restore_study_target if initially_archived else service.archive_study_target
+    external_operation(
+        participant_id=participant_id, study_target_id=target_id,
+        expected_version=participants.get_planning_data_version(participant_id),
+    )
+    version = participants.get_planning_data_version(participant_id)
+    action = "restore" if initially_archived else "confirm"
+    app.button(key=f"{row}_{action}").click().run()
+    assert not app.exception
+    assert not app.toast
+    assert any("最新の設定を読み込んでください" in error.value for error in app.error)
+    assert participants.get_planning_data_version(participant_id) == version
+    app.run()
+    assert app.error and not app.toast
+    assert not any(button.label == "アーカイブする" for button in app.button)
+    app.button(key=f"{prefix}_reload").click().run()
+    assert not app.error
+    assert not app.toast
+    assert app.segmented_control(key=state_key).value == ("archived" if initially_archived else "active")
+    assert any("タスクはありません" in info.value for info in app.info)
+    app.segmented_control(key=state_key).set_value("active" if initially_archived else "archived").run()
+    assert app.button(key=f"{row}_{'archive' if initially_archived else 'restore'}").disabled is False
+
+
+
+def test_archive_settings_save_failure_requires_retry(monkeypatch, tmp_path, theme_target):
+    db_path = tmp_path / "archive-save-failure.db"
+    run_migrations(db_path)
+    participant_id = theme_target.participant_id
+    participants = ParticipantRepository(db_path)
+    participants.create(participant_id, now_jst())
+    targets = StudyTargetRepository(db_path)
+    target_id = targets.create(theme_target)
+    initial_version = participants.get_planning_data_version(participant_id)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
+    )
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    prefix = f"archive_settings_{participant_id}"
+    row = f"{prefix}_target_{target_id}"
+    app.button(key=f"{row}_archive").click().run()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            StudyTargetArchiveService, "archive_study_target",
+            Mock(side_effect=sqlite3.OperationalError("save failed")),
+        )
+        app.button(key=f"{row}_confirm").click().run()
+    assert not app.exception
+    assert not app.toast
+    assert any("アーカイブ・復元処理に失敗しました" in error.value for error in app.error)
+    assert participants.get_planning_data_version(participant_id) == initial_version
+    assert [t.id for t in targets.list_active_by_participant(participant_id)] == [target_id]
+    app.run()
+    assert app.error and not app.toast
+    assert app.button(key=f"{row}_archive").disabled
+    app.button(key=f"{prefix}_reload").click().run()
+    assert not app.error
+    assert not app.toast
+    assert not app.button(key=f"{row}_archive").disabled
+
+
+
+def test_archive_settings_read_failure_can_reload(monkeypatch, tmp_path):
+    db_path = tmp_path / "archive-read-failure.db"
+    run_migrations(db_path)
+    participant_id = "archive-read-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(
+        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
+    )
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.query_params["section"] = "archive"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            StudyTargetRepository, "list_by_participant",
+            Mock(side_effect=sqlite3.OperationalError("read failed")),
+        )
+        app.run()
+    assert not app.exception
+    assert any("学習設定を読み込めませんでした" in error.value for error in app.error)
+    assert not app.toast
+    app.button(key=f"archive_settings_{participant_id}_retry_load").click().run()
+    assert not app.exception
+    assert not app.error
+    assert app.segmented_control(key=f"archive_settings_{participant_id}_state").value == "active"
+
+
+def test_archive_settings_empty(monkeypatch, tmp_path):
+    db_path = tmp_path / "archive-empty.db"
+    run_migrations(db_path)
+    participant_id = "archive-empty-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    state_key = f"archive_settings_{participant_id}_state"
+    assert not app.exception
+    assert app.segmented_control(key=state_key).options == ["学習中 0件", "アーカイブ済み 0件"]
+    assert any("学習中のタスクはありません" in info.value for info in app.info)
+    app.segmented_control(key=state_key).set_value("archived").run()
+    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
 
 
 def test_weekly_availability_editor_can_add_a_time_slot(
