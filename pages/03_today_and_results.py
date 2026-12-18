@@ -12,7 +12,7 @@ from repositories.study_target_repository import StudyTargetRepository
 from services.plan_version_status_service import PlanVersionStatusService
 from ui.chat import render_chat, select_chat_task
 from ui.formatters import format_datetime, format_plan_item_work
-from ui.navigation import render_navigation
+from ui.navigation import RECORDS_PAGE, render_navigation
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
@@ -29,7 +29,7 @@ participant_id = require_participant()
 render_navigation("過去の記録")
 db_path = get_db_path()
 now = now_jst()
-render_chat(participant_id=participant_id, db_path=db_path)
+render_chat(participant_id=participant_id, db_path=db_path, current_page=RECORDS_PAGE)
 plan_repository = PlanRepository(db_path)
 result_repository = StudyResultRepository(db_path)
 target_repository = StudyTargetRepository(db_path)

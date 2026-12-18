@@ -10,6 +10,7 @@ from domain.enums import AttemptStage, PlanningTimeMode, StudyResultStatus
 from domain.models import PlanItem
 from domain.time_rules import to_jst
 from repositories.availability_repository import AvailabilityRepository
+from repositories.participant_repository import ParticipantRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -23,8 +24,8 @@ from ui.formatters import (
     format_time,
     scheduled_remainder_sources,
 )
-from ui.navigation import PAGE_TARGETS
-from ui.readiness import has_available_time
+from ui.navigation import PAGE_TARGETS, open_settings
+from ui.readiness import has_available_time, visible_attempt, visible_today_items
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +37,7 @@ RESULT_LABELS = {
 
 
 def _navigate_to_settings(section: str, participant_id: str) -> None:
-    st.session_state[
-        f"manasuke_learning_settings_section_{participant_id}"
-    ] = section
-    st.switch_page(PAGE_TARGETS["学習設定"])
+    open_settings(participant_id, section)
 
 
 def _navigate_to_page(page: str) -> None:
@@ -97,13 +95,15 @@ def render_dashboard(
         extra_times = availability_repository.list_extra_available_times(
             participant_id
         )
+        time_settings = ParticipantRepository(db_path).get_time_settings(participant_id)
         status = PlanVersionStatusService(db_path).get_status(
             participant_id=participant_id,
             now=now,
         )
-        active_attempt = PlanGenerationApplicationService(
-            db_path=db_path
-        ).get_active_attempt(participant_id=participant_id)
+        active_attempt = visible_attempt(
+            PlanGenerationApplicationService(db_path=db_path).get_active_attempt(participant_id=participant_id),
+            now=now,
+        )
         plan = status.active_plan or status.next_plan
         show_setup = not targets or (
             plan is None and not plans_repository.list_by_participant(participant_id)
@@ -176,7 +176,7 @@ def render_dashboard(
             )
         return
 
-    if not availability_ready:
+    if time_settings is not None and time_settings.mode == PlanningTimeMode.DETAILED and not availability_ready:
         st.info("学習できる時間がまだ登録されていません。曜日ごとの時間、または日付指定の時間を設定できます。")
         if st.button(
             "学習できる時間を設定する",
@@ -216,16 +216,7 @@ def render_dashboard(
                 plan_id=active_plan.id,
             )
             moved_sources = scheduled_remainder_sources(plan_items)
-            today_items = [
-                item
-                for item in plan_items
-                if (
-                    item.study_date
-                    if item.study_date is not None
-                    else to_jst(item.start_at).date()
-                ) == today
-                and not item.is_cancelled
-            ]
+            today_items = visible_today_items(plan_items, targets, now=now)
             upcoming_items = sorted(
                 (
                     item

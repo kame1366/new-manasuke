@@ -8,7 +8,7 @@ import streamlit as st
 from domain.time_rules import now_jst
 from ui.chat import render_chat
 from ui.dashboard import render_dashboard
-from ui.navigation import render_navigation
+from ui.navigation import HOME_PAGE, render_navigation
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import (
     authenticate,
@@ -31,6 +31,7 @@ if is_authenticated():
     render_chat(
         participant_id=participant_id,
         db_path=get_db_path(),
+        current_page=HOME_PAGE,
     )
     render_dashboard(
         participant_id=participant_id,

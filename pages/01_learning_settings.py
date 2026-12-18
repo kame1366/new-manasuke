@@ -48,7 +48,7 @@ from ui.formatters import (
     format_datetime,
     format_unit_type,
 )
-from ui.navigation import SETTINGS_TABS, render_navigation
+from ui.navigation import SETTINGS_PAGE, SETTINGS_TABS, render_navigation
 from ui.notifications import show_flash
 from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LABELS
 from ui.runtime import APP_ICON_PATH, get_db_path
@@ -229,7 +229,7 @@ else:
         )
 
 try:
-    render_chat(participant_id=participant_id, db_path=db_path)
+    render_chat(participant_id=participant_id, db_path=db_path, current_page=SETTINGS_PAGE)
 
     # 一覧を読み込む前の版を、行の操作と確認に紐づける。
     archive_list_version = ParticipantRepository(db_path).get_planning_data_version(
@@ -323,12 +323,16 @@ requested_section = st.session_state.pop(
     f"manasuke_learning_settings_section_{participant_id}",
     None,
 )
-if requested_section is None:
-    requested_section = st.query_params.get("section", "targets")
+if requested_section is not None:
+    st.session_state[f"learning-settings-tabs-{participant_id}"] = SETTINGS_TABS.get(
+        requested_section, SETTINGS_TABS["targets"]
+    )
+default_section = st.query_params.get("section", "targets")
 tab_targets, tab_time, tab_archive = st.tabs(
     list(SETTINGS_TABS.values()),
-    default=SETTINGS_TABS.get(requested_section, SETTINGS_TABS["targets"]),
+    default=SETTINGS_TABS.get(default_section, SETTINGS_TABS["targets"]),
     key=f"learning-settings-tabs-{participant_id}",
+    on_change="rerun",
 )
 
 with tab_targets:

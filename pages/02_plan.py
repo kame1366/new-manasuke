@@ -30,7 +30,7 @@ from services.plan_generation_application_service import (
 from services.plan_version_status_service import (
     PlanVersionStatusService,
 )
-from ui.chat import render_chat, select_chat_task
+from ui.chat import guide_is_active, render_chat, select_chat_task
 from ui.chat_guide import SELECT_TASK_LABEL
 from ui.formatters import (
     format_datetime,
@@ -42,9 +42,9 @@ from ui.formatters import (
 from ui.messages import (
     user_message_for_exception,
 )
-from ui.navigation import render_navigation
+from ui.navigation import PLAN_PAGE, open_settings, render_navigation
 from ui.notifications import show_flash
-from ui.readiness import has_available_time
+from ui.readiness import has_available_time, missing_plan_setup, visible_attempt
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
@@ -54,10 +54,7 @@ logger = logging.getLogger(
 
 
 def navigate_to_settings(section: str) -> None:
-    st.session_state[
-        f"manasuke_learning_settings_section_{participant_id}"
-    ] = section
-    st.switch_page("pages/01_learning_settings.py")
+    open_settings(participant_id, section)
 
 
 def request_plan_generation(operation_type: PlanOperationType) -> None:
@@ -124,7 +121,7 @@ db_path = get_db_path()
 now = now_jst()
 show_flash(f"plan-generation-flash-{participant_id}")
 show_flash(f"plan-clear-info-flash-{participant_id}", kind="info")
-render_chat(participant_id=participant_id, db_path=db_path)
+render_chat(participant_id=participant_id, db_path=db_path, current_page=PLAN_PAGE)
 
 
 plan_repository = PlanRepository(
@@ -158,14 +155,11 @@ st.title(
 # 進行中Attemptの復元
 # =========================================
 
-active_attempt = generation_service.get_active_attempt(
-    participant_id=participant_id,
-)
-# A dead worker must not leave the normal retry controls hidden forever.
 # AttemptRepository.start atomically abandons the stale attempt on retry.
-if active_attempt is not None and active_attempt.stage != AttemptStage.AWAITING_GOAL_DECISION:
-    if now_jst() - active_attempt.updated_at >= timedelta(minutes=30):
-        active_attempt = None
+active_attempt = visible_attempt(
+    generation_service.get_active_attempt(participant_id=participant_id),
+    now=now_jst(),
+)
 
 
 if active_attempt is not None:
@@ -258,18 +252,29 @@ if active_attempt is not None:
                     )
 
     elif active_attempt.stage == AttemptStage.SCHEDULING:
+        # A help-driven visit is read-only, including subsequent reruns.
+        deferred_key = f"manasuke_chat_{participant_id}_deferred_plan_attempt"
+        if guide_is_active(participant_id):
+            st.session_state[deferred_key] = active_attempt.id
+        if st.session_state.get(deferred_key) == active_attempt.id:
+            st.info("学習する日時を調整しています。")
+            resume = st.button("計画生成を続行", type="primary")
+        else:
+            resume = True
         try:
-            with st.spinner("学習する日時を調整しています。"):
-                result = generation_service.resume_scheduling(
-                    participant_id=participant_id,
-                    attempt_id=active_attempt.id,
-                    now=now_jst(),
-                )
-            if result.succeeded:
-                st.session_state[f"plan-generation-flash-{participant_id}"] = (
-                    "学習計画を作成しました。"
-                )
-                st.rerun()
+            if resume:
+                with st.spinner("学習する日時を調整しています。"):
+                    result = generation_service.resume_scheduling(
+                        participant_id=participant_id,
+                        attempt_id=active_attempt.id,
+                        now=now_jst(),
+                    )
+                if result.succeeded:
+                    st.session_state.pop(deferred_key, None)
+                    st.session_state[f"plan-generation-flash-{participant_id}"] = (
+                        "学習計画を作成しました。"
+                    )
+                    st.rerun()
         except Exception as exc:
             logger.error("Plan generation resume failed (%s)", type(exc).__name__)
             st.error(user_message_for_exception(exc))
@@ -365,7 +370,10 @@ if plan is None:
         extra_times,
         now=now,
     )
-    if not has_active_targets:
+    missing = missing_plan_setup(
+        has_targets=has_active_targets, mode=time_mode, has_time=has_available_time_config
+    )
+    if "targets" in missing:
         st.warning(
             "計画を作成するには、有効な学習タスクが必要です。"
         )
@@ -375,17 +383,14 @@ if plan is None:
             type="primary",
         ):
             navigate_to_settings("targets")
-    if time_mode is None:
+    if "mode" in missing:
         st.warning("計画を作る前に時間設定モードを選んでください。")
         if st.button(
             "時間設定モードを選ぶ",
             key="plan-setup-time-mode",
         ):
             navigate_to_settings("time")
-    if (
-        time_mode == PlanningTimeMode.DETAILED
-        and not has_available_time_config
-    ):
+    if "availability" in missing:
         st.warning(
             "学習できる時間が設定されていません。毎週の時間、または日付指定の追加時間を設定してください。"
         )
@@ -395,14 +400,7 @@ if plan is None:
         ):
             navigate_to_settings("time")
 
-    if (
-        not has_active_targets
-        or time_mode is None
-        or (
-            time_mode == PlanningTimeMode.DETAILED
-            and not has_available_time_config
-        )
-    ):
+    if missing:
         st.stop()
 
     if st.button(

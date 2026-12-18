@@ -20,14 +20,21 @@ SETTINGS_TABS = {
 }
 
 
+def open_settings(
+    participant_id: str, section: str, *, current_page: str | None = None
+) -> None:
+    if section not in SETTINGS_TABS:
+        return
+    st.session_state[f"manasuke_learning_settings_section_{participant_id}"] = section
+    if current_page == SETTINGS_PAGE:
+        st.rerun()
+    st.switch_page(PAGE_TARGETS[SETTINGS_PAGE])
+
+
 def render_navigation(current_page: str) -> None:
     selected_page = st_navbar(
         list(PAGE_TARGETS),
-        selected=(
-            current_page
-            if current_page in PAGE_TARGETS
-            else None
-        ),
+        selected=(current_page if current_page in PAGE_TARGETS else None),
         styles={
             "nav": {
                 "background-color": "#ffffff",

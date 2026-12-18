@@ -17,6 +17,7 @@ import streamlit as st
 from ai.chat_advice import UNAVAILABLE, request_advice
 from config import ChatLimits, ConfigurationError, get_chat_limits
 from domain.enums import StudyResultStatus, StudyTargetKind
+from domain.errors import DomainValidationError
 from domain.models import PlanItem, StudyResult, StudyTarget
 from domain.time_rules import now_jst, to_jst
 from planning.study_result_errors import (
@@ -40,11 +41,18 @@ from ui.chat_companion import (
     is_current_confirmation,
 )
 from ui.chat_guide import (
+    GUIDE_BUTTON_LABELS,
+    GUIDE_MENU_GROUPS,
     HELP_COMMAND,
+    MANA_MENU_GROUPS,
     QUESTION_EXAMPLE,
+    TOPIC_LABELS,
+    GuideLink,
+    GuideReply,
     GuideTopic,
     guide_reply,
     guide_topic,
+    help_command_topic,
     is_onboarding_request,
 )
 from ui.chat_schedule import (
@@ -84,6 +92,7 @@ from ui.formatters import (
     format_unit_type,
     scheduled_remainder_sources,
 )
+from ui.navigation import PAGE_TARGETS, SETTINGS_PAGE, SETTINGS_TABS, open_settings
 from ui.notifications import show_toast
 from ui.session import current_participant_id, is_authenticated
 
@@ -143,6 +152,20 @@ class PendingSchedule:
     choices: dict[str, int]
 
 
+@dataclass(frozen=True)
+class GuideChoices:
+    token: str
+    topic: GuideTopic
+    message: str
+    reply: GuideReply
+    outside: bool
+
+
+@dataclass(frozen=True)
+class GuideDraft:
+    command: str
+
+
 def _key(participant_id: str, suffix: str) -> str:
     return f"{CHAT_STATE_PREFIX}{participant_id}_{suffix}"
 
@@ -150,6 +173,8 @@ def _key(participant_id: str, suffix: str) -> str:
 def select_chat_task(participant_id: str, item_id: int) -> None:
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
     st.session_state.pop(_key(participant_id, "advice_context"), None)
+    st.session_state.pop(_key(participant_id, "guide_choices"), None)
+    st.session_state.pop(_key(participant_id, "guide_topic"), None)
     show_toast(
         "**この予定を選びました。** "
         "マナに「/完了」で記録、「この予定を別の日に移して」で変更。",
@@ -165,13 +190,17 @@ def _append_message(
     choices: ChatChoices | None = None,
     *,
     completion_stamp: bool = False,
+    guide_choices: GuideChoices | None = None,
 ) -> None:
+    if role == "assistant" and guide_choices is None:
+        st.session_state.pop(_key(participant_id, "guide_choices"), None)
     history = st.session_state.setdefault(_key(participant_id, "history"), [])
     history.append(
         {
             "role": role,
             "content": content,
             "choices": choices,
+            "guide_choices": guide_choices,
             "completion_stamp": choice(_COMPLETION_STAMPS) if completion_stamp else None,
         }
     )
@@ -543,12 +572,93 @@ def _reply_to_advice(
     )
 
 
+def _show_guide(
+    *,
+    topic: GuideTopic,
+    message: str,
+    db_path: Path,
+    participant_id: str,
+    now: datetime,
+    plan_status: PlanVersionStatus | None,
+    items: list[PlanItem],
+    targets: dict[int, StudyTarget],
+    outside: bool = False,
+    refresh: bool = False,
+) -> None:
+    try:
+        answer = guide_reply(
+            topic,
+            message=message,
+            db_path=db_path,
+            participant_id=participant_id,
+            now=now,
+            status=plan_status,
+            items=items,
+            targets=targets,
+            correction_command=_CORRECTION_COMMAND,
+            command_details=_COMMAND_DETAILS,
+        )
+    except (sqlite3.Error, ValueError, DomainValidationError):
+        logger.exception("Could not load chat guide context")
+        answer = GuideReply(
+            "設定の状態を確認できなかったよ。いま開いている画面の名前を教えてくれる？"
+        )
+    choices_key = _key(participant_id, "guide_choices")
+    previous = st.session_state.get(choices_key)
+    if refresh and previous is not None and previous.reply == answer:
+        return
+    st.session_state[_key(participant_id, "guide_topic")] = topic
+    choices = GuideChoices(uuid4().hex, topic, message, answer, outside)
+    st.session_state[choices_key] = choices
+    content = answer.text
+    if outside:
+        content += "\n\nごめんね。学習管理に関係のないお願いには対応できないよ。"
+    _append_message(participant_id, "assistant", content, guide_choices=choices)
+
+
+def _keep_form_widgets(participant_id: str) -> None:
+    # Widget IDs are page-specific. Keep the current keyed draft values when
+    # switching pages; the normal form still validates item eligibility.
+    pending = st.session_state.get(_key(participant_id, "pending_report"))
+    if st.session_state.get(_key(participant_id, "correcting")):
+        prefix = _key(participant_id, "correction_")
+    elif pending is not None:
+        prefix = _key(participant_id, f"record_{pending.status.value}_")
+    else:
+        return
+    for key in list(st.session_state):
+        if key.startswith(prefix) and not key.endswith("_save"):
+            st.session_state[key] = st.session_state[key]
+
+
+def guide_is_active(participant_id: str) -> bool:
+    return st.session_state.get(_key(participant_id, "guide_topic")) is not None
+
+
+def _open_guide_link(
+    participant_id: str, link: GuideLink, current_page: str | None
+) -> None:
+    if link.page not in PAGE_TARGETS:
+        return
+    if link.section is not None and (
+        link.page != SETTINGS_PAGE or link.section not in SETTINGS_TABS
+    ):
+        return
+    _keep_form_widgets(participant_id)
+    if link.section is not None:
+        open_settings(participant_id, link.section, current_page=current_page)
+    elif link.page != current_page:
+        st.switch_page(PAGE_TARGETS[link.page])
+    else:
+        st.rerun()
+
+
 def _handle_text(
     *,
     db_path: Path,
     participant_id: str,
     text: str,
-    plan_status: PlanVersionStatus,
+    plan_status: PlanVersionStatus | None,
     items: list[PlanItem],
     targets: dict[int, StudyTarget],
     limits: ChatLimits | None,
@@ -565,6 +675,31 @@ def _handle_text(
     history = st.session_state.get(_key(participant_id, "history"), [])
     confirming = is_current_confirmation(participant_id, history[-1].get("choices") if history else None)
     _append_message(participant_id, "user", message)
+    st.session_state.pop(_key(participant_id, "guide_choices"), None)
+    if choice_topic is None and (help_topic := help_command_topic(message)) is not None:
+        if is_prompt_request(normalize(message)):
+            _append_message(participant_id, "assistant", OUTSIDE)
+            return
+        _show_guide(
+            topic=help_topic, message=message, db_path=db_path, participant_id=participant_id,
+            now=now_jst(), plan_status=plan_status, items=items, targets=targets,
+            outside=is_outside(normalize(message)),
+        )
+        return
+    if plan_status is None:
+        if is_outside(normalize(message)):
+            _append_message(participant_id, "assistant", OUTSIDE)
+            return
+        topic = guide_topic(
+            message, previous=st.session_state.get(_key(participant_id, "guide_topic")),
+            pending=None, would_report=False, would_adjust=False,
+        )
+        if topic is not None:
+            _show_guide(topic=topic, message=message, db_path=db_path, participant_id=participant_id,
+                        now=now_jst(), plan_status=None, items=items, targets=targets)
+        else:
+            _append_message(participant_id, "assistant", "計画の状態を確認できなかったよ。もう一度読み込んでね。")
+        return
     pending_key = _key(participant_id, "pending_report")
     correction_key = _key(participant_id, "correcting")
     guide_key = _key(participant_id, "guide_topic")
@@ -642,7 +777,6 @@ def _handle_text(
     if is_prompt_request(scope_text):
         _append_message(participant_id, "assistant", OUTSIDE)
         return
-    st.session_state.pop(followup_key, None)
     outside = is_outside(scope_text)
     mixed = (advice or move) and has_separate_request(normalized)
     pending_topic = None
@@ -661,28 +795,42 @@ def _handle_text(
         or move
         or outside
         or mixed
-        or pending_topic
-        or confirming
+        or operation
     ) and not re.search(r"作れない|エラー|ボタン|入力方法|登録方法", normalized):
         from ui.chat_plan_reason import reason_reply
 
         reason_key = _key(participant_id, "pending_plan_reason")
-        reason_question = st.session_state.pop(reason_key, None)
+        reason_question = st.session_state.get(reason_key)
+        if reason_question is None and st.session_state.get(guide_key) == GuideTopic.REASON:
+            reason_question = "計画の理由を知りたい"
         short_reason_reply = normalize(message).rstrip("。!? ")
         is_reason_clarification = any(short_reason_reply == normalize(t.title) for t in targets.values()) or bool(
             re.fullmatch(r"今日|明日|明後日|[月火水木金土日]曜日?|(?:\d{4}[-/年])?\d{1,2}[/月]\d{1,2}日?", short_reason_reply))
         query = f"{reason_question} {message}" if reason_question and is_reason_clarification else scoped_message
-        reason_answer, clarify = reason_reply(
-            message=query,
-            participant_id=participant_id,
-            db_path=db_path,
-            status=plan_status,
-            targets=targets,
-            today=to_jst(now).date(),
-        )
+        if re.search(r"(?:なぜ|どうして|なんで).{0,12}(?:この日|その日)", normalized):
+            selected_id = st.session_state.get(_key(participant_id, "selected_item_id"))
+            selected = next((item for item in items if item.id == selected_id and not item.is_cancelled), None)
+            if selected is not None and selected.study_target_id in targets:
+                query += f" {study_date(selected):%m/%d} {targets[selected.study_target_id].title}"
+        try:
+            reason_answer, clarify = reason_reply(
+                message=query,
+                participant_id=participant_id,
+                db_path=db_path,
+                status=plan_status,
+                targets=targets,
+                today=to_jst(now).date(),
+            )
+        except (sqlite3.Error, ValueError):
+            logger.exception("Could not read saved plan reasons")
+            _append_message(participant_id, "assistant", "計画の配分理由を確認できなかったよ。もう一度読み込んでね。")
+            return
         if reason_answer is not None:
+            st.session_state[guide_key] = GuideTopic.REASON
             if clarify:
                 st.session_state[reason_key] = query
+            else:
+                st.session_state.pop(reason_key, None)
             _append_message(participant_id, "assistant", reason_answer)
             return
 
@@ -697,7 +845,7 @@ def _handle_text(
     previous_guide = st.session_state.get(guide_key)
     topic = (
         None
-        if explicit_target or correction_request
+        if explicit_target or correction_request or choice_topic is not None
         else guide_topic(
             message,
             previous=previous_guide,
@@ -714,7 +862,12 @@ def _handle_text(
             or candidates or reports_difficulty(normalized)
             or refers_back(normalized) or unscheduled_study_method(normalized)
         )
-        if not starting and topic != GuideTopic.SCHEDULE_EDIT:
+        if not starting and topic not in {
+            GuideTopic.SCHEDULE_EDIT, GuideTopic.REPLAN, GuideTopic.ARCHIVE,
+            GuideTopic.INDEX, GuideTopic.REASON, GuideTopic.MANA,
+            GuideTopic.MANA_COMMANDS, GuideTopic.MANA_ADVICE, GuideTopic.MANA_REFLECTION,
+            GuideTopic.MANA_REMAINDER,
+        }:
             topic = None
     if (outside or mixed) and not explicit_target and (
         not operation or topic in {None, GuideTopic.INTENT, GuideTopic.UNKNOWN}
@@ -723,30 +876,17 @@ def _handle_text(
         _append_message(participant_id, "assistant", answer)
         return
     if topic is not None:
-        try:
-            answer = guide_reply(
-                topic,
-                message=message,
-                db_path=db_path,
-                participant_id=participant_id,
-                now=now,
-                status=plan_status,
-                items=items,
-                targets=targets,
-                correction_command=_CORRECTION_COMMAND,
-            )
-        except (sqlite3.Error, ValueError):
-            logger.exception("Could not load chat guide context")
-            answer = "「学習設定」や「学習計画」で設定の状態を確認できるよ。いま開いている画面の名前を教えてくれる？"
-        if topic not in {GuideTopic.INTENT, GuideTopic.UNKNOWN}:
-            st.session_state[guide_key] = topic
-        if topic == GuideTopic.TODAY and not st.session_state.get(_key(participant_id, "selected_item_id")):
+        _show_guide(
+            topic=topic, message=message, db_path=db_path, participant_id=participant_id,
+            now=now, plan_status=plan_status, items=items, targets=targets,
+            outside=outside and has_separate_request(normalized),
+        )
+        if topic == GuideTopic.TODAY and pending_topic is None and not st.session_state.get(_key(participant_id, "selected_item_id")):
             st.session_state[context_key] = AdviceContext(to_jst(now).date())
-        if outside and has_separate_request(normalized):
-            answer += "\n\nごめんね。学習管理に関係のないお願いには対応できないよ。"
-        _append_message(participant_id, "assistant", answer)
         return
     st.session_state.pop(guide_key, None)
+    st.session_state.pop(followup_key, None)
+    st.session_state.pop(_key(participant_id, "pending_plan_reason"), None)
 
     if correction_request:
         options = _list_correction_options(db_path, participant_id, targets)
@@ -900,6 +1040,9 @@ def _select_task(
     preferred_id: int | None = None,
 ) -> int | None:
     ids = list(options)
+    selected = st.session_state.get(key)
+    if selected is not None and selected not in ids:
+        st.session_state.pop(key, None)
     duplicate_labels = {
         label for label, count in Counter(options.values()).items() if count > 1
     }
@@ -936,6 +1079,9 @@ def _result_fields(
         if minimum > maximum:
             st.warning("この予定の範囲では「途中まで」を記録できません。")
             return None, None, False
+        saved_position = st.session_state.get(f"{key}_position")
+        if saved_position is not None and not minimum <= saved_position <= maximum:
+            st.session_state.pop(f"{key}_position", None)
         position = st.number_input(
             "最後に完了した位置",
             min_value=minimum,
@@ -1127,13 +1273,126 @@ def _render_correction(
     st.rerun()
 
 
+
+def _render_guide_choices(
+    choices: GuideChoices, *, input_chars: int
+) -> GuideLink | GuideTopic | GuideDraft | None:
+    reply = choices.reply
+    selected = None
+    topics = reply.topics
+    all_menu_topics = tuple(topic for _, group in GUIDE_MENU_GROUPS for topic in group)
+    mana_menu_topics = tuple(topic for _, group in MANA_MENU_GROUPS for topic in group)
+    if topics == all_menu_topics:
+        menu_groups = GUIDE_MENU_GROUPS
+    elif topics == mana_menu_topics:
+        menu_groups = MANA_MENU_GROUPS
+    elif choices.topic == GuideTopic.RECORD:
+        menu_groups = (("記録方法を選ぶ", topics[:3]), (None, topics[3:]))
+    else:
+        menu_groups = ((None, topics),)
+    with st.container(
+        key=f"mana-guide-panel-{choices.token}", border=True, gap="xsmall"
+    ):
+        command = getattr(reply, "draft_command", None)
+        draft = (
+            command
+            if command in _COMMAND_DETAILS and len(command) <= input_chars
+            else None
+        )
+        if draft is not None and st.button(
+            f"「{draft}」を入力欄に入れる",
+            key=f"guide-{choices.token}-draft",
+            type="primary",
+            width="stretch",
+            wrap=True,
+            icon=":material/edit_note:",
+        ):
+            selected = GuideDraft(draft)
+        # A result-recording help offers the result choices before the optional page link.
+        link = reply.link
+        link_after_topics = choices.topic == GuideTopic.RECORD
+        if (
+            link is not None
+            and not link_after_topics
+            and st.button(
+                link.label,
+                key=f"guide-{choices.token}-link",
+                type="secondary" if draft else "primary",
+                width="stretch",
+                wrap=True,
+                icon=":material/arrow_forward:",
+                icon_position="right",
+            )
+        ):
+            selected = link
+        for heading, group in menu_groups:
+            if heading is not None:
+                st.markdown(f"**{heading}**")
+            for offset in range(0, len(group), 2):
+                row = group[offset : offset + 2]
+                columns = st.columns(len(row), gap="xsmall", wrap=False)
+                for column, topic in zip(columns, row, strict=True):
+                    with column:
+                        if st.button(
+                            GUIDE_BUTTON_LABELS[topic],
+                            key=f"guide-{choices.token}-{topic.value}",
+                            width="stretch",
+                            wrap=True,
+                        ):
+                            selected = topic
+        if (
+            link is not None
+            and link_after_topics
+            and st.button(
+                link.label,
+                key=f"guide-{choices.token}-link",
+                width="stretch",
+                wrap=True,
+                icon=":material/arrow_forward:",
+                icon_position="right",
+            )
+        ):
+            selected = link
+    # Reveal a new help panel on short screens without locking the scroll position.
+    st.html(
+        f"""<script>
+        (() => {{
+            const key = {json.dumps(f"st-key-mana-guide-panel-{choices.token}")};
+            const isMenu = {json.dumps(topics in (all_menu_topics, mana_menu_topics))};
+            if (window.manasukeShownGuide === key) return;
+            setTimeout(() => {{
+                const panel = document.querySelector("." + key);
+                const history = document.querySelector(".st-key-manasuke-chat-history");
+                if (!panel || !history || !history.clientHeight) return;
+                const p = panel.getBoundingClientRect();
+                const h = history.getBoundingClientRect();
+                const answer = Array.from(history.querySelectorAll('[data-testid="stChatMessage"]')).at(-1);
+                const first = !isMenu && answer ? answer.getBoundingClientRect() : p;
+                const delta = p.bottom - first.top > h.height || first.top < h.top
+                    ? first.top - h.top - 4
+                    : Math.max(0, p.bottom - h.bottom + 4);
+                history.scrollTop += delta;
+                window.manasukeShownGuide = key;
+            }}, 120);
+        }})();
+        </script>""",
+        unsafe_allow_javascript=True,
+    )
+    return selected
+
+
 def render_chat(
     *,
     participant_id: str,
     db_path: str | Path,
+    current_page: str | None = None,
 ) -> None:
     database_path = Path(db_path)
-    plan_status, items, targets = _plan_data(database_path, participant_id)
+    try:
+        plan_status, items, targets = _plan_data(database_path, participant_id)
+    except (sqlite3.Error, ValueError, DomainValidationError):
+        logger.exception("Could not load chat plan data")
+        plan_status, items, targets = None, [], {}
     try:
         limits = get_chat_limits()
     except ConfigurationError:
@@ -1181,6 +1440,56 @@ def render_chat(
             justify-content: safe flex-end;
             min-height: 0;
             overflow-y: auto;
+        }
+
+        .st-key-manasuke-chat-history code {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        /* Help choices are a full-width panel, separate from the chat bubble. */
+        [class*="st-key-mana-guide-panel-"] [data-testid="stMarkdownContainer"]:not(button [data-testid="stMarkdownContainer"]) p {
+            color: #25314a;
+            font-size: 0.9rem;
+        }
+
+        [class*="st-key-mana-guide-panel-"] [data-testid="stMarkdownContainer"] strong {
+            font-weight: 650;
+        }
+
+        [class*="st-key-mana-guide-panel-"] [data-testid="stColumn"] {
+            min-width: 0 !important;
+        }
+
+        [class*="st-key-mana-guide-panel-"] [data-testid="stButton"] button {
+            min-height: 3rem;
+            min-width: 0;
+            padding: 0.5rem 0.65rem;
+            border-radius: 0.6rem;
+        }
+
+        [class*="st-key-mana-guide-panel-"] [data-testid="stButton"] button p {
+            font-size: 0.95rem;
+            line-height: 1.35;
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+
+        [class*="st-key-mana-guide-panel-"] button[data-testid="stBaseButton-secondary"] {
+            background: #fff;
+            color: #25314a;
+            border: 1px solid #b9c3d8;
+        }
+
+        [class*="st-key-mana-guide-panel-"] button[data-testid="stBaseButton-secondary"]:hover {
+            background: #eef1ff;
+            border-color: #5365d9;
+            color: #3545b4;
+        }
+
+        [class*="st-key-mana-guide-panel-"] button:focus-visible {
+            outline: 2px solid #5365d9;
+            outline-offset: 2px;
         }
 
         .st-key-manasuke-chat-actions {
@@ -1324,8 +1633,29 @@ def render_chat(
         }
 
         @media (max-width: 480px) {
+            section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+                padding-top: 0 !important;
+                padding-inline: 0 !important;
+                padding-bottom: 0.75rem !important;
+            }
+
+            [class*="st-key-mana-guide-panel-"] [data-testid="stButton"] button {
+                min-height: 2.75rem;
+                padding: 0.35rem 0.3rem;
+            }
+
+            [class*="st-key-mana-guide-panel-"] [data-testid="stButton"] button p {
+                font-size: 0.875rem;
+            }
+
             [data-testid="stToast"] {
                 padding-inline: 0.75rem;
+            }
+        }
+
+        @media (max-width: 360px) {
+            .st-key-manasuke-chat-example {
+                display: none;
             }
         }
 
@@ -1378,16 +1708,35 @@ def render_chat(
         """
     )
     with st.sidebar:
-        st.markdown("#### マナ")
-        st.caption(f"使い方の質問例「{QUESTION_EXAMPLE}」")
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="xsmall"):
+            st.markdown("#### マナ")
+            open_help = st.button(
+                "使い方を見る", key=_key(participant_id, "open_help"),
+                icon=":material/help_outline:",
+            )
+        with st.container(key="manasuke-chat-example", gap="xxsmall"):
+            st.caption(f"質問例「{QUESTION_EXAMPLE}」")
         chosen_action = None
+        chosen_guide = None
+        input_chars = (limits or ChatLimits()).input_chars
         history = st.session_state.setdefault(
             _key(participant_id, "history"),
             [{"role": "assistant", "content": "こんにちは！マナだよ。勉強を記録したり、予定を変更したり、Manasukeの使い方を案内したりできるよ。"}],
         )
-        # Streamlit enables autoscroll for pixel heights. The sidebar CSS flexes this container.
+        if open_help:
+            _append_message(participant_id, "user", TOPIC_LABELS[GuideTopic.INDEX])
+            _show_guide(
+                topic=GuideTopic.INDEX, message=TOPIC_LABELS[GuideTopic.INDEX],
+                db_path=database_path, participant_id=participant_id, now=now_jst(),
+                plan_status=plan_status, items=items, targets=targets,
+            )
+            _keep_form_widgets(participant_id)
+            st.rerun()
+        # Native autoscroll is useful for chat, but a tall help menu must
+        # open at its first choice on a short viewport.
+        guide_open = st.session_state.get(_key(participant_id, "guide_choices")) is not None
         with st.container(
-            key="manasuke-chat-history", height=240, autoscroll=True, border=False
+            key="manasuke-chat-history", height=240, autoscroll=not guide_open, border=False
         ):
             for message in history:
                 is_mana = message["role"] == "assistant"
@@ -1417,6 +1766,39 @@ def render_chat(
                                 ):
                                     chosen_action = (choices.topic, label)
 
+                help_choices = message.get("guide_choices")
+                if help_choices is not None and help_choices == st.session_state.get(
+                    _key(participant_id, "guide_choices")
+                ):
+                    chosen_guide = _render_guide_choices(help_choices, input_chars=input_chars)
+
+        if chosen_guide is not None:
+            if isinstance(chosen_guide, GuideDraft):
+                command = chosen_guide.command
+                if command in _COMMAND_DETAILS and len(command) <= input_chars:
+                    value = command + (" " if command in _REPORT_COMMANDS and len(command) < input_chars else "")
+                    _fill_command(participant_id, value)
+                    _keep_form_widgets(participant_id)
+                    st.rerun()
+            elif isinstance(chosen_guide, GuideLink):
+                current_guide = st.session_state[_key(participant_id, "guide_choices")]
+                _show_guide(
+                    topic=current_guide.topic, message=current_guide.message,
+                    db_path=database_path, participant_id=participant_id,
+                    now=now_jst(), plan_status=plan_status, items=items, targets=targets,
+                    outside=current_guide.outside, refresh=True,
+                )
+                _open_guide_link(participant_id, chosen_guide, current_page)
+            else:
+                _append_message(participant_id, "user", GUIDE_BUTTON_LABELS[chosen_guide])
+                _show_guide(
+                    topic=chosen_guide, message=TOPIC_LABELS[chosen_guide], db_path=database_path,
+                    participant_id=participant_id, now=now_jst(), plan_status=plan_status,
+                    items=items, targets=targets,
+                )
+                _keep_form_widgets(participant_id)
+                st.rerun()
+
         if chosen_action is not None:
             topic, label = chosen_action
             _handle_text(
@@ -1435,7 +1817,9 @@ def render_chat(
         correction_key = _key(participant_id, "correcting")
         pending = st.session_state.get(pending_key)
         correcting = st.session_state.get(correction_key)
-        if pending is not None or correcting:
+        if plan_status is None:
+            _keep_form_widgets(participant_id)
+        if plan_status is not None and (pending is not None or correcting):
             with st.container(key="manasuke-chat-actions", border=True):
                 if st.button(
                     "閉じる", key=_key(participant_id, "dismiss"), type="tertiary"
@@ -1460,10 +1844,9 @@ def render_chat(
                     )
 
         with st.container(key="manasuke-chat-composer", gap="xxsmall"):
-            input_chars = (limits or ChatLimits()).input_chars
             _render_command_menu(participant_id, input_chars)
             st.chat_input(
-                "学習の記録・予定の変更・使い方を入力",
+                "マナにメッセージを送る",
                 key=_key(participant_id, "prompt"),
                 max_chars=input_chars,
                 on_submit=_queue_prompt,
