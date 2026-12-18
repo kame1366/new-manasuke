@@ -9,6 +9,9 @@ pytestmark = pytest.mark.usefixtures("mock_day_planning")
 from db.connection import connect, transaction
 from domain.enums import (
     AttemptStatus,
+    GoalMode,
+    GoalType,
+    Importance,
     PlanItemOrigin,
     PlanningTimeMode,
     PlanOperationType,
@@ -16,10 +19,12 @@ from domain.enums import (
     StudyTargetKind,
     UnitType,
 )
-from domain.models import StudyTarget, StudyTargetRange
+from domain.models import AvailableTime, Goal, GoalRange, StudyTarget, StudyTargetRange
 from domain.time_rules import JST
 from planning.replan_rules import UserModifiedConflictError
 from planning.study_result_errors import MaterialUnrecordedBlockError
+from repositories.availability_repository import AvailabilityRepository
+from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
@@ -142,7 +147,9 @@ def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(t
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.success] == ["学習計画を作成しました。"]
+    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    assert app.toast[0].icon == ":material/check_circle:"
+    assert app.toast[0].proto.duration == 4
     legacy_description = "目的に沿った演習に取り組み、要点を3つ記録する"
     labels = [message.value for message in app.markdown]
     assert all(title in labels for title in titles)
@@ -165,6 +172,7 @@ def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(t
         )
     app.run()
     assert not app.exception
+    assert not app.toast
     labels = [message.value for message in app.markdown]
     assert all(title in labels for title in titles)
     assert all(legacy_description not in label for label in labels)
@@ -388,15 +396,21 @@ def test_plan_page_can_clear_a_plan_when_unrecorded_work_blocks_replan(
         button for button in app.button if button.label == "再計画を実行"
     ).click().run()
     assert any("まだ実績が入力されていない" in error.value for error in app.error)
+    assert not app.toast
     app.button(key="clear-study-plans").click().run()
 
     assert not app.exception
-    assert any(message.value == "学習計画をクリアしました。" for message in app.success)
+    assert [message.value for message in app.toast] == ["学習計画をクリアしました。"]
+    assert app.toast[0].icon == ":material/check_circle:"
+    app.run()
+    assert not app.toast
     next(
         button for button in app.button if button.label == "学習計画を作成する"
     ).click().run()
     assert not app.exception
-    assert any(message.value == "学習計画を作成しました。" for message in app.success)
+    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    app.run()
+    assert not app.toast
 
 
 def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, monkeypatch):
@@ -415,7 +429,7 @@ def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, m
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.success] == ["学習計画を作成しました。"]
+    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
     assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
     assert "7日間の予定" in {heading.value for heading in app.subheader}
     assert any("数学ワーク" in message.value for message in app.markdown)
@@ -427,6 +441,8 @@ def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, m
 
     app.run()
     assert not app.exception
+    assert not app.toast
+    assert any("から適用されます。" in message.value for message in app.info)
     assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
     assert any("数学ワーク" in message.value for message in app.markdown)
 
@@ -436,6 +452,75 @@ def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, m
     assert "現在の学習計画" in {heading.value for heading in app.subheader}
     assert any("数学ワーク" in message.value for message in app.markdown)
     assert len(PlanRepository(db_path).list_by_participant(participant_id)) == 1
+
+
+def test_goal_decision_keeps_warning_until_plan_is_created(tmp_path, monkeypatch):
+    db_path = _database(tmp_path, PlanningTimeMode.DETAILED)
+    participant_id = "participant-daily"
+    now = datetime(2026, 12, 15, 10, 0, tzinfo=JST)
+    (target,) = StudyTargetRepository(db_path).list_active_by_participant(participant_id)
+    GoalRepository(db_path).create(
+        Goal(
+            id=0, participant_id=participant_id, study_target_id=target.id,
+            goal_type=GoalType.ASSIGNMENT, title="提出", importance=Importance.HIGH,
+            deadline_at=now + timedelta(hours=2), ranges=[GoalRange(1, 30)],
+        )
+    )
+    AvailabilityRepository(db_path).replace_available_times(
+        participant_id, [AvailableTime(i, 18 * 60, 20 * 60) for i in range(7)]
+    )
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+
+    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+    assert any("目標の期限条件を選んでください。" in warning.value for warning in app.warning)
+    assert not app.toast
+    app.run()
+    assert any("目標の期限条件を選んでください。" in warning.value for warning in app.warning)
+    next(button for button in app.button if button.label == "この条件で計画生成を続行").click().run()
+    assert app.error
+    assert not app.toast
+    next(radio for radio in app.radio if radio.label == "提出").set_value(GoalMode.BEST_EFFORT)
+    next(button for button in app.button if button.label == "この条件で計画生成を続行").click().run()
+    assert not app.error
+    assert not app.exception
+    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    app.run()
+    assert not app.toast
+
+
+def test_plan_clear_reports_when_plan_was_already_cleared(tmp_path, monkeypatch):
+    db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
+    _generate(db_path)
+    now = datetime(2026, 12, 15, 10, 5, tzinfo=JST)
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = "participant-daily"
+    app.run()
+
+    original_clear = PlanRepository.clear_plans
+
+    def clear_after_another_session(self, **kwargs):
+        assert original_clear(self, **kwargs)
+        return original_clear(self, **kwargs)
+
+    monkeypatch.setattr(PlanRepository, "clear_plans", clear_after_another_session)
+    app.button(key="clear-study-plans").click().run()
+    assert not app.error
+    assert not app.exception
+    (toast,) = app.toast
+    assert toast.value == "クリアできる学習計画はありません。"
+    assert toast.icon == ":material/info:"
+    app.run()
+    assert not app.toast
 
 
 @pytest.mark.parametrize("with_pending_replan", [False, True])
@@ -471,6 +556,7 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
 
     assert not app.exception
     assert not app.error
+    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
     assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
     status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
     assert status.active_plan is not None and status.active_plan.id == initial.plan.id
@@ -490,6 +576,7 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
 
     next(radio for radio in app.radio if radio.label == "表示する計画").set_value("現在の学習計画").run()
     assert not app.exception
+    assert not app.toast
     assert "現在の学習計画" in {heading.value for heading in app.subheader}
     assert any("対象期間：" in caption.value and "12/15" in caption.value for caption in app.caption)
 

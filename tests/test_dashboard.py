@@ -348,13 +348,23 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     record_button.click().run()
 
     assert not app.exception
+    (toast,) = app.toast
+    assert "この予定を選びました。" in toast.value
+    assert "/完了" in toast.value and "この予定を別の日に移して" in toast.value
+    assert toast.icon == ":material/info:"
+    assert toast.proto.duration == 10
     assert any(
         key == f"manasuke_chat_{participant_id}_selected_item_id"
         and value == 1
         for key, value in app.session_state.items()
     )
 
+    app.run()
+    assert not app.toast
+    next(button for button in app.button if button.label == "マナで記録・変更").click().run()
+    assert len(app.toast) == 1
     app.sidebar.chat_input[0].set_value("/完了").run()
+    assert not app.toast
     assert app.sidebar.selectbox[0].value == 1
     next(button for button in app.sidebar.button if button.label == "記録を保存").click().run()
 
@@ -397,6 +407,11 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
     )
     assert result is not None
     assert result.status == StudyResultStatus.NOT_DONE
+
+    app.switch_page("app.py").run()
+    assert not app.toast
+    app.switch_page("pages/02_plan.py").run()
+    assert not app.toast
 
     monkeypatch.setattr(st, "page_link", lambda *args, **kwargs: None)
     history_app = AppTest.from_file(
@@ -521,6 +536,9 @@ def test_study_target_creation_uses_latest_planning_version(
     (target,) = StudyTargetRepository(db_path).list_by_participant(
         participant_id
     )
+    assert [message.value for message in app.toast] == [f"学習タスク（ID: {target.id}）を登録しました。"]
+    app.run()
+    assert not app.toast
     assert target.title == "試用の学習タスク"
     assert target.kind == kind
     assert target.note is None
@@ -533,6 +551,15 @@ def test_study_target_creation_uses_latest_planning_version(
     else:
         assert target.next_position is None
         assert not target.ranges
+
+    edit_prefix = f"study_target_edit_{participant_id}_0_{target.id}"
+    app.text_input(key=f"{edit_prefix}_title").set_value("編集後の学習タスク")
+    editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
+    next(button for button in editor.button if button.label == "変更を保存").click().run()
+    assert not app.error
+    assert [message.value for message in app.toast] == ["学習タスクと学習方針を更新しました。"]
+    app.run()
+    assert not app.toast
 
 
 def test_archive_settings_only_manages_study_targets(
@@ -567,11 +594,20 @@ def test_archive_settings_only_manages_study_targets(
     assert not any("目標" in field.value for field in manager.markdown)
     (archive_button,) = manager.button
     assert archive_button.label == "学習タスクをアーカイブ"
+    archive_button.click().run()
+    assert any("チェックを入れてください。" in error.value for error in app.error)
+    assert not app.toast
+    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
+    (manager,) = archive_tab.expander
+    (archive_button,) = manager.button
     manager.checkbox[0].check()
     archive_button.click().run()
 
     assert not app.exception
     assert not app.error
+    assert [message.value for message in app.toast] == ["学習タスクをアーカイブしました。"]
+    app.run()
+    assert not app.toast
     assert targets.list_active_by_participant(participant_id) == []
     archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
     (manager,) = archive_tab.expander
@@ -585,6 +621,9 @@ def test_archive_settings_only_manages_study_targets(
 
     assert not app.exception
     assert not app.error
+    assert [message.value for message in app.toast] == ["学習タスクを復元しました。"]
+    app.run()
+    assert not app.toast
     (restored,) = targets.list_active_by_participant(participant_id)
     assert restored.id == target_id
     assert restored.deadline_date == deadline
@@ -627,6 +666,26 @@ def test_weekly_availability_editor_can_add_a_time_slot(
     assert not app.exception
     assert app.selectbox(key=f"weekly_{participant_id}_start_1")
     assert app.selectbox(key=f"weekly_{participant_id}_end_1")
+    app.multiselect(key=f"weekly_{participant_id}_copy_to_0").select(1).run()
+    app.button(key=f"weekly_{participant_id}_copy").click().run()
+    assert [message.value for message in app.toast] == ["選択した曜日に時間帯をコピーしました。"]
+    app.run()
+    assert not app.toast
+    app.button(key=f"weekly_{participant_id}_save").click().run()
+    assert [message.value for message in app.toast] == ["学習可能時間を保存しました。"]
+    app.run()
+    assert not app.toast
+
+    next(button for button in app.button if button.label == "時間を登録").click().run()
+    assert [message.value for message in app.toast] == ["時間を登録しました。"]
+    app.run()
+    assert not app.toast
+    event_editor = next(expander for expander in app.expander if "学習する｜" in expander.label)
+    event_editor.checkbox[0].check()
+    next(button for button in event_editor.button if button.label == "予定を削除").click().run()
+    assert [message.value for message in app.toast] == ["予定を削除しました。"]
+    app.run()
+    assert not app.toast
 
 
 @pytest.mark.parametrize("mode", list(PlanningTimeMode))
@@ -645,13 +704,16 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
     app.session_state[SESSION_AUTHENTICATED] = True
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
-    assert not app.success
+    assert not app.toast
+    assert any("時間設定モードを選んでください。" in warning.value for warning in app.warning)
+    app.run()
+    assert any("時間設定モードを選んでください。" in warning.value for warning in app.warning)
 
     app.radio(key=f"planning-time-mode-{participant_id}").set_value(mode).run()
     if mode == PlanningTimeMode.DAILY_TARGET:
         app.number_input(key=f"planning-daily-target-{participant_id}").set_value(62).run()
         app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
-        assert app.error and not app.success
+        assert app.error and not app.toast
         assert participants.get_time_settings(participant_id).mode is None
         app.number_input(key=f"planning-daily-target-{participant_id}").set_value(75).run()
 
@@ -660,7 +722,9 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
     assert not app.exception
     assert not app.error
     time_tab = next(tab for tab in app.tabs if tab.label == "学習できる時間")
-    assert [message.value for message in time_tab.success] == ["時間設定を保存しました。"]
+    assert [message.value for message in app.toast] == ["時間設定を保存しました。"]
+    assert app.toast[0].icon == ":material/check_circle:"
+    assert app.toast[0].proto.duration == 4
     (tabs,) = app.get("tab_container")
     assert tabs.proto.tab_container.default_tab_index == 1
     settings = participants.get_time_settings(participant_id)
@@ -670,4 +734,8 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
         mode == PlanningTimeMode.DETAILED
     )
     app.run()
-    assert not app.success
+    assert not app.toast
+    app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
+    assert [message.value for message in app.toast] == ["時間設定を保存しました。"]
+    app.run()
+    assert not app.toast

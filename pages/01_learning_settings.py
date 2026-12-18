@@ -47,6 +47,7 @@ from ui.formatters import (
     format_unit_type,
 )
 from ui.navigation import SETTINGS_TABS, render_navigation
+from ui.notifications import show_flash
 from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LABELS
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
@@ -61,6 +62,23 @@ st.set_page_config(
 participant_id = require_participant()
 render_navigation("学習設定")
 db_path = get_db_path()
+
+create_flash_key = f"study_target_create_{participant_id}_flash"
+edit_flash_key = f"study_target_edit_{participant_id}_flash"
+archive_flash_key = f"archive_settings_{participant_id}_flash"
+time_settings_flash_key = f"planning-time-settings-flash-{participant_id}"
+weekly_copied_key = f"weekly_{participant_id}_copied"
+weekly_saved_key = f"weekly_{participant_id}_saved"
+event_flash_key = f"dated_events_{participant_id}_flash"
+
+show_flash(create_flash_key)
+show_flash(edit_flash_key)
+show_flash(archive_flash_key)
+show_flash(time_settings_flash_key, message="時間設定を保存しました。")
+show_flash(weekly_copied_key, message="選択した曜日に時間帯をコピーしました。")
+show_flash(weekly_saved_key, message="学習可能時間を保存しました。")
+show_flash(event_flash_key)
+
 render_chat(participant_id=participant_id, db_path=db_path)
 
 
@@ -304,7 +322,6 @@ with tab_targets:
     create_prefix = f"study_target_create_{participant_id}"
     revision_key = f"{create_prefix}_revision"
     version_key = f"{create_prefix}_version"
-    flash_key = f"{create_prefix}_flash"
 
     if revision_key not in st.session_state:
         st.session_state[revision_key] = 0
@@ -329,11 +346,6 @@ with tab_targets:
             pass
         st.session_state.pop(version_key, None)
         st.rerun()
-
-
-    flash = st.session_state.pop(flash_key, None)
-    if flash:
-        st.success(flash)
 
 
     with st.expander(
@@ -599,7 +611,7 @@ with tab_targets:
                 )
 
             else:
-                st.session_state[flash_key] = (
+                st.session_state[create_flash_key] = (
                     f"学習タスク（ID: {new_id}）を登録しました。"
                 )
                 reset_target_create_draft()
@@ -662,7 +674,6 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
     edit_prefix = f"study_target_edit_{participant_id}"
     edit_revision_key = f"{edit_prefix}_revision"
     edit_version_key = f"{edit_prefix}_version"
-    edit_flash_key = f"{edit_prefix}_flash"
 
     if edit_revision_key not in st.session_state:
         st.session_state[edit_revision_key] = 0
@@ -674,14 +685,6 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
         st.session_state.pop(edit_version_key, None)
         st.rerun()
 
-
-    edit_flash = st.session_state.pop(
-        edit_flash_key,
-        None,
-    )
-
-    if edit_flash:
-        st.success(edit_flash)
 
     if not active_study_targets:
         st.info(
@@ -893,7 +896,6 @@ with tab_archive:
     archive_prefix = f"archive_settings_{participant_id}"
     archive_version_key = f"{archive_prefix}_version"
     archive_revision_key = f"{archive_prefix}_revision"
-    archive_flash_key = f"{archive_prefix}_flash"
 
     if archive_revision_key not in st.session_state:
         st.session_state[archive_revision_key] = 0
@@ -1005,14 +1007,6 @@ with tab_archive:
                 )
 
 
-    flash = st.session_state.pop(
-        archive_flash_key,
-        None,
-    )
-
-    if flash:
-        st.success(flash)
-
     st.subheader("アーカイブ・復元")
 
     with st.expander("アーカイブ・復元の管理"):
@@ -1079,9 +1073,6 @@ with tab_archive:
 
 with tab_time:
     st.subheader("計画で時間をどう扱うか")
-    time_settings_flash_key = f"planning-time-settings-flash-{participant_id}"
-    if st.session_state.pop(time_settings_flash_key, False):
-        st.success("時間設定を保存しました。")
     if not active_study_targets:
         st.info("先に学習タスクを登録してください。")
     else:
@@ -1373,11 +1364,8 @@ with tab_time:
                         for slot in source_slots
                     ]
 
-                st.session_state[f"{prefix}_copied"] = True
+                st.session_state[weekly_copied_key] = True
                 st.rerun()
-
-            if st.session_state.pop(f"{prefix}_copied", False):
-                st.success("選択した曜日に時間帯をコピーしました。")
 
         with save_column:
             st.markdown("**変更の保存**")
@@ -1405,7 +1393,7 @@ with tab_time:
                     # 保存成功後、DBの正規化済みデータを再読込
                     refresh_settings_versions_after_save()
                     st.session_state.pop(draft_key, None)
-                    st.session_state[f"{prefix}_saved"] = True
+                    st.session_state[weekly_saved_key] = True
                     st.rerun()
 
                 except AvailabilityConflictError as exc:
@@ -1422,9 +1410,6 @@ with tab_time:
                         "設定の保存に失敗しました。"
                         "開発ログを確認してください。"
                     )
-
-            if st.session_state.pop(f"{prefix}_saved", False):
-                st.success("学習可能時間を保存しました。")
 
             if st.button(
                 "変更を破棄して再読み込み",
@@ -1445,7 +1430,6 @@ with tab_time:
     event_prefix = f"dated_events_{participant_id}"
     event_version_key = f"{event_prefix}_version"
     event_revision_key = f"{event_prefix}_revision"
-    event_flash_key = f"{event_prefix}_flash"
 
     if event_revision_key not in st.session_state:
         st.session_state[event_revision_key] = 0
@@ -1750,10 +1734,6 @@ with tab_time:
     # =====================================================
     # Render sections
     # =====================================================
-
-    flash = st.session_state.pop(event_flash_key, None)
-    if flash:
-        st.success(flash)
 
     render_dated_event_section()
 

@@ -84,6 +84,7 @@ from ui.formatters import (
     format_unit_type,
     scheduled_remainder_sources,
 )
+from ui.notifications import show_toast
 from ui.session import current_participant_id, is_authenticated
 
 logger = logging.getLogger(__name__)
@@ -149,9 +150,11 @@ def _key(participant_id: str, suffix: str) -> str:
 def select_chat_task(participant_id: str, item_id: int) -> None:
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
     st.session_state.pop(_key(participant_id, "advice_context"), None)
-    st.info(
-        "この予定を選びました。マナに「/完了」で記録したり、「この予定を別の日に移して」で"
-        "変更したりできます。"
+    show_toast(
+        "**この予定を選びました。** "
+        "マナに「/完了」で記録、「この予定を別の日に移して」で変更。",
+        kind="info",
+        long=True,
     )
 
 
@@ -1310,7 +1313,28 @@ def render_chat(
             z-index: 1002;
         }
 
+        [data-testid="stToast"] {
+            max-width: calc(100vw - 2rem);
+        }
+
+        /* Keep open command and confirmation menus above notifications. */
+        body:has([data-testid="stPopoverBody"])
+            [data-testid="stToastContainer"] {
+            z-index: 1000059;
+        }
+
+        @media (max-width: 480px) {
+            [data-testid="stToast"] {
+                padding-inline: 0.75rem;
+            }
+        }
+
         @media (min-width: 769px) {
+            body:has(section[data-testid="stSidebar"][aria-expanded="true"])
+                [data-testid="stToastContainer"] {
+                right: var(--manasuke-chat-width);
+            }
+
             section[data-testid="stSidebar"][aria-expanded="true"] {
                 position: fixed !important;
                 inset: 0 0 0 auto !important;

@@ -43,6 +43,7 @@ from ui.messages import (
     user_message_for_exception,
 )
 from ui.navigation import render_navigation
+from ui.notifications import show_flash
 from ui.readiness import has_available_time
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
@@ -103,11 +104,10 @@ def render_clear_plan() -> None:
             logger.exception("Failed to clear study plans")
             st.error("学習計画をクリアできませんでした。時間をおいてもう一度お試しください。")
             return
-        st.session_state[f"plan-generation-flash-{participant_id}"] = (
-            "学習計画をクリアしました。"
-            if cleared
-            else "クリアできる学習計画はありません。"
-        )
+        if cleared:
+            st.session_state[f"plan-generation-flash-{participant_id}"] = "学習計画をクリアしました。"
+        else:
+            st.session_state[f"plan-clear-info-flash-{participant_id}"] = "クリアできる学習計画はありません。"
         st.rerun()
 
 
@@ -122,6 +122,8 @@ participant_id = require_participant()
 render_navigation("学習計画")
 db_path = get_db_path()
 now = now_jst()
+show_flash(f"plan-generation-flash-{participant_id}")
+show_flash(f"plan-clear-info-flash-{participant_id}", kind="info")
 render_chat(participant_id=participant_id, db_path=db_path)
 
 
@@ -151,13 +153,6 @@ generation_service = (
 st.title(
     "学習計画"
 )
-
-generation_flash = st.session_state.pop(
-    f"plan-generation-flash-{participant_id}",
-    None,
-)
-if generation_flash:
-    st.success(generation_flash)
 
 # =========================================
 # 進行中Attemptの復元
