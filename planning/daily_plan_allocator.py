@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from domain.enums import Importance, PlanningTimeMode, StudyTargetKind
 from domain.errors import DomainValidationError
 from domain.models import Goal, LearningPolicy, StudyTarget
-from domain.time_rules import ensure_aware, to_jst
+from domain.time_rules import daily_target_for_date, ensure_aware, to_jst
 from planning.work_segment_builder import WorkSegment
 
 
@@ -55,6 +55,7 @@ def allocate_daily_work(
     horizon_end: datetime,
     mode: PlanningTimeMode,
     daily_target_minutes: int | None,
+    weekend_target_minutes: int | None = None,
 ) -> DailyPlanAllocation:
     ensure_aware(effective_from)
     ensure_aware(horizon_end)
@@ -64,6 +65,9 @@ def allocate_daily_work(
         daily_target_minutes is None
         or daily_target_minutes <= 0
         or daily_target_minutes % 5 != 0
+        or (weekend_target_minutes is not None and (
+            weekend_target_minutes <= 0 or weekend_target_minutes % 5 != 0
+        ))
     ):
         raise DomainValidationError("daily target must be a positive multiple of 5")
     if effective_from >= horizon_end:
@@ -75,6 +79,12 @@ def allocate_daily_work(
         start_date + timedelta(days=offset)
         for offset in range((end_date - start_date).days + 1)
     )
+    targets_by_day: dict[date, int] = {}
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        for day in days:
+            target_minutes = daily_target_for_date(day, daily_target_minutes, weekend_target_minutes)
+            assert target_minutes is not None
+            targets_by_day[day] = target_minutes
     goals_by_id = {goal.id: goal for goal in goals}
     target_by_id = {target.id: target for target in study_targets}
     policy_by_target = {
@@ -166,17 +176,16 @@ def allocate_daily_work(
         if not candidates:
             continue
         if mode == PlanningTimeMode.DAILY_TARGET:
-            assert daily_target_minutes is not None
             within_target = [
                 day
                 for day in candidates
                 if load_by_day[day] + atom.estimated_minutes
-                <= daily_target_minutes
+                <= targets_by_day[day]
             ]
             chosen_day = (
                 within_target[0]
                 if within_target
-                else min(candidates, key=lambda day: (load_by_day[day], day))
+                else min(candidates, key=lambda day: (load_by_day[day] - targets_by_day[day], day))
             )
         else:
             chosen_day = min(candidates, key=lambda day: (load_by_day[day], day))
@@ -189,8 +198,7 @@ def allocate_daily_work(
         day_atoms = atoms_by_day[study_date]
         if (
             mode == PlanningTimeMode.DAILY_TARGET
-            and daily_target_minutes is not None
-            and load_by_day[study_date] > daily_target_minutes
+            and load_by_day[study_date] > targets_by_day[study_date]
         ):
             overloaded_dates.append(study_date)
 

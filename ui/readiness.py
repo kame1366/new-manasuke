@@ -19,7 +19,8 @@ TIME_MODE_LABELS = {
     PlanningTimeMode.DAILY_TARGET: "1日何時間勉強するかだけ指定する",
     PlanningTimeMode.UNSPECIFIED: "時間について何も聞かない",
 }
-DAILY_TARGET_LABEL = "全科目を合わせた1日の学習目安（分）"
+WEEKDAY_TARGET_LABEL = "平日の学習目安（分）"
+WEEKEND_TARGET_LABEL = "休日（土日）の学習目安（分）"
 SAVE_TIME_MODE_LABEL = "時間設定を保存"
 
 

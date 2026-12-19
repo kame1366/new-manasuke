@@ -120,6 +120,7 @@ def test_time_settings_round_trip_and_change_planning_version(
         participant_id="participant-001",
         mode=PlanningTimeMode.DAILY_TARGET,
         daily_target_minutes=60,
+        weekend_target_minutes=120,
     )
 
     restored = ParticipantRepository(migrated_db).get_time_settings(
@@ -129,6 +130,7 @@ def test_time_settings_round_trip_and_change_planning_version(
     assert restored is not None
     assert restored.mode is PlanningTimeMode.DAILY_TARGET
     assert restored.daily_target_minutes == 60
+    assert restored.weekend_target_minutes == 120
     assert repository.get_planning_data_version("participant-001") == 1
 
 
@@ -144,6 +146,7 @@ def test_switching_time_mode_keeps_saved_daily_target(
         participant_id="participant-001",
         mode=PlanningTimeMode.DAILY_TARGET,
         daily_target_minutes=60,
+        weekend_target_minutes=120,
     )
     repository.save_time_settings(
         participant_id="participant-001",
@@ -155,6 +158,7 @@ def test_switching_time_mode_keeps_saved_daily_target(
     assert settings is not None
     assert settings.mode is PlanningTimeMode.UNSPECIFIED
     assert settings.daily_target_minutes == 60
+    assert settings.weekend_target_minutes == 120
 
 
 def test_daily_target_mode_rejects_missing_or_invalid_target(
@@ -177,6 +181,13 @@ def test_daily_target_mode_rejects_missing_or_invalid_target(
             participant_id="participant-001",
             mode=PlanningTimeMode.DAILY_TARGET,
             daily_target_minutes=62,
+        )
+    with pytest.raises(DomainValidationError):
+        repository.save_time_settings(
+            participant_id="participant-001",
+            mode=PlanningTimeMode.DAILY_TARGET,
+            daily_target_minutes=60,
+            weekend_target_minutes=62,
         )
 
 

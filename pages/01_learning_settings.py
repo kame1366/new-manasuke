@@ -53,7 +53,12 @@ from ui.formatters import (
 )
 from ui.navigation import SETTINGS_PAGE, SETTINGS_TABS, render_navigation
 from ui.notifications import show_flash
-from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LABELS
+from ui.readiness import (
+    SAVE_TIME_MODE_LABEL,
+    TIME_MODE_LABELS,
+    WEEKDAY_TARGET_LABEL,
+    WEEKEND_TARGET_LABEL,
+)
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
@@ -1136,15 +1141,16 @@ with tab_archive:
 
 with tab_time:
     st.subheader("計画で時間をどう扱うか")
+    current_time_mode = (
+        participant_time_settings.mode
+        if participant_time_settings is not None
+        else None
+    )
+    selected_time_mode = current_time_mode
     if not active_study_targets:
         st.info("先に学習タスクを登録してください。")
     else:
         time_mode_options = list(PlanningTimeMode)
-        current_time_mode = (
-            participant_time_settings.mode
-            if participant_time_settings is not None
-            else None
-        )
         selected_time_mode = st.radio(
             "時間設定モード",
             options=time_mode_options,
@@ -1157,29 +1163,40 @@ with tab_time:
             key=f"planning-time-mode-{participant_id}",
         )
         st.caption(
-            "参加者に共通して適用されます。保存した変更は、次の計画作成・更新から反映されます。"
+            "次の計画作成・更新から反映されます。"
         )
         daily_target_minutes: int | None = None
-        if selected_time_mode == PlanningTimeMode.DETAILED:
-            st.write("曜日・日付ごとの利用可能時間を使い、平日120分・土日240分を目安に休憩を挟んだ計画を作ります。")
-        elif selected_time_mode == PlanningTimeMode.DAILY_TARGET:
+        weekend_target_minutes: int | None = None
+        if selected_time_mode == PlanningTimeMode.DAILY_TARGET:
             previous_daily_target = (
                 participant_time_settings.daily_target_minutes
                 if participant_time_settings is not None
                 else None
             )
+            previous_weekend_target = (
+                participant_time_settings.weekend_target_minutes
+                if participant_time_settings is not None
+                else None
+            )
+            weekday_col, weekend_col = st.columns(2)
             daily_target_minutes = int(
-                st.number_input(
-                    DAILY_TARGET_LABEL,
+                weekday_col.number_input(
+                    WEEKDAY_TARGET_LABEL,
                     min_value=5,
                     value=previous_daily_target or 60,
                     step=5,
                     key=f"planning-daily-target-{participant_id}",
                 )
             )
-            st.write("指定した学習時間を目安に教材量を配分します。休憩は学習時間に含めず、締切や全タスクの学習機会を確保するために必要な場合は目安超過を表示します。")
-        elif selected_time_mode == PlanningTimeMode.UNSPECIFIED:
-            st.write("時刻や個別の時間設定を使わず、平日120分・土日240分を柔軟な目安として学習量を配分します。")
+            weekend_target_minutes = int(
+                weekend_col.number_input(
+                    WEEKEND_TARGET_LABEL,
+                    min_value=5,
+                    value=previous_weekend_target or previous_daily_target or 60,
+                    step=5,
+                    key=f"planning-weekend-target-{participant_id}",
+                )
+            )
 
         if selected_time_mode is None:
             st.warning("計画を作る前に時間設定モードを選んでください。")
@@ -1193,6 +1210,7 @@ with tab_time:
                     participant_id=participant_id,
                     mode=selected_time_mode,
                     daily_target_minutes=daily_target_minutes,
+                    weekend_target_minutes=weekend_target_minutes,
                 )
                 refresh_settings_versions_after_save()
             except (ValueError, DomainValidationError) as exc:
@@ -1207,10 +1225,10 @@ with tab_time:
                 st.session_state[f"manasuke_learning_settings_section_{participant_id}"] = "time"
                 st.rerun()
 
-    if participant_time_settings is None:
-        st.info("時間帯入力は詳細モードを選んで保存すると表示されます。")
-        st.stop()
-    if participant_time_settings.mode != PlanningTimeMode.DETAILED:
+    if (
+        selected_time_mode != PlanningTimeMode.DETAILED
+        or current_time_mode != PlanningTimeMode.DETAILED
+    ):
         st.stop()
 
     st.divider()

@@ -736,11 +736,12 @@ for day_offset in range((end_date - start_date).days + 1):
         and group[0].study_target_id in targets_by_id
     ]
     total_minutes = sum(item.planned_minutes for item in active_items)
+    target_minutes = plan.target_minutes_for_date(study_date)
     st.caption(f"予定カード：{len(active_groups)}件")
     if (
         plan.time_mode == PlanningTimeMode.DAILY_TARGET
-        and plan.daily_target_minutes is not None
-        and total_minutes > plan.daily_target_minutes
+        and target_minutes is not None
+        and total_minutes > target_minutes
     ):
         st.warning("設定した目安より課題が多めです")
 

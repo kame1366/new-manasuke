@@ -966,7 +966,13 @@ def daily_deadline_loads(candidates, days, daily_target):
 
 def daily_indivisible_excess(candidates, daily_target):
     return sum(
-        c.amount * max(0, math.ceil(c.minutes_per_unit) - daily_target)
+        c.amount * max(
+            0,
+            math.ceil(c.minutes_per_unit) - (
+                max(minutes for day, minutes in daily_target.items() if day <= c.deadline)
+                if isinstance(daily_target, Mapping) else daily_target
+            ),
+        )
         for c in candidates
         if c.required and c.range_start is not None
     )
@@ -1053,7 +1059,7 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
     if workload is not None:
         caps = workload.targets
     elif daily_target is not None:
-        caps = {day: daily_target for day in days}
+        caps = daily_target if isinstance(daily_target, Mapping) else {day: daily_target for day in days}
     else:
         caps = None
     if caps is not None:
@@ -1071,10 +1077,7 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
                 for day in days
             ]
         )
-        indivisible_excess = sum(
-            c.amount * max(0, math.ceil(c.minutes_per_unit) - max(caps[d] for d in days if d <= c.deadline))
-            for c in obligations if c.range_start is not None
-        )
+        indivisible_excess = daily_indivisible_excess(obligations, caps)
         excess = sum(loads[day] - caps[day] for day in overloaded)
         if (daily_target is not None or any(coverage_loads[day] for day in overloaded)) and excess > max(required_excess, indivisible_excess) and not _proven_minimal_overload(
             obligations, days, caps, excess

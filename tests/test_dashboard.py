@@ -894,6 +894,11 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
         assert app.error and not app.toast
         assert participants.get_time_settings(participant_id).mode is None
         app.number_input(key=f"planning-daily-target-{participant_id}").set_value(75).run()
+        app.number_input(key=f"planning-weekend-target-{participant_id}").set_value(122).run()
+        app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
+        assert app.error and not app.toast
+        assert participants.get_time_settings(participant_id).mode is None
+        app.number_input(key=f"planning-weekend-target-{participant_id}").set_value(120).run()
 
     app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
 
@@ -908,6 +913,15 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
     settings = participants.get_time_settings(participant_id)
     assert settings.mode == mode
     assert settings.daily_target_minutes == (75 if mode == PlanningTimeMode.DAILY_TARGET else None)
+    assert settings.weekend_target_minutes == (120 if mode == PlanningTimeMode.DAILY_TARGET else None)
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        assert app.number_input(key=f"planning-daily-target-{participant_id}").value == 75
+        assert app.number_input(key=f"planning-weekend-target-{participant_id}").value == 120
+        assert [
+            column.number_input[0].label for column in time_tab.get("column")
+            if column.number_input
+        ] == ["平日の学習目安（分）", "休日（土日）の学習目安（分）"]
+    assert not any("平日120分" in message.value for message in time_tab.markdown)
     assert ("毎週の学習時間" in {heading.value for heading in time_tab.subheader}) == (
         mode == PlanningTimeMode.DETAILED
     )

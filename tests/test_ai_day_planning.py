@@ -1363,6 +1363,10 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
     from collections import Counter
 
     db, material = setup(tmp_path, mode, deadline=False, units=12, target_minutes=90)
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        ParticipantRepository(db).save_time_settings(
+            participant_id=PID, mode=mode, daily_target_minutes=90, weekend_target_minutes=150,
+        )
     theme = StudyTargetRepository(db).create(
         StudyTarget(0, PID, StudyTargetKind.THEME, "数学予習")
     )
@@ -1378,7 +1382,7 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
 
     def decide(payload):
         expected = {
-            day: 90 if mode == PlanningTimeMode.DAILY_TARGET
+            day: (150 if datetime.fromisoformat(day).weekday() >= 5 else 90) if mode == PlanningTimeMode.DAILY_TARGET
             else 240 if datetime.fromisoformat(day).weekday() >= 5 else 120
             for day in payload["days"]
         }
@@ -1392,6 +1396,10 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
 
     calls = mock_sdk(monkeypatch, decide)
     original = generate(db).plan
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        assert original.daily_target_minutes == 90
+        assert original.weekend_target_minutes == 150
+        assert PlanRepository(db).list_by_participant(PID) == [original]
     assert len(calls) == 2
     planned = items(db, original)
     totals = Counter()
@@ -1498,6 +1506,10 @@ def test_required_deadline_overload_does_not_allow_skipping_later_study_days(tmp
 @pytest.mark.parametrize("legacy_goal", [False, True])
 def test_future_deadline_plans_only_paced_weekly_work_and_all_targets(tmp_path, monkeypatch, mode, legacy_goal):
     db, math_id = setup(tmp_path, mode, deadline=False, units=50, unit_minutes=10, target_minutes=60)
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        ParticipantRepository(db).save_time_settings(
+            participant_id=PID, mode=mode, daily_target_minutes=60, weekend_target_minutes=120,
+        )
     if legacy_goal:
         GoalRepository(db).create(Goal(
             id=0, participant_id=PID, study_target_id=math_id, goal_type=GoalType.ASSIGNMENT,
@@ -1520,6 +1532,9 @@ def test_future_deadline_plans_only_paced_weekly_work_and_all_targets(tmp_path, 
         pace, = payload["weekly_progress"]
         assert pace["deadline"] == "2027-01-07"
         assert pace["remaining_amount_through_deadline"] == 50
+        if mode == PlanningTimeMode.DAILY_TARGET:
+            assert pace["available_study_minutes_this_week"] == 540
+            assert pace["available_study_minutes_after_this_week_until_deadline"] == 1020
         assert pace["recommended_amount_this_week"] == 18
         candidates = [c for c in payload["candidates"] if c["target_id"] == math_id]
         assert sum(c["amount"] for c in candidates) == 18

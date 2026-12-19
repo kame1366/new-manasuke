@@ -35,7 +35,7 @@ class ParticipantRepository:
         try:
             row = connection.execute(
                 """
-                SELECT planning_time_mode, daily_target_minutes
+                SELECT planning_time_mode, daily_target_minutes, weekend_target_minutes
                 FROM participants
                 WHERE id = ?
                 """,
@@ -51,6 +51,7 @@ class ParticipantRepository:
                     if row["daily_target_minutes"] is not None
                     else None
                 ),
+                weekend_target_minutes=row["weekend_target_minutes"],
             )
         finally:
             connection.close()
@@ -61,6 +62,7 @@ class ParticipantRepository:
         participant_id: str,
         mode: PlanningTimeMode,
         daily_target_minutes: int | None,
+        weekend_target_minutes: int | None = None,
     ) -> None:
         if not isinstance(mode, PlanningTimeMode):
             raise DomainValidationError("invalid planning time mode")
@@ -74,6 +76,14 @@ class ParticipantRepository:
             raise DomainValidationError(
                 "daily target mode requires daily_target_minutes"
             )
+        if weekend_target_minutes is not None and (
+            weekend_target_minutes <= 0 or weekend_target_minutes % 5 != 0
+        ):
+            raise DomainValidationError(
+                "weekend_target_minutes must be a positive multiple of 5"
+            )
+        if weekend_target_minutes is None:
+            weekend_target_minutes = daily_target_minutes
 
         with transaction(self._db_path) as connection:
             cursor = connection.execute(
@@ -81,10 +91,11 @@ class ParticipantRepository:
                 UPDATE participants
                 SET planning_time_mode = ?,
                     daily_target_minutes = COALESCE(?, daily_target_minutes),
+                    weekend_target_minutes = COALESCE(?, weekend_target_minutes),
                     planning_data_version = planning_data_version + 1
                 WHERE id = ?
                 """,
-                (mode.value, daily_target_minutes, participant_id),
+                (mode.value, daily_target_minutes, weekend_target_minutes, participant_id),
             )
             if cursor.rowcount != 1:
                 raise DomainValidationError(

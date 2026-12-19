@@ -102,6 +102,7 @@ class PlanRepository:
         ] = (),
         time_mode: PlanningTimeMode = PlanningTimeMode.DETAILED,
         daily_target_minutes: int | None = None,
+        weekend_target_minutes: int | None = None,
         now: datetime,
         expected_snapshot: str | None = None,
         required_target_ids: Sequence[int] | set[int] = (),
@@ -175,9 +176,10 @@ class PlanRepository:
                     horizon_end,
                     source_planning_data_version,
                     planning_time_mode,
-                    daily_target_minutes
+                    daily_target_minutes,
+                    weekend_target_minutes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     participant_id,
@@ -197,6 +199,7 @@ class PlanRepository:
                     ),
                     time_mode.value,
                     daily_target_minutes,
+                    weekend_target_minutes,
                 ),
             )
 
@@ -478,6 +481,7 @@ class PlanRepository:
             ),
             time_mode=time_mode,
             daily_target_minutes=daily_target_minutes,
+            weekend_target_minutes=weekend_target_minutes,
         )
 
     def save_generated_daily_plan_atomic(
@@ -490,6 +494,7 @@ class PlanRepository:
         tasks: Sequence[DailyPlanTask],
         time_mode: PlanningTimeMode,
         daily_target_minutes: int | None,
+        weekend_target_minutes: int | None = None,
         now: datetime,
         expected_snapshot: str | None = None,
         required_target_ids: Sequence[int] | set[int] = (),
@@ -502,6 +507,12 @@ class PlanRepository:
             or daily_target_minutes % 5 != 0
         ):
             raise DomainValidationError("invalid daily target")
+        if weekend_target_minutes is None:
+            weekend_target_minutes = daily_target_minutes
+        if weekend_target_minutes is not None and (
+            weekend_target_minutes <= 0 or weekend_target_minutes % 5 != 0
+        ):
+            raise DomainValidationError("invalid weekend target")
 
         with transaction(self._db_path, immediate=True) as connection:
             assert_plan_snapshot(connection, participant_id, expected_snapshot)
@@ -529,9 +540,9 @@ class PlanRepository:
                 INSERT INTO plans (
                     participant_id, version_no, created_at, effective_from,
                     horizon_end, source_planning_data_version,
-                    planning_time_mode, daily_target_minutes
+                    planning_time_mode, daily_target_minutes, weekend_target_minutes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     participant_id,
@@ -542,6 +553,7 @@ class PlanRepository:
                     attempt.source_planning_data_version,
                     time_mode.value,
                     daily_target_minutes,
+                    weekend_target_minutes,
                 ),
             )
             plan_id = cursor.lastrowid
@@ -648,6 +660,7 @@ class PlanRepository:
             source_planning_data_version=attempt.source_planning_data_version,
             time_mode=time_mode,
             daily_target_minutes=daily_target_minutes,
+            weekend_target_minutes=weekend_target_minutes,
         )
 
     def list_by_participant(
@@ -672,7 +685,8 @@ class PlanRepository:
                     horizon_end,
                     source_planning_data_version,
                     planning_time_mode,
-                    daily_target_minutes
+                    daily_target_minutes,
+                    weekend_target_minutes
                 FROM plans
                 WHERE participant_id = ?
                   AND (? OR cleared_at IS NULL)
@@ -733,6 +747,7 @@ class PlanRepository:
                         if row["daily_target_minutes"] is not None
                         else None
                     ),
+                    weekend_target_minutes=row["weekend_target_minutes"],
                 )
                 for row in rows
             ]

@@ -18,7 +18,7 @@ from domain.errors import (
     InvalidMaterialRangeError,
     InvalidTimeRangeError,
 )
-from domain.time_rules import ensure_aware, to_jst
+from domain.time_rules import daily_target_for_date, ensure_aware, to_jst
 
 
 @dataclass(frozen=True)
@@ -169,7 +169,12 @@ class LearningPolicy:
 @dataclass(frozen=True)
 class ParticipantTimeSettings:
     mode: PlanningTimeMode | None
+    # The original daily target column now stores the weekday target.
     daily_target_minutes: int | None = None
+    weekend_target_minutes: int | None = None
+
+    def target_minutes_for_date(self, day: date) -> int | None:
+        return daily_target_for_date(day, self.daily_target_minutes, self.weekend_target_minutes)
 
 
 @dataclass(frozen=True)
@@ -233,6 +238,10 @@ class Plan:
     source_planning_data_version: int
     time_mode: PlanningTimeMode = PlanningTimeMode.DETAILED
     daily_target_minutes: int | None = None
+    weekend_target_minutes: int | None = None
+
+    def target_minutes_for_date(self, day: date) -> int | None:
+        return daily_target_for_date(day, self.daily_target_minutes, self.weekend_target_minutes)
 
     def __post_init__(self) -> None:
         ensure_aware(self.created_at)

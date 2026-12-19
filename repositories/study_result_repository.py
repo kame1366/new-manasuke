@@ -15,6 +15,7 @@ from db.connection import (
 )
 from domain.enums import (
     PlanItemOrigin,
+    PlanningTimeMode,
     StudyResultStatus,
 )
 from domain.errors import (
@@ -491,7 +492,8 @@ class StudyResultRepository:
                     horizon_end,
                     source_planning_data_version,
                     planning_time_mode,
-                    daily_target_minutes
+                    daily_target_minutes,
+                    weekend_target_minutes
                 FROM plans
                 WHERE participant_id = ?
                   AND horizon_end > ?
@@ -1789,6 +1791,9 @@ class StudyResultRepository:
                     "source_planning_data_version"
                 ]
             ),
+            time_mode=PlanningTimeMode(row["planning_time_mode"]),
+            daily_target_minutes=row["daily_target_minutes"],
+            weekend_target_minutes=row["weekend_target_minutes"],
         )
 
     @staticmethod

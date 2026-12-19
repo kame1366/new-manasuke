@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 from pathlib import Path
 from threading import Barrier
@@ -424,6 +424,28 @@ def test_stale_and_duplicate_approvals_are_atomic(tmp_path):
     assert len(_items(db, plan_id)) == 3
 
 
+def test_scheduled_move_checks_the_destination_day_target(tmp_path):
+    db, plan_id, _ = _seed(tmp_path)
+    ParticipantRepository(db).save_time_settings(
+        participant_id=_USER,
+        mode=PlanningTimeMode.DAILY_TARGET,
+        daily_target_minutes=15,
+        weekend_target_minutes=30,
+    )
+    item = _items(db, plan_id)[0]
+    service = RemainingStudyService(db)
+    weekday = service.propose_scheduled(
+        participant_id=_USER, item_id=item.id, now=_NOW,
+        destination=date(2026, 12, 16),
+    )
+    weekend = service.propose_scheduled(
+        participant_id=_USER, item_id=item.id, now=_NOW,
+        destination=date(2026, 12, 19),
+    )
+    assert weekday.exceeds_daily_target
+    assert not weekend.exceeds_daily_target
+
+
 @pytest.mark.parametrize("empty,past", [(True, False), (False, True)])
 def test_empty_day_and_past_reports_require_an_explicit_day_end(
     tmp_path, monkeypatch, empty, past
@@ -699,7 +721,8 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
     app.radio(key=f"planning-time-mode-{_USER}").set_value(PlanningTimeMode.DAILY_TARGET).run()
     app.button(key=f"save-planning-time-mode-{_USER}").click().run()
     _send(app, "どんな時間設定が必要？")
-    assert "全科目を合わせた1日の学習目安（分）" in _messages(app)[-1]
+    assert "平日の学習目安（分）" in _messages(app)[-1]
+    assert "休日（土日）の学習目安（分）" in _messages(app)[-1]
     assert "毎週の学習時間" not in _messages(app)[-1]
     _send(app, "テストの目標はどこで登録する？")
     assert "達成期限を設定する" in _messages(app)[-1]
@@ -735,8 +758,8 @@ def test_new_account_follows_chat_guide_from_home_to_today(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("mode, required, unrelated", [
-    (PlanningTimeMode.DETAILED, "日付ごとの時間調整", "全科目を合わせた1日の学習目安"),
-    (PlanningTimeMode.DAILY_TARGET, "全科目を合わせた1日の学習目安", "毎週の学習時間"),
+    (PlanningTimeMode.DETAILED, "日付ごとの時間調整", "平日の学習目安"),
+    (PlanningTimeMode.DAILY_TARGET, "平日の学習目安", "毎週の学習時間"),
     (PlanningTimeMode.UNSPECIFIED, "時間について何も聞かない", "毎週の学習時間"),
 ])
 def test_chat_time_guidance_follows_saved_mode(tmp_path, monkeypatch, mode, required, unrelated):

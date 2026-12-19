@@ -495,8 +495,9 @@ PRIORITIES (all hard checks apply together)
    study-time targets, with the narrow overload exceptions below. Meet all
    minimum study minutes by day and in total. Study time references are guides
    (120 minutes weekdays, 240 weekends in DETAILED/UNSPECIFIED, or the learner's
-   chosen daily minutes in DAILY_TARGET). Credits for recorded and fixed study
-   are already applied. When registered useful work or weekly paced work runs
+   chosen weekday and weekend minutes in DAILY_TARGET). Use
+   study_target_minutes_by_day for each date's target, including credits for
+   recorded and fixed study. When registered useful work or weekly paced work runs
    out, stop at that amount. Never invent work or repeat completed units as new.
 
 VALIDATED REFERENCE

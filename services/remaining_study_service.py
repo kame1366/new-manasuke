@@ -8,7 +8,14 @@ from pathlib import Path
 
 from db.connection import transaction
 from domain.enums import PlanItemOrigin, PlanningTimeMode, StudyResultStatus
-from domain.models import Goal, Plan, PlanItem, StudyResult, StudyTarget
+from domain.models import (
+    Goal,
+    ParticipantTimeSettings,
+    Plan,
+    PlanItem,
+    StudyResult,
+    StudyTarget,
+)
 from domain.time_rules import JST, ceil_to_5_minutes, floor_to_5_minutes, to_jst
 from planning.free_slot_builder import FreeSlot, FreeSlotBuilder
 from repositories.availability_repository import AvailabilityRepository
@@ -120,7 +127,7 @@ class _RemainingContext:
     end: datetime
     goals: tuple[Goal, ...]
     best_effort_ids: set[int]
-    daily_target_minutes: int | None
+    time_settings: ParticipantTimeSettings | Plan
 
     @property
     def outstanding(self) -> list[PlanItem]:
@@ -563,11 +570,7 @@ class RemainingStudyService:
                 participant_id=participant_id,
                 plan_id=plan.id,
             ),
-            daily_target_minutes=(
-                settings.daily_target_minutes
-                if settings is not None
-                else plan.daily_target_minutes
-            ),
+            time_settings=settings if settings is not None else plan,
         )
 
     def _place(
@@ -919,15 +922,13 @@ class RemainingStudyService:
     def _exceeds_daily_target(
         context: _RemainingContext, item: PlanItem, *, exclude_original: bool = False
     ) -> bool:
-        if (
-            context.plan.time_mode != PlanningTimeMode.DAILY_TARGET
-            or context.daily_target_minutes is None
-        ):
-            return False
         day = study_date(item)
+        target_minutes = context.time_settings.target_minutes_for_date(day)
+        if context.plan.time_mode != PlanningTimeMode.DAILY_TARGET or target_minutes is None:
+            return False
         other_planned = sum(
             task.planned_minutes
             for task in context.outstanding
             if study_date(task) == day and (not exclude_original or task.id != context.original.id)
         )
-        return other_planned + item.planned_minutes > context.daily_target_minutes
+        return other_planned + item.planned_minutes > target_minutes

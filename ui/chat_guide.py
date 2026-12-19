@@ -44,9 +44,10 @@ from ui.navigation import (
     SETTINGS_TABS,
 )
 from ui.readiness import (
-    DAILY_TARGET_LABEL,
     SAVE_TIME_MODE_LABEL,
     TIME_MODE_LABELS,
+    WEEKDAY_TARGET_LABEL,
+    WEEKEND_TARGET_LABEL,
     has_available_time,
     missing_plan_setup,
     visible_attempt,
@@ -557,7 +558,7 @@ def _time_steps(mode: PlanningTimeMode | None) -> str:
     if mode == PlanningTimeMode.DAILY_TARGET:
         return (
             "今は1日の勉強時間を目安にする設定だよ。\n\n"
-            f"{_TIME_SETTINGS}で「{DAILY_TARGET_LABEL}」を入力し、「{SAVE_TIME_MODE_LABEL}」を押してね。1時間なら60と入力しよう。"
+            f"{_TIME_SETTINGS}で「{WEEKDAY_TARGET_LABEL}」と「{WEEKEND_TARGET_LABEL}」を入力し、「{SAVE_TIME_MODE_LABEL}」を押してね。"
         )
     if mode == PlanningTimeMode.UNSPECIFIED:
         return (
@@ -567,7 +568,7 @@ def _time_steps(mode: PlanningTimeMode | None) -> str:
     return (
         "どんな計画を作りたいかで、3つの方式から選ぼう。\n\n"
         f"- **何時から勉強するか決めたい**\n  「{TIME_MODE_LABELS[PlanningTimeMode.DETAILED]}」を選び、時間帯を登録する。\n"
-        f"- **1日の勉強量だけ決めたい**\n  「{TIME_MODE_LABELS[PlanningTimeMode.DAILY_TARGET]}」を選び、目安を分で入力する。\n"
+        f"- **1日の勉強量だけ決めたい**\n  「{TIME_MODE_LABELS[PlanningTimeMode.DAILY_TARGET]}」を選び、平日・休日の目安を分で入力する。\n"
         f"- **時間は決めたくない**\n  「{TIME_MODE_LABELS[PlanningTimeMode.UNSPECIFIED]}」を選ぶ。時間の入力は不要。\n\n"
         f"{_TIME_SETTINGS}で選び、「{SAVE_TIME_MODE_LABEL}」を押してね。"
     )

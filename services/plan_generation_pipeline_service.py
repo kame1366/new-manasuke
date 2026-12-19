@@ -61,6 +61,7 @@ from domain.plan_item_grouping import scheduled_remainder_sources
 from domain.theme_work import theme_remaining_minutes
 from domain.time_rules import (
     JST,
+    daily_target_for_date,
     ensure_aware,
     from_db_utc,
     to_db_utc,
@@ -269,6 +270,7 @@ class _SourceData:
     time_mode: PlanningTimeMode | None
 
     daily_target_minutes: int | None
+    weekend_target_minutes: int | None
 
     goals: tuple[
         Goal,
@@ -299,6 +301,14 @@ class _SourceData:
         int,
         int,
     ]
+
+    def reference_minutes(self, day: date) -> int:
+        if self.time_mode != PlanningTimeMode.DAILY_TARGET:
+            return default_study_minutes(day)
+        target = daily_target_for_date(day, self.daily_target_minutes, self.weekend_target_minutes)
+        if target is None or target <= 0 or target % 5:
+            raise SourceDataIncompleteError("Invalid daily target")
+        return target
 
 
 @dataclass(
@@ -599,6 +609,7 @@ class PlanGenerationPipelineService:
             mode=mode,
             daily_target=prepared.source.daily_target_minutes
             if mode == PlanningTimeMode.DAILY_TARGET
+            and prepared.source.weekend_target_minutes in (None, prepared.source.daily_target_minutes)
             else None,
             slots=prepared.free_slots,
             completed=prepared.source.theme_completed_minutes_by_target,
@@ -2103,13 +2114,7 @@ class PlanGenerationPipelineService:
         source = prepared.source
         targets = {}
         for day in days:
-            reference = (
-                source.daily_target_minutes
-                if source.time_mode == PlanningTimeMode.DAILY_TARGET
-                else default_study_minutes(day)
-            )
-            if reference is None:
-                raise SourceDataIncompleteError("時間設定モードを選んでください。")
+            reference = source.reference_minutes(day)
             credit = prepared.studied_today_minutes if day == start else 0
             if source.time_mode == PlanningTimeMode.DETAILED:
                 credit += sum(
@@ -2149,8 +2154,7 @@ class PlanGenerationPipelineService:
         total = 0
         for deadline in deadlines:
             while day <= deadline:
-                reference = (source.daily_target_minutes if source.time_mode == PlanningTimeMode.DAILY_TARGET
-                             else default_study_minutes(day))
+                reference = source.reference_minutes(day)
                 total += min(reference, future_by_day.get(day, 0)) if source.time_mode == PlanningTimeMode.DETAILED else reference
                 day += timedelta(days=1)
             future_minutes_by_deadline[deadline] = total
@@ -2161,7 +2165,7 @@ class PlanGenerationPipelineService:
 
     def _daily_preflight(
         self, prepared: _PreparedContext,
-    ) -> tuple[list[Candidate], int | None, tuple[str, ...]]:
+    ) -> tuple[list[Candidate], dict[date, int] | None, tuple[str, ...]]:
         mode = prepared.source.time_mode
         start = to_jst(prepared.effective_from).date()
         end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
@@ -2176,15 +2180,7 @@ class PlanGenerationPipelineService:
             recurring_budget=sum(requested.values()),
             theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
         )
-        daily_target = (
-            prepared.source.daily_target_minutes
-            if mode == PlanningTimeMode.DAILY_TARGET
-            else None
-        )
-        if mode == PlanningTimeMode.DAILY_TARGET and (
-            daily_target is None or daily_target <= 0 or daily_target % 5
-        ):
-            raise SourceDataIncompleteError("Invalid daily target")
+        daily_target = requested if mode == PlanningTimeMode.DAILY_TARGET else None
         if prepared.carried_items:
             raise UserModifiedConflictError(
                 "時刻つきの手動予定を日別計画に安全に引き継げません。"
@@ -2239,7 +2235,10 @@ class PlanGenerationPipelineService:
                 count = (deadline - start).days + 1
                 required = math.ceil(sum(c.amount * c.minutes_per_unit for c in candidates
                                         if c.actual_deadline and c.actual_deadline <= deadline))
-                capacity = count * daily_target - min(daily_target, prepared.studied_today_minutes)
+                capacity = sum(
+                    prepared.source.reference_minutes(start + timedelta(days=i))
+                    for i in range(count)
+                ) - min(prepared.source.reference_minutes(start), prepared.studied_today_minutes)
                 if required > capacity:
                     messages.append(
                         f"{deadline:%m/%d}までの残り{count}日で必要な作業が見積もり{required}分。"
@@ -2331,6 +2330,11 @@ class PlanGenerationPipelineService:
             time_mode=mode,
             daily_target_minutes=(
                 prepared.source.daily_target_minutes
+                if mode == PlanningTimeMode.DAILY_TARGET
+                else None
+            ),
+            weekend_target_minutes=(
+                prepared.source.weekend_target_minutes
                 if mode == PlanningTimeMode.DAILY_TARGET
                 else None
             ),
@@ -2618,6 +2622,11 @@ class PlanGenerationPipelineService:
             ),
             daily_target_minutes=(
                 time_settings.daily_target_minutes
+                if time_settings is not None
+                else None
+            ),
+            weekend_target_minutes=(
+                time_settings.weekend_target_minutes
                 if time_settings is not None
                 else None
             ),

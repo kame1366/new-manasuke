@@ -1,15 +1,24 @@
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from domain.errors import DomainValidationError
-
 
 JST = ZoneInfo("Asia/Tokyo")
 UTC = ZoneInfo("UTC")
 
 DB_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def daily_target_for_date(
+    day: date,
+    weekday_minutes: int | None,
+    weekend_minutes: int | None,
+) -> int | None:
+    if day.weekday() >= 5 and weekend_minutes is not None:
+        return weekend_minutes
+    return weekday_minutes
 
 
 def ensure_aware(

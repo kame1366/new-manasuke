@@ -63,7 +63,7 @@ def _inputs(deadline_days: int):
     return targets, goals, policies, segments
 
 
-def _allocate(deadline_days: int, daily_target: int):
+def _allocate(deadline_days: int, daily_target: int, weekend_target: int | None = None):
     targets, goals, policies, segments = _inputs(deadline_days)
     return allocate_daily_work(
         study_targets=targets,
@@ -74,6 +74,7 @@ def _allocate(deadline_days: int, daily_target: int):
         horizon_end=datetime(2026, 12, 23, 0, 0, tzinfo=JST),
         mode=PlanningTimeMode.DAILY_TARGET,
         daily_target_minutes=daily_target,
+        weekend_target_minutes=weekend_target,
     )
 
 
@@ -87,6 +88,20 @@ def test_daily_target_spreads_work_under_target_when_deadline_allows():
     assert sorted(totals.values()) == [30, 60]
     assert allocation.overloaded_dates == ()
     assert sum(totals.values()) == 90
+
+
+def test_daily_target_uses_weekend_capacity():
+    allocation = _allocate(deadline_days=5, daily_target=15, weekend_target=60)
+    totals = {}
+    for task in allocation.tasks:
+        totals[task.study_date] = totals.get(task.study_date, 0) + task.planned_minutes
+    assert totals == {
+        date(2026, 12, 16): 15,
+        date(2026, 12, 17): 15,
+        date(2026, 12, 18): 15,
+        date(2026, 12, 19): 45,
+    }
+    assert allocation.overloaded_dates == ()
 
 
 def test_daily_target_exceeds_target_only_when_deadline_forces_it():
