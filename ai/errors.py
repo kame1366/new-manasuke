@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 
 class AIGenerationError(RuntimeError):
     """
@@ -45,14 +47,13 @@ class AIPlacementInvalidError(AIOutputInvalidError):
 
 
 class AITargetCoverageError(AIOutputInvalidError):
-    """A valid placement omitted targets that could have been included."""
+    """A weekly allocation omitted registered targets with remaining work."""
 
-    def __init__(self, scheduled: int = 0, minimum: int = 0) -> None:
-        self.scheduled = scheduled
-        self.minimum = minimum
+    def __init__(self, missing_target_ids: Iterable[int]) -> None:
+        self.missing_target_ids = tuple(sorted(missing_target_ids))
         super().__init__(
-            f"Allocation omitted study targets: scheduled {scheduled} distinct targets, "
-            f"but at least {minimum} can fit. Include more registered targets in the weekly plan."
+            f"Allocation omitted study targets: {', '.join(map(str, self.missing_target_ids))}. "
+            "Include at least one allocation for each of these registered targets."
         )
 
 

@@ -6,7 +6,12 @@ import pytest
 from conftest import mock_workload_allocations
 from openai import APITimeoutError
 
-from ai.errors import AIGenerationError, AIOutputInvalidError, PlanningDataChangedError
+from ai.errors import (
+    AIGenerationError,
+    AIOutputInvalidError,
+    AITargetCoverageError,
+    PlanningDataChangedError,
+)
 from config import Settings
 from db.connection import connect, transaction
 from domain.enums import (
@@ -632,8 +637,9 @@ def test_parallel_attempt_does_not_make_second_api_request(tmp_path, monkeypatch
     assert len(PlanRepository(db).list_by_participant(PID)) == 1
 
 
-def test_empty_work_is_audited_as_skipped_without_calling_api(tmp_path, monkeypatch):
-    db, target = setup(tmp_path, PlanningTimeMode.UNSPECIFIED, deadline=False, units=4)
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_empty_work_is_audited_as_skipped_without_calling_api(tmp_path, monkeypatch, mode):
+    db, target = setup(tmp_path, mode, deadline=False, units=4)
     with transaction(db) as conn:
         conn.execute("UPDATE study_targets SET next_position=5 WHERE id=?", (target,))
     calls = mock_sdk(monkeypatch, lambda p: pytest.fail("completed work must skip API"))
@@ -865,7 +871,7 @@ def test_preflight_overlapping_material_and_competing_theme_deadlines(tmp_path, 
     assert valid.succeeded and len(calls) == 1
 
 
-@pytest.mark.parametrize("mode", [PlanningTimeMode.DETAILED, PlanningTimeMode.DAILY_TARGET])
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
 def test_single_subject_allocation_is_retried_when_other_targets_fit(tmp_path, monkeypatch, mode):
     db, material = setup(tmp_path, mode, deadline=False, unit_minutes=15, units=6)
     targets = StudyTargetRepository(db)
@@ -873,7 +879,7 @@ def test_single_subject_allocation_is_retried_when_other_targets_fit(tmp_path, m
     english = targets.create(StudyTarget(0, PID, StudyTargetKind.THEME, "英語予習"))
 
     def decide(payload):
-        assert payload["minimum_distinct_targets"] == 3
+        assert set(payload["required_target_ids"]) == {material, math, english}
         return {"allocations": mock_workload_allocations(
             payload, only_targets={math} if not payload["correction"] else None
         )}
@@ -886,21 +892,150 @@ def test_single_subject_allocation_is_retried_when_other_targets_fit(tmp_path, m
     assert "omitted study targets" in calls[1]["correction"]
 
 
-def test_limited_capacity_does_not_force_every_target(tmp_path, monkeypatch):
+
+def test_daily_target_smaller_than_one_material_unit_keeps_that_target(tmp_path, monkeypatch):
+    db, material = setup(
+        tmp_path, PlanningTimeMode.DAILY_TARGET, deadline=False,
+        unit_minutes=20, units=3, target_minutes=5,
+    )
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "数学予習"))
+
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == {material, theme}
+        material_work = next(c for c in payload["candidates"] if c["target_id"] == material)
+        practice = next(c for c in payload["candidates"] if c["target_id"] == theme)
+        if not payload["correction"]:
+            return {"allocations": [row(payload, practice, i, 5) for i in range(7)]}
+        assert str(material) in payload["correction"]
+        return {"allocations": [row(payload, material_work, 0, 1)] + [
+            row(payload, practice, i, 5) for i in range(1, 7)
+        ]}
+
+    calls = mock_sdk(monkeypatch, decide)
+    planned = items(db, generate(db).plan)
+    assert len(calls) == 2
+    assert {item.study_target_id for item in planned} == {material, theme}
+    assert [item.planned_minutes for item in planned if item.study_target_id == material] == [20]
+
+
+def test_daily_target_stretches_only_enough_to_cover_all_tasks(tmp_path, monkeypatch):
+    db, first = setup(tmp_path, PlanningTimeMode.DAILY_TARGET, deadline=False, units=1, target_minutes=5)
+    target_ids = {first}
+    for i in range(7):
+        target_ids.add(StudyTargetRepository(db).create(StudyTarget(
+            id=0, participant_id=PID, kind=StudyTargetKind.MATERIAL, title=f"教材{i}",
+            unit_type=UnitType.PAGE, next_position=1, estimated_minutes_per_unit=5,
+            ranges=[StudyTargetRange(0, 1, 1)],
+        )))
+
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == target_ids
+        return {"allocations": [row(payload, c, min(i, 6), 1) for i, c in enumerate(payload["candidates"])]}
+
+    mock_sdk(monkeypatch, decide)
+    planned = items(db, generate(db).plan)
+    assert {item.study_target_id for item in planned} == target_ids
+    assert sum(item.planned_minutes for item in planned) == 40
+
+
+def test_detailed_optional_target_can_use_slot_from_mandatory_preflight(tmp_path, monkeypatch):
+    db, required = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=True, unit_minutes=30, units=1)
+    optional = StudyTargetRepository(db).create(StudyTarget(
+        id=0, participant_id=PID, kind=StudyTargetKind.MATERIAL, title="長い教材",
+        unit_type=UnitType.PAGE, next_position=1, estimated_minutes_per_unit=60,
+        ranges=[StudyTargetRange(0, 1, 1)],
+    ))
+    AvailabilityRepository(db).replace_available_times(PID, [
+        AvailableTime(NOW.weekday(), 18 * 60, 19 * 60),
+        AvailableTime((NOW.weekday() + 1) % 7, 18 * 60, 18 * 60 + 30),
+    ])
+
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == {required, optional}
+        by_target = {c["target_id"]: c for c in payload["candidates"]}
+        return {"allocations": [row(payload, by_target[optional], 0), row(payload, by_target[required], 1)]}
+
+    mock_sdk(monkeypatch, decide)
+    planned = items(db, generate(db).plan)
+    assert {item.study_target_id for item in planned} == {required, optional}
+    assert [item.planned_minutes for item in planned] == [60, 30]
+
+
+
+def test_detailed_reference_can_flex_for_minimum_coverage_within_free_time(tmp_path, monkeypatch):
+    db, first = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, unit_minutes=60, units=1)
+    target_ids = {first}
+    for i in range(2):
+        target_ids.add(StudyTargetRepository(db).create(StudyTarget(
+            id=0, participant_id=PID, kind=StudyTargetKind.MATERIAL, title=f"教材{i}",
+            unit_type=UnitType.PAGE, next_position=1, estimated_minutes_per_unit=60,
+            ranges=[StudyTargetRange(0, 1, 1)],
+        )))
+    AvailabilityRepository(db).replace_available_times(PID, [
+        AvailableTime(NOW.weekday(), 18 * 60, 21 * 60 + 10),
+    ])
+
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == target_ids
+        assert payload["study_target_minutes_by_day"][payload["days"][0]] == 120
+        return {"allocations": [row(payload, c, 0, break_before=5 if i else 0)
+                                for i, c in enumerate(payload["candidates"])]}
+
+    mock_sdk(monkeypatch, decide)
+    planned = items(db, generate(db).plan)
+    assert {item.study_target_id for item in planned} == target_ids
+    assert sum(item.planned_minutes for item in planned) == 180
+    assert planned[-1].end_at == NOW.replace(hour=21, minute=10)
+
+
+def test_detailed_short_theme_remainder_is_offered(tmp_path, monkeypatch):
+    db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, units=2)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "短い課題"))
+    GoalRepository(db).create(Goal(
+        id=0, participant_id=PID, study_target_id=theme, goal_type=GoalType.TEST,
+        title="残り課題", importance=Importance.MEDIUM,
+        deadline_at=NOW + timedelta(days=14), target_minutes=5,
+    ))
+
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == {material, theme}
+        work = next(c for c in payload["candidates"] if c["target_id"] == theme)
+        assert work["amount"] == 5 and work["scheduled_minutes"] == 10
+        return {"allocations": [row(payload, c, 0) for c in payload["candidates"]]}
+
+    mock_sdk(monkeypatch, decide)
+    planned = items(db, generate(db).plan)
+    assert {item.study_target_id for item in planned} == {material, theme}
+
+
+def test_detailed_no_available_time_cannot_save_empty_plan(tmp_path, monkeypatch):
+    from services.plan_generation_pipeline_service import SchedulingFailedError
+
+    db, _ = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False)
+    AvailabilityRepository(db).replace_available_times(PID, [])
+    calls = mock_sdk(monkeypatch, lambda p: pytest.fail("no available time"))
+    with pytest.raises(SchedulingFailedError, match="学習時間を確保できません"):
+        generate(db)
+    assert not calls
+    assert not PlanRepository(db).list_by_participant(PID)
+
+
+def test_limited_capacity_cannot_save_a_partial_plan(tmp_path, monkeypatch):
     db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=True, unit_minutes=60, units=1)
-    StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "数学予習"))
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "数学予習"))
     AvailabilityRepository(db).replace_available_times(PID, [AvailableTime(1, 18*60, 19*60)])
     def decide(payload):
-        assert payload["minimum_distinct_targets"] == 1
+        assert set(payload["required_target_ids"]) == {material, theme}
         return {"allocations": [row(payload, c, 0) for c in payload["candidates"] if c["required"]]}
     calls = mock_sdk(monkeypatch, decide)
-    result = generate(db)
-    assert result.succeeded and len(calls) == 1
-    assert {item.study_target_id for item in items(db, result.plan)} == {material}
+    with pytest.raises(AITargetCoverageError) as exc:
+        generate(db)
+    assert exc.value.missing_target_ids == (theme,)
+    assert len(calls) == 2
+    assert not PlanRepository(db).list_by_participant(PID)
 
 
 def test_repeated_target_omission_cannot_replace_previous_plan(tmp_path, monkeypatch):
-    from ai.errors import AITargetCoverageError
     db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, units=2, unit_minutes=15)
     theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "数学予習"))
     mock_sdk(monkeypatch, lambda payload: {"allocations": mock_workload_allocations(payload)})
@@ -1139,9 +1274,9 @@ def test_earlier_break_does_not_shorten_unused_slots_after_fixed_session(tmp_pat
     assert result[2].start_at == fixed.end_at + timedelta(minutes=5)
 
 
-def test_target_coverage_witness_accounts_for_minimum_recovery(tmp_path, monkeypatch):
+def test_target_coverage_cannot_ignore_required_recovery(tmp_path, monkeypatch):
     db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, unit_minutes=60, units=1)
-    StudyTargetRepository(db).create(StudyTarget(
+    second = StudyTargetRepository(db).create(StudyTarget(
         id=0, participant_id=PID, kind=StudyTargetKind.MATERIAL, title="別の教材",
         unit_type=UnitType.PAGE, next_position=1, estimated_minutes_per_unit=60,
         ranges=[StudyTargetRange(0, 1, 1)],
@@ -1151,12 +1286,14 @@ def test_target_coverage_witness_accounts_for_minimum_recovery(tmp_path, monkeyp
     )
     def decide(p):
         # Two 60-minute units cannot both fit here with a recovery gap.
-        assert p["minimum_distinct_targets"] == 1
+        assert set(p["required_target_ids"]) == {material, second}
         c = next(c for c in p["candidates"] if c["target_id"] == material)
         return {"allocations": [row(p, c, 0)]}
     calls = mock_sdk(monkeypatch, decide)
-    assert generate(db).succeeded
-    assert len(calls) == 1
+    with pytest.raises(AITargetCoverageError):
+        generate(db)
+    assert len(calls) == 2
+    assert not PlanRepository(db).list_by_participant(PID)
 
 
 def test_missing_break_field_is_retried_instead_of_silently_assuming_zero(tmp_path, monkeypatch):
@@ -1211,6 +1348,11 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
             PID, [AvailableTime(i, 13 * 60, 18 * 60) for i in range(7)]
         )
 
+    def sparse(payload):
+        c = next(c for c in payload["candidates"] if c["target_id"] == material)
+        practice = next(c for c in payload["candidates"] if c["target_id"] == theme)
+        return {"allocations": [row(payload, c, 0), row(payload, practice, 1, 10)]}
+
     def decide(payload):
         expected = {
             day: 90 if mode == PlanningTimeMode.DAILY_TARGET
@@ -1221,8 +1363,7 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
         assert payload["minimum_study_minutes_by_day"] == expected
         assert payload["minimum_total_study_minutes"] == sum(expected.values())
         if not payload["correction"]:
-            c = next(c for c in payload["candidates"] if c["target_id"] == material)
-            return {"allocations": [row(payload, c, 0)]}
+            return sparse(payload)
         assert "Study volume is too low" in payload["correction"]
         return {"allocations": mock_workload_allocations(payload)}
 
@@ -1239,7 +1380,7 @@ def test_study_volume_retries_short_plan_and_fills_attainable_days(tmp_path, mon
 
     # Even when the provider repeats the sparse response, retain the last
     # valid plan instead of silently replacing it.
-    calls = mock_sdk(monkeypatch, lambda p: {"allocations": [row(p, p["candidates"][0], 0)]})
+    calls = mock_sdk(monkeypatch, sparse)
     with pytest.raises(AIStudyWorkloadError):
         generate(db)
     assert len(calls) == 2
@@ -1316,10 +1457,12 @@ def test_required_deadline_overload_does_not_allow_skipping_later_study_days(tmp
             row(payload, required, 0, amount=4),
             row(payload, required, 0, amount=2, break_before=10),
         ]
+        practice = next(c for c in payload["candidates"] if c["target_id"] == theme)
         if payload["correction"]:
             assert "Study volume is too low" in payload["correction"]
-            practice = next(c for c in payload["candidates"] if c["target_id"] == theme)
             allocations.extend(row(payload, practice, i, amount=60) for i in range(1, 7))
+        else:
+            allocations.append(row(payload, practice, 1, amount=1))
         return {"allocations": allocations}
 
     calls = mock_sdk(monkeypatch, decide)

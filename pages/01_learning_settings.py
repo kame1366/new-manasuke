@@ -1128,7 +1128,7 @@ with tab_time:
                     key=f"planning-daily-target-{participant_id}",
                 )
             )
-            st.write("指定した学習時間を目安に教材量を配分します。休憩は学習時間に含めず、締切に必要な場合は目安超過を表示します。")
+            st.write("指定した学習時間を目安に教材量を配分します。休憩は学習時間に含めず、締切や全タスクの学習機会を確保するために必要な場合は目安超過を表示します。")
         elif selected_time_mode == PlanningTimeMode.UNSPECIFIED:
             st.write("時刻や個別の時間設定を使わず、平日120分・土日240分を柔軟な目安として学習量を配分します。")
 

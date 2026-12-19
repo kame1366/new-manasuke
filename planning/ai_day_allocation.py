@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
@@ -166,6 +166,11 @@ def daily_candidates(
             # An open-ended preparation/practice theme is recurring study, not
             # a finite 30-minute remainder for the whole week.
             work = [(None, max(30, recurring_budget), 1.0, None, False)]
+        elif target.kind == StudyTargetKind.THEME and not work and not any(
+            goal.study_target_id == target.id and goal.target_minutes is not None for goal in goals
+        ):
+            overdue = target.deadline_date is not None and target.deadline_date < start
+            work = [(None, 30, 1.0, target.deadline_date, overdue)]
         for first, amount, minutes_per_unit, deadline, overdue in work:
             latest = max(start, min(deadline, end)) if deadline else None
             candidates.append(
@@ -252,119 +257,24 @@ def detailed_candidates(
     return candidates
 
 
-def detailed_coverage_minimum(
-    candidates, remaining_slots, already_scheduled, mandatory_placements=(), fixed_items=(),
-    study_targets=None,
-):
-    """Prove a lower bound on distinct targets that fit alongside mandatory work."""
-    required = {c.target_id for c in candidates if c.required} | set(already_scheduled)
-    first_optional = {}
+def _first_optional_by_target(
+    candidates: Sequence[Candidate], already_scheduled: Iterable[int] = (),
+) -> dict[int, Candidate]:
+    covered = {c.target_id for c in candidates if c.required} | set(already_scheduled)
+    first = {}
     for candidate in candidates:
-        if candidate.target_id not in required:
-            first_optional.setdefault(candidate.target_id, candidate)
+        if candidate.target_id not in covered:
+            first.setdefault(candidate.target_id, candidate)
+    return first
 
-    # Place the smallest real work unit for each uncovered target. A successful
-    # placement is a witness, so a fragmented or full calendar never forces
-    # additional work that cannot fit.
-    choices = []
-    for candidate in first_optional.values():
-        chunk = candidate.chunk
-        assert chunk is not None
-        amount = 1 if candidate.range_start is not None else min(10, candidate.amount)
-        estimated = amount * candidate.minutes_per_unit
-        changes = {
-            "estimated_minutes": estimated,
-            "scheduled_duration_minutes": scheduled_duration_minutes(estimated),
-        }
-        if candidate.range_start is not None:
-            changes["range_end"] = candidate.range_start + amount - 1
-        else:
-            changes["theme_minute_end"] = chunk.theme_minute_start + amount
-        choices.append(replace(chunk, **changes))
-    slots = list(remaining_slots)
-    count = len(required - set(already_scheduled))
-    engine = PlacementEngine()
-    timeline = fixed_study_intervals(fixed_items) + [
-        placement_interval(placement) for placement in mandatory_placements
+
+def _daily_coverage_work(candidates: Sequence[Candidate], days: Sequence[date]) -> list[Candidate]:
+    # One real unit of work is enough to establish weekly coverage. Keep the
+    # remaining work optional, so a tiny time target cannot exclude a task.
+    return [
+        replace(c, amount=1, required=True, deadline=c.deadline or days[-1])
+        for c in _first_optional_by_target(candidates).values()
     ]
-    if not valid_study_timeline(timeline):
-        # The mandatory-only witness used by the legacy scheduler did not
-        # reserve recovery. Do not claim additional target coverage from it.
-        return count
-    budgets = dict(study_targets) if study_targets is not None else None
-    if budgets is not None:
-        for placement in mandatory_placements:
-            day = to_jst(placement.start_at).date()
-            budgets[day] -= placement.chunk.scheduled_duration_minutes
-    # Larger indivisible units get first access to the longer free slots.
-    for chunk in sorted(choices, key=lambda c: (-c.scheduled_duration_minutes, c.study_target_id)):
-        for slot in sorted(slots, key=lambda slot: slot.start_at):
-            day = to_jst(slot.start_at).date()
-            if budgets is not None and (
-                budgets[day] <= 0 or
-                (chunk.scheduled_duration_minutes > budgets[day] and chunk.range_start is None)
-            ):
-                continue
-            outcome = engine.place_chunk(chunk=chunk, free_slots=(slot,), prefer_new_study_day=False)
-            if outcome.placement is None:
-                continue
-            interval = placement_interval(outcome.placement)
-            if not valid_study_timeline([*timeline, interval]):
-                # Try the smallest representable gap as a feasibility witness.
-                # The actual generated plan still uses the AI's break duration.
-                outcome = engine.place_chunk(
-                    chunk=chunk, free_slots=(slot,),
-                    additional_not_before=interval.start_at + timedelta(minutes=MIN_BREAK_MINUTES),
-                    prefer_new_study_day=False,
-                )
-                if outcome.placement is None:
-                    continue
-                interval = placement_interval(outcome.placement)
-                if not valid_study_timeline([*timeline, interval]):
-                    continue
-            count += 1
-            if budgets is not None:
-                budgets[day] -= chunk.scheduled_duration_minutes
-            timeline.append(interval)
-            slots.remove(slot)
-            slots.extend(outcome.remaining_slots)
-            break
-    return count
-
-
-def daily_coverage_minimum(candidates, days, daily_target):
-    """Reserve optional work only when required work can fit the soft target."""
-    required = {c.target_id for c in candidates if c.required}
-    if daily_target is None:
-        return len({c.target_id for c in candidates})
-    remaining = dict(daily_target) if isinstance(daily_target, dict) else {day: daily_target for day in days}
-    for candidate in sorted((c for c in candidates if c.required), key=lambda c: c.deadline):
-        quantity = candidate.amount
-        for day in days:
-            if day > candidate.deadline or not quantity:
-                break
-            fit = min(quantity, math.floor(remaining[day] / candidate.minutes_per_unit + 1e-9))
-            if math.ceil(fit * candidate.minutes_per_unit) > remaining[day]:
-                fit -= 1
-            remaining[day] -= math.ceil(fit * candidate.minutes_per_unit)
-            quantity -= fit
-        if quantity:
-            # Deadline overload is handled separately by the daily validator.
-            return len(required)
-    first_optional = {}
-    for candidate in candidates:
-        if candidate.target_id not in required:
-            first_optional.setdefault(candidate.target_id, candidate)
-    count = len(required)
-    for candidate in sorted(first_optional.values(), key=lambda c: -c.minutes_per_unit):
-        amount = 1 if candidate.range_start is not None else min(10, candidate.amount)
-        minutes = math.ceil(amount * candidate.minutes_per_unit)
-        for day in days:
-            if (candidate.deadline is None or day <= candidate.deadline) and remaining[day] >= minutes:
-                remaining[day] -= minutes
-                count += 1
-                break
-    return count
 
 
 def _fit_quantity(candidate: Candidate, amount: int, minutes: int, *, detailed: bool) -> int:
@@ -442,6 +352,14 @@ def daily_workload_witness(
                 break
             if not progress:
                 break
+    # A study-volume floor must be compatible with weekly target coverage.
+    # This greedy witness may miss a target even when a different allocation
+    # fits, so leave the reference as guidance if coverage wasn't established.
+    if any(
+        not used_by_target[c.target_id] and c.target_id not in (earliest_by_target or {})
+        for c in candidates
+    ):
+        return WorkloadRequirement(study_targets, {}, 0)
     return WorkloadRequirement.from_witness(study_targets, loads, recurring=recurring)
 
 
@@ -545,17 +463,29 @@ def detailed_workload_witness(
                     break
             if not progress:
                 break
+    if any(not used_by_target[c.target_id] for c in candidates):
+        return WorkloadRequirement(study_targets, {}, 0)
     return WorkloadRequirement.from_witness(
         study_targets, loads, recurring=any(c.recurring for c in candidates),
         recovery_slack=recovery_slack,
     )
 
 
-def validate_detailed_workload(placements, workload: WorkloadRequirement) -> None:
+def validate_detailed_workload(
+    placements, workload: WorkloadRequirement, *, candidates=(), already_scheduled=(),
+) -> None:
     loads = defaultdict(int)
     for placement in placements:
         loads[to_jst(placement.start_at).date()] += placement.chunk.scheduled_duration_minutes
     workload.validate(loads)
+    coverage = _first_optional_by_target(candidates, already_scheduled)
+    coverage_minutes = defaultdict(int)
+    for placement in placements:
+        candidate = coverage.pop(placement.chunk.study_target_id, None)
+        if candidate is not None:
+            minimum = scheduled_duration_minutes(candidate.minutes_per_unit)
+            if placement.chunk.scheduled_duration_minutes == minimum and not placement.review_minutes:
+                coverage_minutes[to_jst(placement.start_at).date()] += minimum
     # A registered indivisible material unit may cross the reference, but
     # avoid filling further discretionary time once the reference is met.
     for day, goal in workload.targets.items():
@@ -564,6 +494,13 @@ def validate_detailed_workload(placements, workload: WorkloadRequirement) -> Non
         entries = [p for p in placements if to_jst(p.start_at).date() == day]
         optional = [p for p in entries if not p.chunk.mandatory]
         if not optional and not any(p.review_minutes for p in entries):
+            continue
+        # A time reference may flex for the first real unit of each target.
+        # Calendar windows and recovery are still checked by placement.
+        if (
+            not any(p.review_minutes for p in entries)
+            and sum(p.chunk.scheduled_duration_minutes for p in optional) == coverage_minutes[day]
+        ):
             continue
         if any(
             p.chunk.range_start is not None and p.chunk.range_start == p.chunk.range_end
@@ -579,10 +516,14 @@ def validate_detailed_workload(placements, workload: WorkloadRequirement) -> Non
         )
 
 
-def validate_target_coverage(output, minimum, already_scheduled=()):
-    included = {row.study_target_id for row in output.allocations} - set(already_scheduled)
-    if len(included) < minimum:
-        raise AITargetCoverageError(len(included), minimum)
+def validate_target_coverage(
+    output: DayPlanningOutput, required_target_ids: Iterable[int],
+    already_scheduled: Iterable[int] = (),
+) -> None:
+    included = {row.study_target_id for row in output.allocations} | set(already_scheduled)
+    missing = set(required_target_ids) - included
+    if missing:
+        raise AITargetCoverageError(missing)
 
 
 def build_payload(
@@ -596,7 +537,7 @@ def build_payload(
     daily_target,
     slots=(),
     completed=None,
-    minimum_distinct_targets=0,
+    required_target_ids,
     already_scheduled_target_ids=(),
     fixed_items=(),
     workload: WorkloadRequirement | None = None,
@@ -617,7 +558,7 @@ def build_payload(
         "fixed_study_sessions": [
             [item.start_at.isoformat(), item.end_at.isoformat()] for item in fixed_items
         ],
-        "minimum_distinct_targets": minimum_distinct_targets,
+        "required_target_ids": sorted(set(required_target_ids) - set(already_scheduled_target_ids)),
         "already_scheduled_target_ids": sorted(already_scheduled_target_ids),
         "days": [day.isoformat() for day in days],
         "daily_target_minutes": daily_target,
@@ -796,6 +737,9 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
     optional = defaultdict(int)
     required_loads = defaultdict(int)
     last_required_day = {}
+    coverage = _daily_coverage_work(candidates, days)
+    coverage_candidate_ids = {c.id for c in coverage}
+    coverage_loads = defaultdict(int)
     previous_day = None
     continuous_minutes = 0
     for row, candidate, offset, reason in validate_rows(output, candidates, days):
@@ -845,7 +789,11 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
         )
         loads[row.day] += minutes
         sequences[row.day] += 1
-        optional[row.day] += minutes if not candidate.required else row.review_minutes
+        coverage_minutes = 0
+        if offset == 0 and candidate.id in coverage_candidate_ids:
+            coverage_minutes = math.ceil(candidate.minutes_per_unit)
+            coverage_loads[row.day] += coverage_minutes
+        optional[row.day] += (minutes - coverage_minutes) if not candidate.required else row.review_minutes
         if candidate.required:
             required_loads[row.day] += minutes - row.review_minutes
             last_required_day[candidate.target_id] = row.day
@@ -867,24 +815,24 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
     if caps is not None:
         overloaded = [day for day in days if loads[day] > caps[day]]
         if any(optional[day] for day in overloaded):
-            raise AIOutputInvalidError("optional work or review exceeds daily study target")
+            raise AIOutputInvalidError("optional work beyond minimum target coverage or review exceeds daily study target")
+        obligations = [*(c for c in candidates if c.required), *coverage]
         required_excess = max(
             [0] + [
-                math.ceil(sum(c.amount * c.minutes_per_unit for c in candidates
-                              if c.required and c.deadline <= day))
+                sum(math.ceil(c.amount * c.minutes_per_unit) for c in obligations if c.deadline <= day)
                 - sum(caps[d] for d in days if d <= day)
                 for day in days
             ]
         )
         indivisible_excess = sum(
             c.amount * max(0, math.ceil(c.minutes_per_unit) - max(caps[d] for d in days if d <= c.deadline))
-            for c in candidates if c.required and c.range_start is not None
+            for c in obligations if c.range_start is not None
         )
         excess = sum(loads[day] - caps[day] for day in overloaded)
-        if daily_target is not None and excess > max(required_excess, indivisible_excess) and not _proven_minimal_overload(
-            candidates, days, caps, excess
+        if (daily_target is not None or any(coverage_loads[day] for day in overloaded)) and excess > max(required_excess, indivisible_excess) and not _proven_minimal_overload(
+            obligations, days, caps, excess
         ):
-            raise AIOutputInvalidError("daily target overload is not necessary for deadlines")
+            raise AIOutputInvalidError("daily target overload is not necessary for deadlines or minimum weekly target coverage")
         if workload is not None and workload.minimum_total == 0 and required_loads:
             # The normal budget could not contain the mandatory work. Check
             # what can still fit once the AI has assigned that deadline work.
@@ -893,11 +841,11 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
                 [c for c in candidates if not c.required], residual,
                 earliest_by_target=last_required_day,
             )
-            remaining.validate(optional)
+            remaining.validate({day: optional[day] + coverage_loads[day] for day in days})
         tasks = [
             replace(
                 task,
-                reason=f"{task.reason} この日は締切に必要な作業のため、日次目安{caps[task.study_date]}分に対して{loads[task.study_date]}分を予定した。",
+                reason=f"{task.reason} この日は締切に必要な作業や全タスクの学習機会を確保するため、日次目安{caps[task.study_date]}分に対して{loads[task.study_date]}分を予定した。",
             ) if task.study_date in overloaded else task
             for task in tasks
         ]

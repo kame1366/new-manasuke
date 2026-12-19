@@ -68,12 +68,10 @@ from planning.ai_day_allocation import (
     allocate_daily,
     build_payload,
     daily_candidates,
-    daily_coverage_minimum,
     daily_deadline_loads,
     daily_indivisible_excess,
     daily_workload_witness,
     detailed_candidates,
-    detailed_coverage_minimum,
     detailed_workload_witness,
     place_detailed,
     validate_detailed_workload,
@@ -524,7 +522,7 @@ class PlanGenerationPipelineService:
 
     def _generate_day_output(
         self, *, participant_id, attempt_id, prepared, candidates, validator, now,
-        minimum_distinct_targets=0, already_scheduled_target_ids=(), workload=None,
+        required_target_ids, already_scheduled_target_ids=(), workload=None,
     ):
         mode = prepared.source.time_mode
         days = tuple(
@@ -542,7 +540,7 @@ class PlanGenerationPipelineService:
             else None,
             slots=prepared.free_slots,
             completed=prepared.source.theme_completed_minutes_by_target,
-            minimum_distinct_targets=minimum_distinct_targets,
+            required_target_ids=required_target_ids,
             already_scheduled_target_ids=already_scheduled_target_ids,
             fixed_items=prepared.fixed_plan_items,
             workload=workload,
@@ -573,12 +571,13 @@ class PlanGenerationPipelineService:
                     "Planning context changed before resuming allocation"
                 )
             output = DayPlanningOutput.model_validate(checkpoint["output"])
-            validate_target_coverage(output, minimum_distinct_targets, already_scheduled_target_ids)
+            validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
             return validator(output, days)
 
         if not candidates or (
             mode == PlanningTimeMode.DETAILED and not prepared.free_slots
         ):
+            validate_target_coverage(DayPlanningOutput(allocations=[]), required_target_ids, already_scheduled_target_ids)
             with transaction(self._db_path, immediate=True) as connection:
                 current = (
                     PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
@@ -663,8 +662,8 @@ class PlanGenerationPipelineService:
                         connection, participant_id=participant_id, attempt=current
                     )
                     assert_plan_snapshot(connection, participant_id, prepared.snapshot)
+                validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
                 result = validator(output, days)
-                validate_target_coverage(output, minimum_distinct_targets, already_scheduled_target_ids)
                 self._checkpoint_repository.record_planning_ai_success(
                     participant_id=participant_id,
                     attempt_id=attempt_id,
@@ -1658,8 +1657,6 @@ class PlanGenerationPipelineService:
             prepared=prepared,
             strict_goal_ids=strict_goal_ids,
         )
-        remaining_slots = mandatory_schedule.remaining_slots
-
         # ------------------------------------------
         # AI②前 Soft allocation context
         # ------------------------------------------
@@ -1697,7 +1694,7 @@ class PlanGenerationPipelineService:
                     all_mandatory_chunks
                 ),
                 remaining_free_slots=(
-                    remaining_slots
+                    prepared.free_slots
                 ),
                 theme_completed_minutes_by_target=(
                     prepared
@@ -1738,6 +1735,43 @@ class PlanGenerationPipelineService:
         optional_chunks = self._apply_reserved_precedence(
             chunks=optional_chunks, carried_items=prepared.carried_items, study_targets=prepared.source.study_targets
         )
+        # Determine coverage from remaining registered work, before calendar
+        # capacity can filter out any target. Completed work stays excluded.
+        start = to_jst(prepared.effective_from).date()
+        end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
+        remaining_work = daily_candidates(
+            prepared.work_segments, prepared.source.study_targets,
+            prepared.source.goals, start, end, effective_from=prepared.effective_from,
+        )
+        required_target_ids = {c.target_id for c in remaining_work}
+        fixed_target_ids = {item.study_target_id for item in prepared.carried_items}
+        offered_target_ids = {c.study_target_id for c in (*mandatory_chunks, *optional_chunks)}
+        # Optional theme budgets are rounded down to the scheduler grid. A
+        # positive remainder below 10 minutes still needs a real session.
+        for candidate in remaining_work:
+            if candidate.target_id in offered_target_ids | fixed_target_ids or candidate.range_start is not None:
+                continue
+            remaining_minutes = sum(c.amount for c in remaining_work if c.target_id == candidate.target_id)
+            if remaining_minutes >= 10:
+                continue
+            offset = prepared.source.theme_completed_minutes_by_target.get(candidate.target_id, 0)
+            optional_chunks.append(WorkChunk(
+                chunk_id=f"{candidate.target_id}:COVERAGE", study_target_id=candidate.target_id,
+                kind=StudyTargetKind.THEME, estimated_minutes=float(remaining_minutes),
+                scheduled_duration_minutes=scheduled_duration_minutes(remaining_minutes),
+                sequence_no=0, mandatory=False, required_by_goal_ids=(),
+                not_before=prepared.effective_from, theme_minute_start=offset,
+                theme_minute_end=offset + remaining_minutes,
+            ))
+            offered_target_ids.add(candidate.target_id)
+        missing_ids = required_target_ids - offered_target_ids - fixed_target_ids
+        if missing_ids:
+            titles = "、".join(t.title for t in prepared.source.study_targets if t.id in missing_ids)
+            raise SchedulingFailedError(
+                f"「{titles}」の学習時間を確保できません。"
+                "全学習タスクを1週間に1回以上配置できるよう、学習できる時間や教材1単位の所要時間を見直してください。"
+            )
+
         candidates = detailed_candidates(
             tuple(mandatory_chunks) + tuple(optional_chunks),
             prepared.source.study_targets,
@@ -1774,15 +1808,14 @@ class PlanGenerationPipelineService:
                     "Final plan validation failed: "
                     + ", ".join(sorted({issue.code for issue in result.issues}))
                 )
-            validate_detailed_workload(placements, workload)
+            validate_detailed_workload(placements, workload, candidates=candidates, already_scheduled=fixed_target_ids)
             return placements
 
-        fixed_target_ids = {item.study_target_id for item in prepared.carried_items}
         # The existing mandatory scheduler may pack adjacent slots. If so,
         # try a conservative recovery-aware witness before establishing the
-        # optional target coverage floor. AI retains the original free slots.
+        # study-volume floor. AI retains the original free slots.
         fixed_intervals = fixed_study_intervals(prepared.fixed_plan_items)
-        coverage_schedule = mandatory_schedule
+        workload_schedule = mandatory_schedule
         if not valid_study_timeline([
             *fixed_intervals, *(placement_interval(p) for p in mandatory_schedule.placements)
         ]):
@@ -1792,18 +1825,11 @@ class PlanGenerationPipelineService:
                 study_targets=prepared.source.study_targets,
             )
             if alternative.success:
-                coverage_schedule = alternative
+                workload_schedule = alternative
         requested = self._study_targets_by_day(prepared)
-        minimum_distinct_targets = detailed_coverage_minimum(
-            candidates, coverage_schedule.remaining_slots, fixed_target_ids,
-            mandatory_placements=coverage_schedule.placements,
-            fixed_items=prepared.fixed_plan_items,
-            study_targets=requested,
-        )
-
         workload = detailed_workload_witness(
-            candidates, requested, coverage_schedule.remaining_slots,
-            mandatory_placements=coverage_schedule.placements,
+            candidates, requested, workload_schedule.remaining_slots,
+            mandatory_placements=workload_schedule.placements,
             fixed_items=prepared.fixed_plan_items,
         )
 
@@ -1814,7 +1840,7 @@ class PlanGenerationPipelineService:
             candidates=candidates,
             now=now,
             validator=validate_placement,
-            minimum_distinct_targets=minimum_distinct_targets,
+            required_target_ids=required_target_ids,
             already_scheduled_target_ids=fixed_target_ids,
             workload=workload,
         )
@@ -2015,7 +2041,6 @@ class PlanGenerationPipelineService:
                         f"残りの学習時間の目安は合計{capacity}分なので、"
                         f"合計で少なくとも{required-capacity}分、目安を超えます。"
                     )
-            candidates = [c for c in candidates if c.required or math.ceil(c.minutes_per_unit) <= daily_target]
         return candidates, daily_target, tuple(messages)
 
     def _generate_daily_plan(
@@ -2058,18 +2083,16 @@ class PlanGenerationPipelineService:
                     now=now,
                 )
 
-        start = to_jst(prepared.effective_from).date()
-        days = tuple(start + timedelta(days=i) for i in range(7))
         requested = self._study_targets_by_day(prepared)
         workload = daily_workload_witness(candidates, requested)
-        minimum_distinct_targets = daily_coverage_minimum(candidates, days, requested)
+        required_target_ids = {c.target_id for c in candidates}
         tasks = self._generate_day_output(
             participant_id=participant_id,
             attempt_id=attempt.id,
             prepared=prepared,
             candidates=candidates,
             now=now,
-            minimum_distinct_targets=minimum_distinct_targets,
+            required_target_ids=required_target_ids,
             workload=workload,
             validator=lambda output, days: allocate_daily(
                 output,
