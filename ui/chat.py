@@ -23,6 +23,7 @@ from domain.time_rules import now_jst, to_jst
 from planning.study_result_errors import (
     StudyResultAlreadyExistsError,
     StudyResultCorrectionLockedError,
+    StudyResultCorrectionOrderError,
 )
 from repositories.goal_repository import GoalRepository
 from repositories.plan_repository import PlanRepository
@@ -89,7 +90,10 @@ from ui.chat_scope import (
 )
 from ui.formatters import (
     format_plan_item_work,
+    format_plan_items_work,
+    format_time,
     format_unit_type,
+    group_adjacent_plan_items,
     scheduled_remainder_sources,
 )
 from ui.navigation import PAGE_TARGETS, SETTINGS_PAGE, SETTINGS_TABS, open_settings
@@ -144,6 +148,7 @@ class PendingReport:
     preferred_id: int | None = None
     end_position: int | None = None
     text: str = ""
+    group: tuple[PlanItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,7 +176,9 @@ def _key(participant_id: str, suffix: str) -> str:
 
 
 def select_chat_task(participant_id: str, item_id: int) -> None:
+    st.session_state.pop(_key(participant_id, "selected_group"), None)
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
     st.session_state.pop(_key(participant_id, "advice_context"), None)
     st.session_state.pop(_key(participant_id, "guide_choices"), None)
     st.session_state.pop(_key(participant_id, "guide_topic"), None)
@@ -180,6 +187,19 @@ def select_chat_task(participant_id: str, item_id: int) -> None:
         "マナに「/完了」で記録、「この予定を別の日に移して」で変更。",
         kind="info",
         long=True,
+    )
+
+
+def select_chat_group(participant_id: str, group: tuple[PlanItem, ...]) -> None:
+    st.session_state.pop(_key(participant_id, "selected_item_id"), None)
+    st.session_state[_key(participant_id, "selected_group")] = group
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+    for suffix in ("advice_context", "guide_choices", "guide_topic"):
+        st.session_state.pop(_key(participant_id, suffix), None)
+    show_toast(
+        f"**{len(group)}件の予定を選びました。** "
+        "マナに「/完了」「/途中まで」「/未着手」を送り、まとめて記録できます。",
+        kind="info", long=True,
     )
 
 
@@ -247,11 +267,28 @@ def _task_label(item: PlanItem, targets: dict[int, StudyTarget]) -> str:
     if target is None:
         return f"予定 {item.id}"
     if item.study_date is not None:
-        date_label = item.study_date.strftime("%m/%d")
+        date_label = f"{item.study_date:%m/%d}（{item.sequence_in_day + 1}番目）"
     else:
         assert item.start_at is not None
-        date_label = to_jst(item.start_at).strftime("%m/%d %H:%M")
+        date_label = f"{to_jst(item.start_at):%m/%d} {format_time(item.start_at)}〜{format_time(item.end_at)}"
     return f"{date_label}｜{format_plan_item_work(item=item, target=target)}"
+
+
+def _group_label(group: tuple[PlanItem, ...], target: StudyTarget) -> str:
+    first, last = group[0], group[-1]
+    if first.study_date is not None:
+        period = f"{first.study_date:%m/%d}（{first.sequence_in_day + 1}〜{last.sequence_in_day + 1}番目）"
+    else:
+        period = f"{study_date(first):%m/%d} {format_time(first.start_at)}〜{format_time(last.end_at)}"
+    return f"{period}｜{format_plan_items_work(items=group, target=target)}（{len(group)}件）"
+
+
+def _recording_groups(items: list[PlanItem]) -> list[tuple[PlanItem, ...]]:
+    moved = scheduled_remainder_sources(items)
+    return [
+        group for group in group_adjacent_plan_items([item for item in items if item.id not in moved])
+        if len(group) > 1
+    ]
 
 
 def _handle_schedule(
@@ -292,6 +329,12 @@ def _handle_schedule(
                 r"(?:予定(?:を)?|日程(?:を)?)?(?:ずら|替|変|移|回|リスケ|延期|短く|長く)[^。]*",
                 request.source.strip(" 、,"),
             ):
+                if st.session_state.get(_key(participant_id, "selected_group")) is not None:
+                    _append_message(
+                        participant_id, "assistant",
+                        "まとめて選んだ予定は記録に使えるよ。予定を変更するときは、学習計画で変更する個別の予定を選んでね。",
+                    )
+                    return True
                 reference_id = (
                     st.session_state.get(_key(participant_id, "selected_item_id"))
                     or companion.adjustment_item_id()
@@ -974,6 +1017,25 @@ def _handle_text(
     )
     position = int(position_match.group(1)) if position_match else None
 
+    selected_group = st.session_state.get(_key(participant_id, "selected_group"))
+    if selected_group is not None and is_command and not arguments:
+        if selected_group not in _recording_groups(items):
+            _append_message(participant_id, "assistant", "選んだ予定の内容が変わったよ。学習計画から選び直してね。")
+            return
+        result_repository = StudyResultRepository(db_path)
+        existing_results = result_repository.list_plan_results(
+            participant_id=participant_id, plan_id=selected_group[0].plan_id,
+        )
+        pending_ids = tuple(item.id for item in selected_group if item.id not in existing_results)
+        if not pending_ids:
+            _reply_already_recorded(participant_id)
+            return
+        st.session_state[pending_key] = PendingReport(
+            status=action, candidate_ids=pending_ids, text=message, group=selected_group,
+        )
+        _append_message(participant_id, "assistant", "まとめて記録する内容を確認して、保存してね。")
+        return
+
     if len(candidates) != 1:
         preferred_id = (
             st.session_state.pop(_key(participant_id, "selected_item_id"), None)
@@ -1109,6 +1171,86 @@ def _result_fields(
     return position, minutes, True
 
 
+def _render_group_record(
+    *,
+    db_path: Path,
+    participant_id: str,
+    group: tuple[PlanItem, ...],
+    unrecorded: tuple[PlanItem, ...],
+    target: StudyTarget,
+    pending: PendingReport,
+    key: str,
+) -> None:
+    st.markdown(f"**{_group_label(group, target)}**")
+    status = pending.status
+    st.caption(f"「{_STATUS_LABELS[status]}」で未記録の{len(unrecorded)}件に記録します。すでにある記録はそのままです。")
+    last_item_id = position = minutes = None
+    last_completed = False
+    valid = True
+    if status == StudyResultStatus.PARTIAL:
+        last_item_id = st.selectbox(
+            "最後に取り組んだ予定",
+            [item.id for item in unrecorded],
+            format_func=lambda item_id: _task_label(next(item for item in unrecorded if item.id == item_id), {target.id: target}),
+            key=f"{key}_last",
+        )
+        last = next(item for item in unrecorded if item.id == last_item_id)
+        if target.kind == StudyTargetKind.MATERIAL:
+            maximum = last.range_end - int(last == unrecorded[-1])
+            if maximum < last.range_start:
+                st.warning("この枠の途中までを記録できません。最後に完了した枠を選んでください。")
+                valid = False
+            else:
+                position = st.number_input(
+                    "最後に完了した位置", min_value=last.range_start, max_value=maximum,
+                    value=last.range_start, step=1, key=f"{key}_{last.id}_position",
+                )
+        elif last != unrecorded[-1]:
+            last_completed = st.checkbox("最後に取り組んだ予定も完了した", key=f"{key}_{last.id}_completed")
+        st.caption("それより前の未記録の予定を完了、後の予定を未着手として記録します。")
+
+    if target.kind == StudyTargetKind.THEME and status != StudyResultStatus.NOT_DONE:
+        required = _requires_minutes(db_path, participant_id, target)
+        if required or st.checkbox("実際に取り組んだ合計時間も記録する", key=f"{key}_include_minutes"):
+            minutes = st.number_input("実際に取り組んだ合計時間（分）", min_value=0, value=0, step=5, key=f"{key}_minutes")
+            st.caption("合計時間は取り組んだ予定の予定時間に応じて配分します。")
+
+    if not st.button("まとめて記録を保存", type="primary", disabled=not valid, key=f"{key}_save"):
+        return
+    try:
+        results = StudyResultService(db_path=db_path).record_group(
+            participant_id=participant_id, group=group,
+            unrecorded_ids=tuple(item.id for item in unrecorded), status=status,
+            last_item_id=last_item_id, actual_end_position=position,
+            last_item_completed=last_completed, actual_minutes=minutes, now=now_jst(),
+        )
+    except StudyResultAlreadyExistsError:
+        _reply_already_recorded(participant_id)
+        st.rerun()
+    except Exception:
+        logger.exception("Grouped study result could not be saved")
+        _append_message(participant_id, "assistant", "まとめて記録できなかったよ。予定の範囲や記録の順番を確認してね。")
+        st.rerun()
+
+    counts = Counter(result.status for result in results)
+    summary = "、".join(f"{_STATUS_LABELS[status]} {count}件" for status, count in counts.items())
+    _append_message(
+        participant_id, "assistant", f"{target.title}の{len(results)}件をまとめて記録したよ。{summary}。",
+        completion_stamp=all(result.status == StudyResultStatus.COMPLETED for result in results),
+    )
+    st.session_state.pop(_key(participant_id, "pending_report"), None)
+    # Keep the ordinary reflection/remaining-work flow. For unfinished batches
+    # the first unfinished member is the next work to consider rescheduling.
+    result = next((result for result in results if result.status != StudyResultStatus.COMPLETED), results[-1])
+    item = next(item for item in unrecorded if item.id == result.plan_item_id)
+    st.session_state[_key(participant_id, "advice_context")] = AdviceContext(study_date(item), item.id)
+    try:
+        _companion(db_path, participant_id).after_record(item, target, result, now=now_jst(), text=pending.text)
+    except Exception:
+        logger.exception("Grouped results were saved but chat follow-up failed")
+    st.rerun()
+
+
 def _render_pending_form(
     *,
     db_path: Path,
@@ -1118,29 +1260,64 @@ def _render_pending_form(
     pending: PendingReport,
 ) -> None:
     result_repository = StudyResultRepository(db_path)
+    existing_results = (
+        result_repository.list_plan_results(participant_id=participant_id, plan_id=items[0].plan_id)
+        if items else {}
+    )
     candidates = {
         item.id: item
         for item in items
         if not item.is_cancelled
         and item.study_target_id in targets
         and (not pending.candidate_ids or item.id in pending.candidate_ids)
-        and result_repository.get_by_plan_item(
-            participant_id=participant_id, plan_item_id=item.id
-        )
-        is None
+        and item.id not in existing_results
     }
+    if pending.group:
+        if pending.group not in _recording_groups(items) or tuple(
+            item.id for item in pending.group if item.id in candidates
+        ) != pending.candidate_ids:
+            st.warning("選択した予定や記録の状態が変わりました。学習計画から選び直してください。")
+            return
+        target = targets.get(pending.group[0].study_target_id)
+        if target is None or target.archived_at is not None:
+            st.warning("この学習タスクは記録できません。")
+            return
+        unrecorded = tuple(item for item in pending.group if item.id in candidates)
+        _render_group_record(
+            db_path=db_path, participant_id=participant_id, group=pending.group,
+            unrecorded=unrecorded, target=target, pending=pending,
+            key=_key(participant_id, f"record_{pending.status.value}_group_{pending.group[0].id}"),
+        )
+        return
     if not candidates:
         st.info("記録できる学習タスクがありません。")
         return
 
     key = _key(participant_id, f"record_{pending.status.value}")
+    options = {item.id: _task_label(item, targets) for item in candidates.values()}
+    groups = {}
+    for group in _recording_groups(items):
+        target = targets.get(group[0].study_target_id)
+        if target is None or target.archived_at is not None:
+            continue
+        unrecorded = tuple(item for item in group if item.id not in existing_results)
+        if len(unrecorded) >= 2 and all(item.id in candidates for item in unrecorded):
+            group_key = -group[0].id
+            groups[group_key] = (group, unrecorded)
+            options[group_key] = f"まとめて記録｜{_group_label(group, target)}"
     item_id = _select_task(
         f"「{_STATUS_LABELS[pending.status]}」として記録するタスク",
-        {item.id: _task_label(item, targets) for item in candidates.values()},
-        key=f"{key}_task",
-        preferred_id=pending.preferred_id,
+        options, key=f"{key}_task", preferred_id=pending.preferred_id,
     )
     if item_id is None:
+        return
+    if item_id in groups:
+        group, unrecorded = groups[item_id]
+        _render_group_record(
+            db_path=db_path, participant_id=participant_id, group=group, unrecorded=unrecorded,
+            target=targets[group[0].study_target_id], pending=pending,
+            key=f"{key}_group_{group[0].id}",
+        )
         return
     item = candidates[item_id]
     position, minutes, valid = _result_fields(
@@ -1257,6 +1434,9 @@ def _render_correction(
             memo=previous.memo,
             now=now_jst(),
         )
+    except StudyResultCorrectionOrderError:
+        st.error("教材の現在の進捗から順番に訂正してください。")
+        return
     except StudyResultCorrectionLockedError:
         st.error("同じ教材の後の予定に実績があるため、この記録は訂正できません。")
         return
@@ -1707,6 +1887,40 @@ def render_chat(
         </style>
         """
     )
+    # A callback queues one open request before the page reruns. Use the
+    # native sidebar control so subsequent manual closing remains effective.
+    if request := st.session_state.pop(_key(participant_id, "open_sidebar"), None):
+        st.html(
+            f"""<script>
+            (() => {{
+                const request = "{request}";
+                const open = () => {{
+                    const sidebar = document.querySelector('section[data-testid="stSidebar"]');
+                    if (sidebar?.getAttribute('aria-expanded') === 'true') return true;
+                    const button = document.querySelector('button[data-testid="stExpandSidebarButton"]');
+                    if (!sidebar || !button) return false;
+                    button.click();
+                    return true;
+                }};
+                if (open()) return;
+                const observer = new MutationObserver(() => {{
+                    if (open()) observer.disconnect();
+                }});
+                observer.observe(document.body, {{childList: true, subtree: true, attributes: true}});
+                setTimeout(() => observer.disconnect(), 2000);
+            }})();
+            </script>""",
+            unsafe_allow_javascript=True,
+        )
+    else:
+        st.empty()
+    selected_id = st.session_state.get(_key(participant_id, "selected_item_id"))
+    selected = next((item for item in items if item.id == selected_id and not item.is_cancelled), None)
+    if selected_id is not None and selected is None and plan_status and plan_status.next_plan:
+        future_items = PlanRepository(database_path).list_items(
+            participant_id=participant_id, plan_id=plan_status.next_plan.id
+        )
+        selected = next((item for item in future_items if item.id == selected_id and not item.is_cancelled), None)
     with st.sidebar:
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="xsmall"):
             st.markdown("#### マナ")
@@ -1844,6 +2058,15 @@ def render_chat(
                     )
 
         with st.container(key="manasuke-chat-composer", gap="xxsmall"):
+            selected_group = st.session_state.get(_key(participant_id, "selected_group"))
+            if selected_group is not None and selected_group not in _recording_groups(items):
+                st.caption("選択した予定が変更されました。学習計画から選び直してください。")
+            elif selected_group is not None and selected_group[0].study_target_id in targets:
+                st.caption(f"選択中の予定（まとめて）　{_group_label(selected_group, targets[selected_group[0].study_target_id])}")
+            elif selected is not None:
+                st.caption(f"選択中の予定　{_task_label(selected, targets)}")
+            else:
+                st.empty()
             _render_command_menu(participant_id, input_chars)
             st.chat_input(
                 "マナにメッセージを送る",

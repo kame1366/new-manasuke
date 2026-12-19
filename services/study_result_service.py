@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+from db.connection import connect
 from domain.enums import (
     StudyResultStatus,
     StudyTargetKind,
@@ -11,7 +13,12 @@ from domain.errors import (
     DomainValidationError,
 )
 from domain.models import (
+    PlanItem,
     StudyResult,
+)
+from domain.plan_item_grouping import (
+    group_adjacent_plan_items,
+    scheduled_remainder_sources,
 )
 from domain.time_rules import (
     ensure_aware,
@@ -23,6 +30,7 @@ from planning.study_result_errors import (
     MaterialUnrecordedBlockError,
     StudyResultAlreadyExistsError,
     StudyResultCorrectionLockedError,
+    StudyResultCorrectionOrderError,
     StudyResultNotFoundError,
 )
 from planning.study_result_rules import (
@@ -36,12 +44,15 @@ from repositories.goal_repository import (
 from repositories.participant_repository import (
     ParticipantRepository,
 )
+from repositories.plan_generation_snapshot import plan_snapshot
+from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import (
     StudyResultRepository,
 )
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
+from services.plan_version_status_service import PlanVersionStatusService
 
 
 class StudyResultService:
@@ -311,6 +322,158 @@ class StudyResultService:
             "unsupported StudyTarget kind"
         )
 
+    def record_group(
+        self,
+        *,
+        participant_id: str,
+        group: tuple[PlanItem, ...],
+        unrecorded_ids: tuple[int, ...],
+        status: StudyResultStatus,
+        now: datetime,
+        last_item_id: int | None = None,
+        actual_end_position: int | None = None,
+        last_item_completed: bool = False,
+        actual_minutes: int | None = None,
+    ) -> tuple[StudyResult, ...]:
+        """Record an adjacent card, preserving already recorded member results."""
+        ensure_aware(now)
+        if status not in (StudyResultStatus.COMPLETED, StudyResultStatus.PARTIAL, StudyResultStatus.NOT_DONE):
+            raise DomainValidationError("Unsupported grouped result status")
+        connection = connect(self._db_path)
+        try:
+            snapshot = plan_snapshot(connection, participant_id)
+        finally:
+            connection.close()
+        version = self._require_version(participant_id)
+        active = PlanVersionStatusService(self._db_path).get_status(
+            participant_id=participant_id, now=now,
+        ).active_plan
+        if len(group) < 2 or active is None or group[0].plan_id != active.id:
+            raise DomainValidationError("Select a group in the active plan")
+        plan_items = PlanRepository(self._db_path).list_items(
+            participant_id=participant_id, plan_id=active.id,
+        )
+        moved = scheduled_remainder_sources(plan_items)
+        groups = group_adjacent_plan_items([item for item in plan_items if item.id not in moved])
+        if group not in groups or any(item.is_cancelled for item in group):
+            raise DomainValidationError("The selected group has changed")
+        target = self._require_target(participant_id, group[0].study_target_id)
+        if target.archived_at is not None:
+            raise DomainValidationError("Archived tasks cannot receive group results")
+        existing = self._result_repository.list_plan_results(
+            participant_id=participant_id, plan_id=active.id,
+        )
+        items = tuple(item for item in group if item.id not in existing)
+        if not items or tuple(item.id for item in items) != unrecorded_ids:
+            raise StudyResultAlreadyExistsError("The group's recorded state has changed")
+
+        # Partial completion identifies the precise last worked-on member.
+        if status == StudyResultStatus.PARTIAL:
+            if last_item_id not in unrecorded_ids:
+                raise DomainValidationError("Select the last worked-on item")
+            stop_index = unrecorded_ids.index(last_item_id)
+        else:
+            stop_index = len(items) - 1 if status == StudyResultStatus.COMPLETED else -1
+
+        if target.kind == StudyTargetKind.MATERIAL:
+            if actual_minutes is not None:
+                raise DomainValidationError("Material results do not use actual minutes")
+            if status != StudyResultStatus.PARTIAL and actual_end_position is not None:
+                raise DomainValidationError("Only partial groups use an actual end position")
+            last_item_completed = (
+                status == StudyResultStatus.PARTIAL
+                and actual_end_position == items[stop_index].range_end
+            )
+        elif actual_end_position is not None:
+            raise DomainValidationError("Theme results do not use a material position")
+
+        statuses = [
+            StudyResultStatus.COMPLETED if index < stop_index or (
+                index == stop_index and (status == StudyResultStatus.COMPLETED or last_item_completed)
+            ) else StudyResultStatus.PARTIAL if index == stop_index else StudyResultStatus.NOT_DONE
+            for index in range(len(items))
+        ]
+        if status == StudyResultStatus.PARTIAL and all(s == StudyResultStatus.COMPLETED for s in statuses):
+            raise DomainValidationError("Use completed when every member is finished")
+
+        results = []
+        next_position = None
+        decisions = ()
+        if target.kind == StudyTargetKind.MATERIAL:
+            # Validate the entire selected path, including untouched members,
+            # without moving the learner's progress past the first incomplete one.
+            path_cursor = target.next_position
+            next_position = path_cursor
+            for item, member_status in zip(items, statuses):
+                path_target = replace(target, next_position=path_cursor)
+                full = self._material_rules.evaluate(
+                    target=path_target, plan_item=item,
+                    status=StudyResultStatus.COMPLETED, actual_end_position=None,
+                )
+                position = actual_end_position if member_status == StudyResultStatus.PARTIAL else None
+                evaluation = self._material_rules.evaluate(
+                    target=path_target, plan_item=item,
+                    status=member_status, actual_end_position=position,
+                )
+                if member_status != StudyResultStatus.NOT_DONE:
+                    next_position = evaluation.new_next_position
+                path_cursor = full.new_next_position
+                results.append(StudyResult(
+                    0, participant_id, item.id, target.id, member_status,
+                    actual_end_position=evaluation.normalized_actual_end_position,
+                ))
+            candidates = self._result_repository.load_progress_sync_candidates(
+                participant_id=participant_id, study_target_id=target.id,
+                now=now, source_planning_data_version=version,
+            )
+            # The batch members themselves are being recorded, so they cannot
+            # become progress-sync targets, even when their times are in the future.
+            candidates = tuple(replace(
+                candidate, future_plan_items=tuple(
+                    item for item in candidate.future_plan_items if item.id not in unrecorded_ids
+                ),
+            ) for candidate in candidates)
+            decisions = self._sync_planner.build(
+                target=target, new_next_position=next_position, candidates=candidates,
+            )
+        else:
+            required = self._theme_requires_actual_minutes(
+                participant_id=participant_id, study_target_id=target.id,
+            )
+            if actual_minutes is not None and actual_minutes < 0:
+                raise DomainValidationError("Actual minutes must be non-negative")
+            if status == StudyResultStatus.NOT_DONE:
+                if actual_minutes not in (None, 0):
+                    raise DomainValidationError("Untouched work has zero actual minutes")
+                actual_minutes = 0 if required or actual_minutes is not None else None
+            # Allocate a user-supplied total proportionally across worked-on
+            # slots. Cumulative integer division preserves the exact total.
+            weights = [item.planned_minutes if member_status != StudyResultStatus.NOT_DONE else 0
+                       for item, member_status in zip(items, statuses)]
+            total_weight = sum(weights)
+            cumulative = assigned = 0
+            for item, member_status, weight in zip(items, statuses, weights):
+                cumulative += weight
+                minutes = None
+                if actual_minutes is not None:
+                    through = actual_minutes * cumulative // total_weight if total_weight else 0
+                    minutes = through - assigned
+                    assigned = through
+                ThemeStudyResultRules.validate(
+                    target=target, plan_item=item, status=member_status,
+                    actual_end_position=None, actual_minutes=minutes,
+                    requires_actual_minutes=required,
+                )
+                results.append(StudyResult(
+                    0, participant_id, item.id, target.id, member_status, actual_minutes=minutes,
+                ))
+
+        return self._result_repository.insert_group_results_atomic(
+            participant_id=participant_id, results=tuple(results), expected_snapshot=snapshot,
+            expected_planning_data_version=version, now=now,
+            new_next_position=next_position, sync_decisions=decisions,
+        )
+
     # =====================================================
     # Correct
     # =====================================================
@@ -368,29 +531,14 @@ class StudyResultService:
             )
         )
 
-        # Material / Themeとも、
-        # 同StudyTargetの後続Resultがある
-        # 古い記録は修正しない。
-        if (
-            self._result_repository
-            .has_later_result(
-                participant_id=(
-                    participant_id
-                ),
-                study_target_id=(
-                    target.id
-                ),
-                plan_item_id=(
-                    plan_item_id
-                ),
-            )
+        # Group recording can add later untouched material entries without
+        # advancing progress. They must not block correction of the actual
+        # progress frontier, while later completed/partial work still locks it.
+        if self._result_repository.has_later_result(
+            participant_id=participant_id, study_target_id=target.id,
+            plan_item_id=plan_item_id, ignore_not_done=target.kind == StudyTargetKind.MATERIAL,
         ):
-            raise (
-                StudyResultCorrectionLockedError(
-                    "a later StudyResult exists "
-                    "for this StudyTarget"
-                )
-            )
+            raise StudyResultCorrectionLockedError("a later StudyResult exists for this StudyTarget")
 
         if (
             target.kind
@@ -405,6 +553,19 @@ class StudyResultService:
                     "Material StudyResult does "
                     "not use Theme fields"
                 )
+
+            has_later_untouched = self._result_repository.has_later_result(
+                participant_id=participant_id, study_target_id=target.id, plan_item_id=plan_item_id,
+            )
+            if previous.status == StudyResultStatus.NOT_DONE or has_later_untouched:
+                previous_progress = self._material_rules.evaluate(
+                    target=target, plan_item=plan_item, status=previous.status,
+                    actual_end_position=previous.actual_end_position, correction=True,
+                )
+                if target.next_position != previous_progress.new_next_position:
+                    raise StudyResultCorrectionOrderError(
+                        "a material result can only be corrected at the current progress frontier"
+                    )
 
             evaluation = (
                 self._material_rules

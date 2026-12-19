@@ -42,6 +42,10 @@ class DeadlineSelectionInfeasibleError(
     feasibilityを満たしていない場合。
     """
 
+    def __init__(self, message: str = "", *, details: str = "") -> None:
+        super().__init__(message)
+        self.details = details
+
 
 class PlanValidationFailedError(
     RuntimeError

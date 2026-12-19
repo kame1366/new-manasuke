@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -21,8 +22,9 @@ from services.plan_version_status_service import PlanVersionStatusService
 from ui.formatters import (
     format_datetime,
     format_plan_item_work,
+    format_plan_items_work,
     format_time,
-    scheduled_remainder_sources,
+    group_adjacent_plan_items,
 )
 from ui.navigation import PAGE_TARGETS, open_settings
 from ui.readiness import has_available_time, visible_attempt, visible_today_items
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 RESULT_LABELS = {
     StudyResultStatus.COMPLETED: "完了",
     StudyResultStatus.PARTIAL: "途中まで",
-    StudyResultStatus.NOT_DONE: "やらなかった",
+    StudyResultStatus.NOT_DONE: "未着手",
 }
 
 
@@ -79,7 +81,6 @@ def render_dashboard(
     db_path: str | Path,
     now: datetime,
 ) -> None:
-    today = to_jst(now).date()
     targets_repository = StudyTargetRepository(db_path)
     availability_repository = AvailabilityRepository(db_path)
     plans_repository = PlanRepository(db_path)
@@ -208,36 +209,13 @@ def render_dashboard(
 
     active_plan = status.active_plan
     today_items: list[PlanItem] = []
-    upcoming_items: list[PlanItem] = []
     if active_plan is not None:
         try:
             plan_items = plans_repository.list_items(
                 participant_id=participant_id,
                 plan_id=active_plan.id,
             )
-            moved_sources = scheduled_remainder_sources(plan_items)
             today_items = visible_today_items(plan_items, targets, now=now)
-            upcoming_items = sorted(
-                (
-                    item
-                    for item in plan_items
-                    if not item.is_cancelled
-                    and item.id not in moved_sources
-                    and (
-                        item.study_date >= today
-                        if item.study_date is not None
-                        else item.end_at > now
-                    )
-                ),
-                key=lambda item: (
-                    item.study_date
-                    if item.study_date is not None
-                    else item.start_at,
-                    item.sequence_in_day
-                    if item.sequence_in_day is not None
-                    else item.id,
-                ),
-            )
             today_results = {
                 item.id: results_repository.get_by_plan_item(
                     participant_id=participant_id,
@@ -252,59 +230,65 @@ def render_dashboard(
     else:
         today_results = {}
 
-    recorded_count = sum(
-        result is not None for result in today_results.values()
+    counts = Counter(
+        result.status if result is not None else None
+        for result in today_results.values()
     )
-    today_minutes = sum(item.planned_minutes for item in today_items)
+    total = len(today_items)
+    completed = counts[StudyResultStatus.COMPLETED]
+    detailed = active_plan is None or active_plan.time_mode == PlanningTimeMode.DETAILED
+    percentage = round(completed * 100 / total) if total else None
 
     st.subheader("今日の予定")
-    metric_columns = st.columns(3)
-    metric_columns[0].metric("予定", f"{len(today_items)}件")
-    if active_plan is None or active_plan.time_mode == PlanningTimeMode.DETAILED:
-        metric_columns[1].metric("予定時間", f"{today_minutes}分")
-    else:
-        metric_columns[1].metric("今日の課題", f"{len(today_items)}件")
-    metric_columns[2].metric(
-        "記録入力",
-        f"{recorded_count}/{len(today_items)}件",
+    metric_columns = st.columns(3 if detailed else 2)
+    metric_columns[0].metric("予定", f"{total}件")
+    if detailed:
+        metric_columns[1].metric("予定時間", f"{sum(item.planned_minutes for item in today_items)}分")
+    metric_columns[-1].metric(
+        "今日の達成率", f"{percentage}%" if percentage is not None else "—"
     )
-    if today_items:
-        st.progress(
-            recorded_count / len(today_items),
-            text="記録の入力状況（学習の達成率ではありません）",
-        )
-        targets_by_id = {target.id: target for target in targets}
-        for item in sorted(
-            today_items,
-            key=lambda value: (
-                value.sequence_in_day
-                if value.sequence_in_day is not None
-                else value.start_at,
-                value.id,
-            ),
-        ):
-            target = targets_by_id.get(item.study_target_id)
-            if target is None:
-                continue
-            result = today_results[item.id]
-            result_label = (
-                "未記録"
-                if result is None
-                else RESULT_LABELS[result.status]
-            )
-            work = format_plan_item_work(item=item, target=target)
-            work_prefix = f"{work}　・" if work != target.title else ""
-            with st.container(border=True):
-                if item.start_at is not None:
-                    st.markdown(
-                        f"**{format_time(item.start_at)}〜{format_time(item.end_at)}｜"
-                        f"{target.title}**"
-                    )
-                    st.caption(
-                        f"{work_prefix}予定 {item.planned_minutes}分　・記録 {result_label}"
-                    )
-                else:
-                    st.markdown(f"**{target.title}**")
-                    st.caption(f"{work_prefix}記録 {result_label}")
-    else:
+    if percentage is None:
         st.info("今日の学習予定はありません。")
+        return
+
+    st.progress(
+        percentage,
+        text=(
+            f"完了 {completed}/{total}件 · "
+            f"途中まで {counts[StudyResultStatus.PARTIAL]}件 · "
+            f"未着手 {counts[StudyResultStatus.NOT_DONE]}件 · 未記録 {counts[None]}件"
+        ),
+    )
+    targets_by_id = {target.id: target for target in targets}
+    for group in group_adjacent_plan_items(today_items):
+        first, last = group[0], group[-1]
+        target = targets_by_id[first.study_target_id]
+        labels = [
+            RESULT_LABELS[result.status] if (result := today_results[item.id]) else "未記録"
+            for item in group
+        ]
+        with st.container(border=True):
+            time_prefix = (
+                f"{format_time(first.start_at)}〜{format_time(last.end_at)}｜"
+                if detailed and first.start_at is not None else ""
+            )
+            st.markdown(f"**{time_prefix}{target.title}**")
+            work = format_plan_items_work(items=group, target=target)
+            details = [work] if work != target.title else []
+            if detailed:
+                details.append(f"予定 {sum(item.planned_minutes for item in group)}分")
+            if len(group) == 1:
+                details.append(labels[0])
+            else:
+                details.append(f"{len(group)}件の予定")
+                details.extend(f"{label} {count}件" for label, count in Counter(labels).items())
+            st.caption(" · ".join(details))
+            if len(group) > 1:
+                with st.expander("予定の内訳"):
+                    for item, label in zip(group, labels):
+                        prefix = (
+                            f"{format_time(item.start_at)}〜{format_time(item.end_at)}｜"
+                            if detailed and item.start_at is not None else ""
+                        )
+                        minutes = f" · {item.planned_minutes}分" if detailed else ""
+                        st.write(f"{prefix}{format_plan_item_work(item=item, target=target)}{minutes} · {label}")

@@ -166,11 +166,92 @@ def plan_attempt(
         updated_at=jst_datetime,
     )
 
+def mock_workload_allocations(payload, *, only_targets=None):
+    """Produce a balanced SDK response within the supplied daily study budgets."""
+    import math
+    from collections import defaultdict, deque
+    from datetime import timedelta
+
+    from planning.work_chunk_builder import scheduled_duration_minutes
+
+    detailed = payload["mode"] == "DETAILED"
+    queues = defaultdict(deque)
+    for candidate in payload["candidates"]:
+        if only_targets is None or candidate["target_id"] in only_targets:
+            queues[candidate["target_id"]].append((candidate, candidate["amount"]))
+    loads = defaultdict(int)
+    rows = []
+    for day in payload["days"]:
+        daily_goal = payload["study_target_minutes_by_day"][day]
+        intervals = [
+            (datetime.fromisoformat(start), datetime.fromisoformat(end))
+            for start, end in payload["free_slots"] if start[:10] == day
+        ] if detailed else [(None, None)]
+        previous_end = None
+        continuous = 0
+        daily_load = 0
+        for start, end in intervals:
+            cursor = start
+            if detailed and previous_end is not None and start - previous_end >= timedelta(minutes=5):
+                continuous = 0
+            while daily_load < daily_goal:
+                ordered = sorted(
+                    (target for target in queues if queues[target]),
+                    key=lambda target: (not queues[target][0][0]["required"], loads[target], target),
+                )
+                selected = None
+                for target in ordered:
+                    c, remaining = queues[target][0]
+                    if c["deadline"] and day > c["deadline"]:
+                        continue
+                    unit = c["minutes_per_unit"]
+                    available = daily_goal - daily_load
+                    limit = max(60, math.ceil(unit))
+                    # Pack up to 60 minutes, starting a new block when necessary.
+                    for pause in (0, 5):
+                        capacity = min(available, limit if pause or not continuous else max(0, 60 - continuous))
+                        earliest = cursor
+                        if detailed:
+                            if previous_end is not None and pause:
+                                earliest = max(earliest, previous_end + timedelta(minutes=pause))
+                            if c.get("not_before"):
+                                earliest = max(earliest, datetime.fromisoformat(c["not_before"]))
+                            finish = min(end, datetime.fromisoformat(c["finish_before"])) if c.get("finish_before") else end
+                            capacity = min(capacity, int((finish - earliest).total_seconds() // 60))
+                        quantity = min(remaining, max(0, math.floor(capacity / unit + 1e-9)))
+                        while quantity:
+                            minutes = scheduled_duration_minutes(quantity * unit) if detailed else math.ceil(quantity * unit)
+                            if minutes <= capacity:
+                                break
+                            quantity -= 1
+                        if quantity:
+                            selected = target, c, remaining, quantity, minutes, pause, earliest
+                            break
+                    if selected:
+                        break
+                if selected is None:
+                    break
+                target, c, remaining, quantity, minutes, pause, earliest = selected
+                rows.append(dict(
+                    day=day, candidate_id=c["id"], study_target_id=target,
+                    amount=quantity, reason="balance", review_minutes=0, review_from=None,
+                    break_before_minutes=pause,
+                ))
+                queues[target].popleft()
+                if remaining > quantity:
+                    queues[target].appendleft((c, remaining - quantity))
+                daily_load += minutes
+                loads[target] += minutes
+                continuous = minutes if pause else continuous + minutes
+                if detailed:
+                    cursor = previous_end = earliest + timedelta(minutes=minutes)
+    return rows
+
+
 @pytest.fixture
 def mock_day_planning(monkeypatch):
     """SDK mock for existing UI/regression tests; no external requests."""
     import json
-    import math
     from types import SimpleNamespace
 
     from config import Settings
@@ -180,26 +261,7 @@ def mock_day_planning(monkeypatch):
     def parse(**kwargs):
         payload = json.loads(kwargs["input"])
         calls.append(payload)
-        days = payload["days"]
-        daily_target = payload["daily_target_minutes"]
-        loads = dict.fromkeys(days, 0)
-        allocations = []
-        for candidate in payload["candidates"]:
-            amount = candidate["amount"]
-            for day in days:
-                if not amount:
-                    break
-                if daily_target is None:
-                    quantity = amount
-                else:
-                    quantity = min(amount, math.floor((daily_target - loads[day]) / candidate["minutes_per_unit"]))
-                if quantity <= 0:
-                    continue
-                allocations.append(dict(day=day, candidate_id=candidate["id"], study_target_id=candidate["target_id"],
-                    amount=quantity, reason="balance", review_minutes=0, review_from=None))
-                loads[day] += math.ceil(quantity * candidate["minutes_per_unit"])
-                amount -= quantity
-        allocations.sort(key=lambda row: row["day"])
+        allocations = mock_workload_allocations(payload)
         return SimpleNamespace(status="completed", output_parsed={"allocations": allocations}, id="mock-response")
 
     client = SimpleNamespace(responses=SimpleNamespace(parse=parse))

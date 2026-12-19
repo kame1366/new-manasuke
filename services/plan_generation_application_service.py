@@ -52,6 +52,18 @@ class PlanGenerationApplicationService:
             )
         )
 
+    def preview(
+        self, *, participant_id: str, operation_type: PlanOperationType,
+        now: datetime, started_at: datetime | None = None,
+    ):
+        from services.plan_generation_pipeline_service import (
+            PlanGenerationPipelineService,
+        )
+
+        return PlanGenerationPipelineService(db_path=self._db_path).preview(
+            participant_id=participant_id, operation_type=operation_type, now=now, started_at=started_at
+        )
+
     def generate(
         self,
         *,

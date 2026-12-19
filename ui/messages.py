@@ -5,6 +5,9 @@ from ai.errors import (
     AIGenerationError,
     AIOutputInvalidError,
     AIRequestTimeoutError,
+    AIStudyBreakError,
+    AIStudyWorkloadError,
+    AITargetCoverageError,
     PlanningDataChangedError,
 )
 from planning.attempt_errors import (
@@ -25,6 +28,14 @@ from planning.study_result_errors import (
 def user_message_for_exception(
     exc: Exception,
 ) -> str:
+    from planning.replan_rules import UserModifiedConflictError
+    from services.plan_generation_pipeline_service import SchedulingFailedError
+
+    if isinstance(exc, SchedulingFailedError):
+        return str(exc)
+    if isinstance(exc, UserModifiedConflictError):
+        return "固定予定を現在の学習設定で引き継げません。予定や学習タスクを見直してください。"
+
     if isinstance(
         exc,
         MaterialUnrecordedBlockError,
@@ -49,7 +60,8 @@ def user_message_for_exception(
     ):
         return (
             "選択した期限条件では計画を作成できませんでした。"
-            "目標の期限条件を見直すか、学習設定を調整してください。"
+            + exc.details
+            + "目標の期限条件を見直すか、学習設定を調整してください。"
         )
 
     if isinstance(
@@ -94,6 +106,24 @@ def user_message_for_exception(
         return (
             "変更後の計画が条件を満たさないため、"
             "保存できませんでした。"
+        )
+
+    if isinstance(exc, AIStudyWorkloadError):
+        return (
+            "学習時間の目安と実行可能な学習量に合う計画案を取得できませんでした。"
+            "現在の計画を保持しています。もう一度お試しください。"
+        )
+
+    if isinstance(exc, AIStudyBreakError):
+        return (
+            "休憩を確保できる学習計画案を取得できませんでした。"
+            "学習量や学習できる時間を確認して、もう一度お試しください。"
+        )
+
+    if isinstance(exc, AITargetCoverageError):
+        return (
+            "複数の学習タスクを配置できる条件ですが、AIの計画案では一部のタスクに偏りがありました。"
+            "現在の計画は保持されています。もう一度計画作成をお試しください。"
         )
 
     if isinstance(

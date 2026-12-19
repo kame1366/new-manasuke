@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 
 from domain.enums import (
     Importance,
-    PlanItemOrigin,
     StudyTargetKind,
     UnitType,
 )
@@ -13,6 +12,12 @@ from domain.models import (
     Goal,
     PlanItem,
     StudyTarget,
+)
+from domain.plan_item_grouping import (
+    group_adjacent_plan_items as group_adjacent_plan_items,
+)
+from domain.plan_item_grouping import (
+    scheduled_remainder_sources as scheduled_remainder_sources,
 )
 from domain.plan_state import (
     PlanState,
@@ -141,72 +146,6 @@ def format_plan_item_work(
     return f"{target.title}｜{description}"
 
 
-def scheduled_remainder_sources(items: Sequence[PlanItem]) -> set[int]:
-    return {
-        item.carried_from_plan_item_id for item in items
-        if item.origin == PlanItemOrigin.USER_CREATED and not item.is_cancelled
-        and item.carried_from_plan_item_id is not None
-    }
-
-
-def group_adjacent_plan_items(
-    items: Sequence[PlanItem],
-) -> list[tuple[PlanItem, ...]]:
-    """Same-day items for one target become one display card only if adjacent."""
-    ordered_items = sorted(
-        items,
-        key=_plan_item_sort_key,
-    )
-
-    groups: list[list[PlanItem]] = []
-
-    for item in ordered_items:
-        if groups:
-            previous = groups[-1][-1]
-            can_group = (
-                not item.is_cancelled
-                and not previous.is_cancelled
-                and not (
-                    item.origin == PlanItemOrigin.USER_CREATED and item.carried_from_plan_item_id is not None
-                    or previous.origin == PlanItemOrigin.USER_CREATED and previous.carried_from_plan_item_id is not None
-                )
-                and item.study_target_id
-                == previous.study_target_id
-                and _plan_item_study_date(item)
-                == _plan_item_study_date(previous)
-                and (
-                    item.sequence_in_day is None
-                    or previous.sequence_in_day is None
-                    or item.sequence_in_day
-                    == previous.sequence_in_day + 1
-                )
-            )
-            if can_group:
-                groups[-1].append(item)
-                continue
-
-        groups.append([item])
-
-    return [
-        tuple(group)
-        for group in groups
-    ]
-
-
-def _plan_item_study_date(item: PlanItem):
-    if item.study_date is not None:
-        return item.study_date
-    assert item.start_at is not None
-    return to_jst(item.start_at).date()
-
-
-def _plan_item_sort_key(item: PlanItem):
-    if item.study_date is not None:
-        return (item.study_date, 1, item.sequence_in_day, item.id)
-    assert item.start_at is not None
-    return (to_jst(item.start_at).date(), 0, item.start_at, item.id)
-
-
 def format_plan_items_work(
     *,
     items: Sequence[PlanItem],
@@ -241,8 +180,7 @@ def format_plan_items_work(
 
         if (
             ranges
-            and item.range_start
-            <= ranges[-1][1] + 1
+            and ranges[-1][0] <= item.range_start <= ranges[-1][1] + 1
         ):
             ranges[-1][1] = max(
                 ranges[-1][1],

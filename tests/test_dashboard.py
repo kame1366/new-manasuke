@@ -359,6 +359,11 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
         for key, value in app.session_state.items()
     )
 
+    assert any("選択中の予定" in caption.value for caption in app.sidebar.caption)
+    assert StudyResultRepository(db_path).get_by_plan_item(
+        participant_id=participant_id, plan_item_id=1
+    ) is None
+    assert f"manasuke_chat_{participant_id}_open_sidebar" not in app.session_state
     app.run()
     assert not app.toast
     next(button for button in app.button if button.label == "マナで記録・変更").click().run()
@@ -912,3 +917,67 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
     assert [message.value for message in app.toast] == ["時間設定を保存しました。"]
     app.run()
     assert not app.toast
+
+
+def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path, theme_target):
+    db = tmp_path / "completion.db"
+    run_migrations(db)
+    now = datetime(2026, 12, 15, 12, tzinfo=JST)
+    pid = theme_target.participant_id
+    participants = ParticipantRepository(db)
+    participants.create(pid, now)
+    target_id = StudyTargetRepository(db).create(theme_target)
+    archived_id = StudyTargetRepository(db).create(replace(theme_target, title="過去のタスク"))
+    with sqlite3.connect(db) as conn:
+        version = participants.get_planning_data_version(pid)
+        conn.execute("UPDATE study_targets SET archived_at=? WHERE id=?", (to_db_utc(now), archived_id))
+        for plan_id, start in [(1, now - timedelta(hours=10)), (2, now + timedelta(days=1))]:
+            conn.execute(
+                """INSERT INTO plans (id, participant_id, version_no, created_at, effective_from,
+                horizon_end, source_planning_data_version, planning_time_mode, daily_target_minutes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'DAILY_TARGET', 60)""",
+                (plan_id, pid, plan_id, to_db_utc(now), to_db_utc(start),
+                 to_db_utc(start + timedelta(days=7)), version),
+            )
+        for index in range(1, 9):
+            conn.execute(
+                """INSERT INTO plan_items (id, plan_id, study_target_id, study_date, sequence_in_day,
+                origin, is_cancelled, cancelled_at, carried_from_plan_item_id, planned_minutes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 10, ?)""",
+                (index, 2 if index == 8 else 1, archived_id if index == 7 else target_id,
+                 now.date().isoformat(), index, "USER_CREATED" if index == 5 else "SYSTEM_GENERATED",
+                 int(index == 6), to_db_utc(now) if index == 6 else None,
+                 3 if index == 5 else None, to_db_utc(now)),
+            )
+        for index, status in enumerate(("COMPLETED", "COMPLETED", "PARTIAL", "NOT_DONE"), 1):
+            conn.execute(
+                """INSERT INTO study_results (participant_id, plan_item_id, study_target_id, status,
+                created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                (pid, index, target_id, status, to_db_utc(now), to_db_utc(now)),
+            )
+    app = AppTest.from_string(
+        "from ui.dashboard import render_dashboard\n"
+        "from datetime import datetime\n"
+        "from domain.time_rules import JST\n"
+        f"render_dashboard(participant_id={pid!r}, db_path={str(db)!r}, "
+        "now=datetime(2026,12,15,12,tzinfo=JST))"
+    ).run()
+    assert not app.exception
+    assert {m.label: m.value for m in app.metric} == {"予定": "5件", "今日の達成率": "40%"}
+    assert app.get("progress")[0].proto.value == 40
+    assert app.get("progress")[0].proto.text == "完了 2/5件 · 途中まで 1件 · 未着手 1件 · 未記録 1件"
+    assert len(app.expander) == 1
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE study_results SET status='COMPLETED' WHERE plan_item_id=4")
+    app.run()
+    assert app.metric[-1].value == "60%"
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE plan_items SET is_cancelled=1, cancelled_at=? WHERE id IN (3, 4)", (to_db_utc(now),))
+    app.run()
+    assert app.metric[-1].value == "67%"
+    assert app.get("progress")[0].proto.value == 67
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE plan_items SET is_cancelled=1, cancelled_at=?", (to_db_utc(now),))
+    app.run()
+    assert app.metric[-1].value == "—"
+    assert any("今日の学習予定はありません" in info.value for info in app.info)

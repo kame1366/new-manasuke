@@ -25,6 +25,7 @@ from domain.enums import (
     StudyTargetKind,
     UnitType,
 )
+from domain.errors import DomainValidationError
 from domain.models import (
     AvailableTime,
     BusyEvent,
@@ -35,6 +36,10 @@ from domain.models import (
     StudyTargetRange,
 )
 from domain.time_rules import JST, to_db_utc
+from planning.study_result_errors import (
+    StudyResultAlreadyExistsError,
+    StudyResultCorrectionLockedError,
+)
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
@@ -2118,3 +2123,131 @@ def test_mana_help_preserves_reflection_and_real_advice_still_works(
         )
         == {}
     )
+
+
+def _seed_group(tmp_path, mode, *, theme=False):
+    db, plan_id, math_id = _seed(tmp_path, mode, empty=True)
+    target_id = (
+        next(t.id for t in StudyTargetRepository(db).list_active_by_participant(_USER)
+             if t.kind == StudyTargetKind.THEME)
+        if theme else math_id
+    )
+    with transaction(db) as conn:
+        for seq, (first, last) in enumerate(((12, 14), (15, 17), (18, 20))):
+            start = _NOW.replace(hour=12) + timedelta(minutes=30 * seq)
+            conn.execute(
+                """INSERT INTO plan_items
+                   (plan_id, study_target_id, start_at, end_at, study_date, sequence_in_day,
+                    origin, planned_minutes, range_start, range_end, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'SYSTEM_GENERATED', 30, ?, ?, ?)""",
+                (plan_id, target_id,
+                 to_db_utc(start) if mode == PlanningTimeMode.DETAILED else None,
+                 to_db_utc(start + timedelta(minutes=30)) if mode == PlanningTimeMode.DETAILED else None,
+                 _NOW.date().isoformat() if mode != PlanningTimeMode.DETAILED else None,
+                 seq if mode != PlanningTimeMode.DETAILED else None,
+                 None if theme else first, None if theme else last, to_db_utc(_NOW)),
+            )
+    return db, plan_id, target_id, tuple(_items(db, plan_id))
+
+
+@pytest.mark.parametrize("mode", [PlanningTimeMode.DETAILED, PlanningTimeMode.DAILY_TARGET])
+def test_group_card_completion_records_all_individual_items(tmp_path, monkeypatch, mode):
+    db, plan_id, target_id, group = _seed_group(tmp_path, mode)
+    app = _app(db, monkeypatch)
+    app.switch_page("pages/02_plan.py").run()
+    app.button(key=f"plan-group-chat-{group[0].id}").click().run()
+    assert not app.exception
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    _send(app, "/完了")
+    assert any("未記録の3件" in caption.value for caption in app.sidebar.caption)
+    _click(app, "まとめて記録を保存")
+    results = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert len(results) == 3
+    assert all(result.status == StudyResultStatus.COMPLETED for result in results.values())
+    assert [results[item.id].actual_end_position for item in group] == [14, 17, 20]
+    assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 21
+    app.switch_page("app.py").run()
+    assert any(metric.label == "今日の達成率" and metric.value == "100%" for metric in app.metric)
+
+
+def test_group_material_partial_is_atomic_and_can_correct_progress_frontier(tmp_path):
+    db, plan_id, target_id, group = _seed_group(tmp_path, PlanningTimeMode.DAILY_TARGET)
+    service = StudyResultService(db_path=db)
+    ids = tuple(item.id for item in group)
+    with pytest.raises(DomainValidationError):
+        service.record_group(
+            participant_id=_USER, group=group, unrecorded_ids=ids,
+            status=StudyResultStatus.PARTIAL, last_item_id=ids[1], actual_end_position=19, now=_NOW,
+        )
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 12
+    results = service.record_group(
+        participant_id=_USER, group=group, unrecorded_ids=ids,
+        status=StudyResultStatus.PARTIAL, last_item_id=ids[1], actual_end_position=16, now=_NOW,
+    )
+    assert [r.status for r in results] == [StudyResultStatus.COMPLETED, StudyResultStatus.PARTIAL, StudyResultStatus.NOT_DONE]
+    assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 17
+    with pytest.raises(StudyResultCorrectionLockedError):
+        service.correct(participant_id=_USER, plan_item_id=ids[2], status=StudyResultStatus.COMPLETED, now=_NOW)
+    service.correct(participant_id=_USER, plan_item_id=ids[1], status=StudyResultStatus.COMPLETED, now=_NOW)
+    assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 18
+
+
+def test_group_theme_preserves_existing_and_allocates_total_once(tmp_path):
+    db, plan_id, target_id, group = _seed_group(tmp_path, PlanningTimeMode.DETAILED, theme=True)
+    service = StudyResultService(db_path=db)
+    first = service.record(participant_id=_USER, plan_item_id=group[0].id,
+                           status=StudyResultStatus.COMPLETED, actual_minutes=12, now=_NOW)
+    results = service.record_group(
+        participant_id=_USER, group=group, unrecorded_ids=tuple(item.id for item in group[1:]),
+        status=StudyResultStatus.COMPLETED, actual_minutes=41, now=_NOW,
+    )
+    assert [r.actual_minutes for r in results] == [20, 21]
+    stored = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert stored[group[0].id] == first
+    assert sum(r.actual_minutes for r in stored.values()) == 53
+    with pytest.raises(StudyResultAlreadyExistsError):
+        service.record_group(
+            participant_id=_USER, group=group, unrecorded_ids=tuple(item.id for item in group[1:]),
+            status=StudyResultStatus.COMPLETED, actual_minutes=41, now=_NOW,
+        )
+
+
+def test_group_material_write_rolls_back_all_results_on_progress_failure(tmp_path, monkeypatch):
+    db, plan_id, target_id, group = _seed_group(tmp_path, PlanningTimeMode.DETAILED)
+    service = StudyResultService(db_path=db)
+    version = ParticipantRepository(db).get_planning_data_version(_USER)
+    def broken(*args, **kwargs):
+        raise RuntimeError("injected failure after inserting group results")
+    monkeypatch.setattr(StudyResultRepository, "_increment_version", broken)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        service.record_group(
+            participant_id=_USER, group=group, unrecorded_ids=tuple(item.id for item in group),
+            status=StudyResultStatus.COMPLETED, now=_NOW,
+        )
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 12
+    assert ParticipantRepository(db).get_planning_data_version(_USER) == version
+
+
+def test_group_theme_partial_records_only_worked_minutes(tmp_path):
+    db, plan_id, target_id, group = _seed_group(tmp_path, PlanningTimeMode.DAILY_TARGET, theme=True)
+    results = StudyResultService(db_path=db).record_group(
+        participant_id=_USER, group=group, unrecorded_ids=tuple(item.id for item in group),
+        status=StudyResultStatus.PARTIAL, last_item_id=group[1].id,
+        last_item_completed=False, actual_minutes=45, now=_NOW,
+    )
+    assert [r.status for r in results] == [StudyResultStatus.COMPLETED, StudyResultStatus.PARTIAL, StudyResultStatus.NOT_DONE]
+    assert [r.actual_minutes for r in results] == [22, 23, 0]
+    assert StudyResultRepository(db).sum_theme_actual_minutes_by_target(participant_id=_USER)[target_id] == 45
+
+
+def test_unselected_bare_command_can_choose_group_instead_of_individual(tmp_path, monkeypatch):
+    db, plan_id, _, group = _seed_group(tmp_path, PlanningTimeMode.DAILY_TARGET, theme=True)
+    app = _app(db, monkeypatch)
+    _send(app, "/未着手")
+    app.sidebar.selectbox[0].select(-group[0].id).run()
+    _click(app, "まとめて記録を保存")
+    results = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert len(results) == 3
+    assert all(r.status == StudyResultStatus.NOT_DONE for r in results.values())

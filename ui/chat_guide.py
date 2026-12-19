@@ -56,6 +56,7 @@ from ui.readiness import (
 QUESTION_EXAMPLE = "最初に何をすればいい？"
 HELP_COMMAND = "/help"
 SELECT_TASK_LABEL = "マナで記録・変更"
+SELECT_GROUP_LABEL = "マナでまとめて記録"
 
 _TARGET_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['targets']}」"
 _TIME_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['time']}」"
@@ -598,6 +599,7 @@ def _record_guide(
             "\n\n予定が1件に決まり、必要な入力がそろえばその場で保存するよ。"
             "選択欄が出たら、予定を選んで「記録を保存」を押してね。"
             f"\n\n予定から選ぶなら「{PLAN_PAGE}」で「{SELECT_TASK_LABEL}」を押してね。"
+            f"連続する予定をまとめて記録するなら「{SELECT_GROUP_LABEL}」を選び、結果を送ってから「まとめて記録を保存」を押してね。"
             "\n\n結果に合う項目を選ぶと、送り方を確認できるよ。",
             _PLAN_LINK,
             _RECORD_TOPICS,

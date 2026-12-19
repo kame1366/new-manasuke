@@ -1112,7 +1112,7 @@ with tab_time:
         )
         daily_target_minutes: int | None = None
         if selected_time_mode == PlanningTimeMode.DETAILED:
-            st.write("曜日・日付ごとの利用可能時間を使って、時刻つきで計画します。")
+            st.write("曜日・日付ごとの利用可能時間を使い、平日120分・土日240分を目安に休憩を挟んだ計画を作ります。")
         elif selected_time_mode == PlanningTimeMode.DAILY_TARGET:
             previous_daily_target = (
                 participant_time_settings.daily_target_minutes
@@ -1128,9 +1128,9 @@ with tab_time:
                     key=f"planning-daily-target-{participant_id}",
                 )
             )
-            st.write("日ごとの教材量を配分し、必要な場合だけ目安超過を表示します。")
+            st.write("指定した学習時間を目安に教材量を配分します。休憩は学習時間に含めず、締切に必要な場合は目安超過を表示します。")
         elif selected_time_mode == PlanningTimeMode.UNSPECIFIED:
-            st.write("時間枠や日次目安を使わず、締切と学習量から日ごとに配分します。")
+            st.write("時刻や個別の時間設定を使わず、平日120分・土日240分を柔軟な目安として学習量を配分します。")
 
         if selected_time_mode is None:
             st.warning("計画を作る前に時間設定モードを選んでください。")

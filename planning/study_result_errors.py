@@ -27,6 +27,10 @@ class StudyResultCorrectionLockedError(
     """
 
 
+class StudyResultCorrectionOrderError(StudyResultCorrectionLockedError):
+    """An untouched material entry cannot advance past earlier unfinished work."""
+
+
 class MaterialUnrecordedBlockError(
     RuntimeError
 ):

@@ -200,3 +200,20 @@ def test_plan_displays_entire_horizon():
     assert "end_date = to_jst(plan.horizon_end - timedelta(microseconds=1)).date()" in source
     assert "if not day_items:" in source
     assert "PlanItemOrigin.USER_CREATED" in source
+
+
+def test_grouping_preserves_clock_gaps_daily_order_and_remainders():
+    first = _item()
+    later = replace(first, id=2, start_at=first.end_at.replace(minute=40),
+                    end_at=first.end_at.replace(hour=19, minute=10))
+    joined = replace(later, id=3, start_at=later.end_at, end_at=later.end_at.replace(minute=40))
+    assert [[i.id for i in group] for group in group_adjacent_plan_items([joined, first, later])] == [[1], [2, 3]]
+    daily = replace(first, start_at=None, end_at=None, study_date=first.start_at.date(), sequence_in_day=0)
+    second = replace(daily, id=2, sequence_in_day=1)
+    remainder = replace(daily, id=3, sequence_in_day=2, origin=PlanItemOrigin.USER_CREATED, carried_from_plan_item_id=1)
+    other = replace(daily, id=4, sequence_in_day=3, study_target_id=2)
+    gap = replace(daily, id=5, sequence_in_day=5)
+    assert [[i.id for i in group] for group in group_adjacent_plan_items([daily, second, remainder, other, gap])] == [[1, 2], [3], [4], [5]]
+    assert format_plan_items_work(items=[replace(first, range_start=10, range_end=12),
+                                        replace(later, range_start=1, range_end=2)],
+                                  target=_target(UnitType.PROBLEM)).endswith("10〜12、1〜2")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from planning.study_result_errors import (
     StudyResultCorrectionLockedError,
     StudyResultNotFoundError,
 )
+from repositories.plan_generation_snapshot import assert_plan_snapshot
 
 ADJUSTMENT_PROGRESS_SYNC = (
     "PROGRESS_SYNC"
@@ -234,6 +236,7 @@ class StudyResultRepository:
         participant_id: str,
         study_target_id: int,
         plan_item_id: int,
+        ignore_not_done: bool = False,
     ) -> bool:
         """
         同StudyTargetについて、
@@ -281,6 +284,7 @@ class StudyResultRepository:
                   ON p.id = pi.plan_id
                 WHERE sr.participant_id = ?
                   AND sr.study_target_id = ?
+                  AND (? = 0 OR sr.status != 'NOT_DONE')
                   AND (
                     COALESCE(pi.study_date, substr(pi.start_at, 1, 10)) >
                         COALESCE(?, substr(?, 1, 10))
@@ -317,6 +321,7 @@ class StudyResultRepository:
                 (
                     participant_id,
                     study_target_id,
+                    int(ignore_not_done),
                     current["study_date"],
                     current["start_at"],
                     current["study_date"],
@@ -610,6 +615,57 @@ class StudyResultRepository:
 
         finally:
             connection.close()
+
+    def insert_group_results_atomic(
+        self,
+        *,
+        participant_id: str,
+        results: tuple[StudyResult, ...],
+        expected_snapshot: str,
+        expected_planning_data_version: int,
+        now: datetime,
+        new_next_position: int | None = None,
+        sync_decisions: tuple[ProgressSyncDecision, ...] = (),
+    ) -> tuple[StudyResult, ...]:
+        """Save every individual outcome and material progress in one transaction."""
+        with transaction(self._db_path, immediate=True) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
+            participant = connection.execute(
+                "SELECT planning_data_version FROM participants WHERE id = ?",
+                (participant_id,),
+            ).fetchone()
+            if participant is None or participant["planning_data_version"] != expected_planning_data_version:
+                raise PlanningDataChangedError("Study settings changed before group result save")
+
+            saved = []
+            timestamp = to_db_utc(now)
+            for result in results:
+                self._assert_plan_item_owned(
+                    connection, participant_id=participant_id, plan_item_id=result.plan_item_id,
+                )
+                cursor = connection.execute(
+                    """INSERT INTO study_results (
+                        participant_id, plan_item_id, study_target_id, status,
+                        actual_end_position, actual_minutes, time_feeling, memo, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)""",
+                    (participant_id, result.plan_item_id, result.study_target_id, result.status.value,
+                     result.actual_end_position, result.actual_minutes, timestamp, timestamp),
+                )
+                saved.append(replace(result, id=int(cursor.lastrowid)))
+
+            if new_next_position is not None:
+                self._update_material_progress(
+                    connection, participant_id=participant_id,
+                    study_target_id=results[0].study_target_id,
+                    new_next_position=new_next_position, now=now,
+                )
+                self._increment_version(connection, participant_id=participant_id)
+                self._apply_sync_decisions(
+                    connection, participant_id=participant_id, decisions=sync_decisions,
+                    old_version=expected_planning_data_version,
+                    new_version=expected_planning_data_version + 1, now=now,
+                )
+        return tuple(saved)
 
     # =====================================================
     # Theme

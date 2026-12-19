@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import streamlit as st
 
@@ -30,10 +30,11 @@ from services.plan_generation_application_service import (
 from services.plan_version_status_service import (
     PlanVersionStatusService,
 )
-from ui.chat import guide_is_active, render_chat, select_chat_task
-from ui.chat_guide import SELECT_TASK_LABEL
+from ui.chat import guide_is_active, render_chat, select_chat_group, select_chat_task
+from ui.chat_guide import SELECT_GROUP_LABEL, SELECT_TASK_LABEL
 from ui.formatters import (
     format_datetime,
+    format_plan_item_work,
     format_plan_items_work,
     format_time,
     group_adjacent_plan_items,
@@ -57,6 +58,29 @@ def navigate_to_settings(section: str) -> None:
     open_settings(participant_id, section)
 
 
+def render_preflight(
+    operation_type: PlanOperationType, *, reference_time: datetime | None = None,
+) -> bool:
+    """Return whether the selected generation conditions must be reviewed."""
+    try:
+        preview = generation_service.preview(
+            participant_id=participant_id, operation_type=operation_type,
+            now=now_jst(), started_at=reference_time,
+        )
+    except Exception as exc:
+        logger.error("Plan preflight failed (%s)", type(exc).__name__)
+        st.warning(user_message_for_exception(exc))
+        return False
+    for message in preview.messages:
+        st.warning(message)
+    if preview.blocked:
+        if st.button("学習タスクを見直す", key=f"preflight-targets-{operation_type.value}"):
+            navigate_to_settings("targets")
+        if st.button("学習できる時間を見直す", key=f"preflight-time-{operation_type.value}"):
+            navigate_to_settings("time")
+    return preview.blocked
+
+
 def request_plan_generation(operation_type: PlanOperationType) -> None:
     try:
         with st.spinner(
@@ -69,6 +93,8 @@ def request_plan_generation(operation_type: PlanOperationType) -> None:
             )
 
         if result.succeeded:
+            if result.preflight_messages:
+                st.session_state[f"plan-preflight-flash-{participant_id}"] = result.preflight_messages
             st.session_state[
                 f"plan-generation-flash-{participant_id}"
             ] = "学習計画を作成しました。"
@@ -121,6 +147,8 @@ db_path = get_db_path()
 now = now_jst()
 show_flash(f"plan-generation-flash-{participant_id}")
 show_flash(f"plan-clear-info-flash-{participant_id}", kind="info")
+for message in st.session_state.pop(f"plan-preflight-flash-{participant_id}", ()):
+    st.warning(message)
 render_chat(participant_id=participant_id, db_path=db_path, current_page=PLAN_PAGE)
 
 
@@ -173,6 +201,7 @@ if active_attempt is not None:
             "計画上の条件を選択するもので、実際の達成を保証するものではありません。"
         )
 
+        render_preflight(active_attempt.operation_type, reference_time=active_attempt.started_at)
         goals = generation_service.list_goals_for_decision(
             participant_id=participant_id,
         )
@@ -403,12 +432,14 @@ if plan is None:
     if missing:
         st.stop()
 
+    blocked = render_preflight(PlanOperationType.INITIAL) if active_attempt is None else False
     if st.button(
         "学習計画を作成する",
         type="primary",
         disabled=(
             version_status.next_plan is not None
             or active_attempt is not None
+            or blocked
         ),
     ):
         request_plan_generation(PlanOperationType.INITIAL)
@@ -449,7 +480,8 @@ with st.container(horizontal=True):
             PlanOperationType.REPLAN_TOMORROW: "明日から（今日の予定を残す）",
         }
         operation = st.radio("いつから見直すか", tuple(start_labels), format_func=start_labels.__getitem__)
-        if st.button("再計画を実行", type="primary"):
+        blocked = render_preflight(operation) if active_attempt is None else False
+        if st.button("再計画を実行", type="primary", disabled=blocked):
             request_plan_generation(operation)
     render_clear_plan()
 
@@ -633,11 +665,33 @@ for day_offset in range((end_date - start_date).days + 1):
                     st.caption(
                         f"{sum(entry.planned_minutes for entry in group)}分"
                     )
-                if can_select_chat_task and not item.is_cancelled and st.button(
-                    SELECT_TASK_LABEL,
-                    key=f"plan-item-chat-{item.id}",
-                ):
-                    select_chat_task(participant_id, item.id)
+                if can_select_chat_task and not item.is_cancelled:
+                    if len(group) == 1:
+                        st.button(
+                            SELECT_TASK_LABEL, key=f"plan-item-chat-{item.id}",
+                            on_click=select_chat_task, args=(participant_id, item.id),
+                        )
+                    else:
+                        if plan == version_status.active_plan and target.archived_at is None:
+                            st.button(
+                                SELECT_GROUP_LABEL, key=f"plan-group-chat-{item.id}",
+                                on_click=select_chat_group, args=(participant_id, group),
+                            )
+                        with st.expander(
+                            "個別の予定を選ぶ", key=f"plan-group-select-{item.id}",
+                            on_change="rerun",
+                        ):
+                            for entry in group:
+                                prefix = (
+                                    f"{format_time(entry.start_at)}〜{format_time(entry.end_at)}｜"
+                                    if entry.start_at is not None
+                                    else f"{entry.sequence_in_day + 1}番目｜"
+                                )
+                                st.caption(prefix + format_plan_item_work(item=entry, target=target))
+                                st.button(
+                                    SELECT_TASK_LABEL, key=f"plan-item-chat-{entry.id}",
+                                    on_click=select_chat_task, args=(participant_id, entry.id),
+                                )
 
                 if item.is_cancelled:
                     st.warning("キャンセル済み")

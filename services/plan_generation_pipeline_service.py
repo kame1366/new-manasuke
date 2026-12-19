@@ -7,7 +7,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from openai import OpenAI
@@ -35,9 +35,12 @@ from domain.enums import (
     AttemptStage,
     AttemptStatus,
     GoalMode,
+    GoalType,
+    Importance,
     PlanItemOrigin,
     PlanningTimeMode,
     PlanOperationType,
+    StudyResultStatus,
     StudyTargetKind,
 )
 from domain.errors import DomainValidationError
@@ -46,6 +49,7 @@ from domain.models import (
     BusyEvent,
     ExtraAvailableTime,
     Goal,
+    GoalRange,
     LearningPolicy,
     Plan,
     PlanGenerationAttempt,
@@ -60,11 +64,20 @@ from domain.time_rules import (
     to_jst,
 )
 from planning.ai_day_allocation import (
+    Candidate,
     allocate_daily,
     build_payload,
     daily_candidates,
+    daily_coverage_minimum,
+    daily_deadline_loads,
+    daily_indivisible_excess,
+    daily_workload_witness,
     detailed_candidates,
+    detailed_coverage_minimum,
+    detailed_workload_witness,
     place_detailed,
+    validate_detailed_workload,
+    validate_target_coverage,
 )
 from planning.attempt_errors import (
     AttemptNotActiveError,
@@ -95,6 +108,15 @@ from planning.replan_rules import (
     ReplanRules,
     UserModifiedConflictError,
 )
+from planning.study_breaks import (
+    MAX_CONTINUOUS_STUDY_MINUTES,
+    fixed_study_intervals,
+    maximum_study_minutes,
+    placement_interval,
+    recovery_witness_slots,
+    valid_study_timeline,
+)
+from planning.study_workload import default_study_minutes
 from planning.work_chunk_builder import (
     WorkChunk,
     WorkChunkBuilder,
@@ -178,6 +200,12 @@ class SourceDataIncompleteError(
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class PlanPreflight:
+    messages: tuple[str, ...] = ()
+    blocked: bool = False
+
+
 @dataclass(
     frozen=True,
     slots=True,
@@ -198,6 +226,7 @@ class PlanGenerationPipelineResult:
     feasibility: (
         FeasibilityResult | None
     ) = None
+    preflight_messages: tuple[str, ...] = ()
 
     @property
     def awaiting_goal_decision(
@@ -292,6 +321,7 @@ class _PreparedContext:
         WorkSegment,
         ...,
     ]
+    studied_today_minutes: int = 0
 
 
 class PlanGenerationPipelineService:
@@ -493,7 +523,8 @@ class PlanGenerationPipelineService:
         return self._planning_generator
 
     def _generate_day_output(
-        self, *, participant_id, attempt_id, prepared, candidates, validator, now
+        self, *, participant_id, attempt_id, prepared, candidates, validator, now,
+        minimum_distinct_targets=0, already_scheduled_target_ids=(), workload=None,
     ):
         mode = prepared.source.time_mode
         days = tuple(
@@ -511,6 +542,10 @@ class PlanGenerationPipelineService:
             else None,
             slots=prepared.free_slots,
             completed=prepared.source.theme_completed_minutes_by_target,
+            minimum_distinct_targets=minimum_distinct_targets,
+            already_scheduled_target_ids=already_scheduled_target_ids,
+            fixed_items=prepared.fixed_plan_items,
+            workload=workload,
         )
         payload_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
@@ -537,9 +572,9 @@ class PlanGenerationPipelineService:
                 raise PlanningDataChangedError(
                     "Planning context changed before resuming allocation"
                 )
-            return validator(
-                DayPlanningOutput.model_validate(checkpoint["output"]), days
-            )
+            output = DayPlanningOutput.model_validate(checkpoint["output"])
+            validate_target_coverage(output, minimum_distinct_targets, already_scheduled_target_ids)
+            return validator(output, days)
 
         if not candidates or (
             mode == PlanningTimeMode.DETAILED and not prepared.free_slots
@@ -629,6 +664,7 @@ class PlanGenerationPipelineService:
                     )
                     assert_plan_snapshot(connection, participant_id, prepared.snapshot)
                 result = validator(output, days)
+                validate_target_coverage(output, minimum_distinct_targets, already_scheduled_target_ids)
                 self._checkpoint_repository.record_planning_ai_success(
                     participant_id=participant_id,
                     attempt_id=attempt_id,
@@ -673,6 +709,80 @@ class PlanGenerationPipelineService:
     # =====================================================
     # Public API
     # =====================================================
+
+    def preview(
+        self, *, participant_id: str, operation_type: PlanOperationType, now: datetime,
+        started_at: datetime | None = None,
+    ) -> PlanPreflight:
+        """Check current settings without creating an Attempt or calling AI."""
+        effective = self._replan_rules.effective_from(operation_type=operation_type, now=started_at or now)
+        prepared = self._prepare_context(
+            participant_id=participant_id, operation_type=operation_type,
+            effective_from=effective, reference_time=now,
+        )
+        if prepared.source.time_mode is None:
+            return PlanPreflight(("時間設定モードを選んでください。",), blocked=True)
+        if prepared.source.time_mode != PlanningTimeMode.DETAILED:
+            _, _, messages = self._daily_preflight(prepared)
+            return PlanPreflight(messages)
+
+        strict = {goal.id for goal in prepared.source.goals}
+        try:
+            baseline = self._analyze_feasibility(prepared=prepared, strict_goal_ids=strict)
+            warnings = self._deadline_warnings(baseline, prepared.effective_from)
+            if warnings:
+                return PlanPreflight((*warnings, "作成時に目標の期限条件を選択するか、学習設定を見直してください。"))
+            self._mandatory_preflight(prepared=prepared, strict_goal_ids=strict)
+        except SchedulingFailedError as exc:
+            return PlanPreflight((str(exc),), blocked=True)
+        return PlanPreflight()
+
+    @staticmethod
+    def _deadline_label(deadline: datetime) -> str:
+        local = to_jst(deadline)
+        if local.time() == time.min:
+            return f"{local.date() - timedelta(days=1):%m/%d}まで"
+        return f"{local:%m/%d %H:%M}まで"
+
+    @classmethod
+    def _deadline_warnings(cls, feasibility: FeasibilityResult, effective_from: datetime) -> tuple[str, ...]:
+        return tuple(
+            f"{cls._deadline_label(row.deadline_at)}に必要な作業は推定{row.cumulative_required_minutes}分、"
+            f"登録された空き時間は{row.cumulative_available_minutes}分。"
+            f"あと少なくとも{row.cumulative_shortage_minutes}分必要です。"
+            + ("計画の適用時点では締切を過ぎています。" if row.deadline_at <= effective_from else "")
+            for row in feasibility.deadline_snapshots if not row.feasible
+        )
+
+    def _placement_warning(self, prepared: _PreparedContext, chunks: Sequence[WorkChunk]) -> str:
+        deadlines = sorted({min(c.must_finish_before or prepared.horizon_end, prepared.horizon_end) for c in chunks})
+        for deadline in deadlines:
+            needed = sum(c.scheduled_duration_minutes for c in chunks
+                         if min(c.must_finish_before or prepared.horizon_end, prepared.horizon_end) <= deadline)
+            available = sum(max(0, int((min(slot.end_at, deadline) - slot.start_at).total_seconds() // 60))
+                            for slot in prepared.free_slots)
+            if needed > available:
+                return (
+                    f"{self._deadline_label(deadline)}に必要な予定時間は{needed}分、"
+                    f"登録された空き時間は{available}分。あと{needed - available}分必要です。"
+                    "締切・学習できる時間・学習量を見直してください。"
+                )
+        for chunk in chunks:
+            deadline = min(chunk.must_finish_before or prepared.horizon_end, prepared.horizon_end)
+            earliest = max(chunk.not_before or prepared.effective_from, prepared.effective_from)
+            longest = max((max(0, int((min(slot.end_at, deadline) - max(slot.start_at, earliest)).total_seconds() // 60))
+                           for slot in prepared.free_slots), default=0)
+            if chunk.scheduled_duration_minutes > longest:
+                title = next(t.title for t in prepared.source.study_targets if t.id == chunk.study_target_id)
+                return (
+                    f"「{title}」の{chunk.scheduled_duration_minutes}分の作業を配置できませんでした。"
+                    f"期限までの最長の連続した空き枠は{longest}分です。"
+                    "学習できる時間や1単位の所要時間、締切を見直してください。"
+                )
+        return (
+            "必須の作業を登録された空き枠に配置できる案が見つかりませんでした。"
+            "締切、学習量、空き枠の分断や固定予定を見直してください。"
+        )
 
     def generate(
         self,
@@ -1054,8 +1164,8 @@ class PlanGenerationPipelineService:
             # AttemptをFAILEDにしない。
             raise (
                 DeadlineSelectionInfeasibleError(
-                    "selected STRICT Goal set "
-                    "is still infeasible"
+                    "selected STRICT Goal set is still infeasible",
+                    details=" ".join(self._deadline_warnings(final_feasibility, prepared.effective_from)),
                 )
             )
 
@@ -1138,6 +1248,15 @@ class PlanGenerationPipelineService:
                 (participant_id, attempt_id, DAY_PLANNING_PROMPT_VERSION),
             ).fetchone()
             if row is None:
+                older = connection.execute(
+                    """SELECT 1 FROM ai_interactions
+                       WHERE participant_id=? AND attempt_id=?
+                         AND prompt_version LIKE 'planning-days-%'
+                         AND status IN ('SUCCEEDED','SKIPPED') LIMIT 1""",
+                    (participant_id, attempt_id),
+                ).fetchone()
+                if older is not None:
+                    raise PlanningDataChangedError("Planning rules changed since the saved allocation")
                 raise AIOutputInvalidError("No resumable allocation checkpoint")
             return json.loads(row["structured_output_json"])
         finally:
@@ -1256,18 +1375,12 @@ class PlanGenerationPipelineService:
     # Main pipeline after Goal decision
     # =====================================================
 
-    def _run_after_goal_decision(
+    def _mandatory_preflight(
         self,
         *,
-        participant_id: str,
-        attempt: PlanGenerationAttempt,
         prepared: _PreparedContext,
         strict_goal_ids: set[int],
-        best_effort_goal_ids: set[int],
-        final_feasibility: FeasibilityResult,
-        now: datetime,
-    ) -> PlanGenerationPipelineResult:
-
+    ) -> tuple[list[WorkChunk], tuple[WorkChunk, ...], ScheduleResult]:
         preferred_chunk_minutes = {
             target.id: max(
                 30,
@@ -1324,10 +1437,7 @@ class PlanGenerationPipelineService:
             for target in prepared.source.study_targets
             if target.kind == StudyTargetKind.MATERIAL
             and target.deadline_date is not None
-            and not any(g.study_target_id == target.id and g.id in best_effort_goal_ids for g in prepared.source.goals)
-            and to_jst(prepared.effective_from).date()
-            <= target.deadline_date
-            < to_jst(prepared.horizon_end).date()
+            and target.deadline_date < to_jst(prepared.horizon_end).date()
         }
         mandatory_segments = list(prepared.work_segments)
         for target in prepared.source.study_targets:
@@ -1409,6 +1519,20 @@ class PlanGenerationPipelineService:
             + tuple(policy_chunks)
         )
 
+        for chunk in mandatory_chunks:
+            if chunk.kind != StudyTargetKind.MATERIAL or chunk.must_finish_before is None:
+                continue
+            if any(
+                item.study_target_id == chunk.study_target_id
+                and item.range_start is not None and item.range_end is not None
+                and item.range_start <= chunk.range_end and item.range_end >= chunk.range_start
+                and item.end_at > chunk.must_finish_before
+                for item in prepared.carried_items
+            ):
+                raise SchedulingFailedError(
+                    "締切に必要な作業の固定予定が期限より後にあります。予定または期限条件を見直してください。"
+                )
+
         # reserved USER_MODIFIEDと
         # duplicateしないように除去。
         mandatory_chunks = (
@@ -1467,31 +1591,13 @@ class PlanGenerationPipelineService:
         )
 
         if not mandatory_schedule.success:
-            diagnostic = (
-                self
-                ._build_mandatory_failure_diagnostic(
-                    chunks=(
-                        mandatory_chunks
-                    ),
-                    free_slots=(
-                        prepared.free_slots
-                    ),
-                    effective_from=(
-                        prepared.effective_from
-                    ),
-                    horizon_end=(
-                        prepared.horizon_end
-                    ),
-                )
-            )
-
             raise SchedulingFailedError(
-                diagnostic
+                self._placement_warning(prepared, mandatory_chunks)
             )
 
         if any(item.study_target_id in target_deadlines and item.end_at > target_deadlines[item.study_target_id]
                for item in prepared.carried_items):
-            raise UserModifiedConflictError("固定予定が教材の達成期限より後にあります。")
+            raise SchedulingFailedError("固定予定が教材の達成期限より後にあります。予定または達成期限を見直してください。")
 
         all_mandatory_chunks = (
             tuple(
@@ -1502,9 +1608,57 @@ class PlanGenerationPipelineService:
             )
         )
 
-        remaining_slots = (
-            mandatory_schedule.remaining_slots
+        # A necessary capacity check with the minimum grid-sized pause.
+        # Existing fixed times and slot boundaries are treated optimistically,
+        # so the check only rejects proven shortfalls. Longer indivisible
+        # material units are allowed alone and need a separate placement check.
+        targets_by_id = {target.id: target for target in prepared.source.study_targets}
+        if not any(
+            chunk.kind == StudyTargetKind.MATERIAL
+            and targets_by_id[chunk.study_target_id].estimated_minutes_per_unit > MAX_CONTINUOUS_STUDY_MINUTES
+            for chunk in mandatory_chunks
+        ):
+            deadlines = sorted({
+                min(chunk.must_finish_before or prepared.horizon_end, prepared.horizon_end)
+                for chunk in mandatory_chunks
+            })
+            for deadline in deadlines:
+                needed = sum(
+                    chunk.scheduled_duration_minutes for chunk in mandatory_chunks
+                    if min(chunk.must_finish_before or prepared.horizon_end, prepared.horizon_end) <= deadline
+                )
+                capacity = sum(
+                    maximum_study_minutes(max(0, int(
+                        (min(slot.end_at, deadline) - slot.start_at).total_seconds() // 60
+                    ))) for slot in prepared.free_slots
+                )
+                if needed > capacity:
+                    raise SchedulingFailedError(
+                        f"{self._deadline_label(deadline)}に必要な予定時間は{needed}分です。"
+                        f"休憩を含めると学習できる時間は最大{capacity}分で、"
+                        f"少なくとも{needed - capacity}分不足しています。"
+                        "締切や学習量、学習できる時間を見直してください。"
+                    )
+
+        return mandatory_chunks, all_mandatory_chunks, mandatory_schedule
+
+    def _run_after_goal_decision(
+        self,
+        *,
+        participant_id: str,
+        attempt: PlanGenerationAttempt,
+        prepared: _PreparedContext,
+        strict_goal_ids: set[int],
+        best_effort_goal_ids: set[int],
+        final_feasibility: FeasibilityResult,
+        now: datetime,
+    ) -> PlanGenerationPipelineResult:
+
+        mandatory_chunks, all_mandatory_chunks, mandatory_schedule = self._mandatory_preflight(
+            prepared=prepared,
+            strict_goal_ids=strict_goal_ids,
         )
+        remaining_slots = mandatory_schedule.remaining_slots
 
         # ------------------------------------------
         # AI②前 Soft allocation context
@@ -1598,6 +1752,7 @@ class PlanGenerationPipelineService:
                 prepared.source.study_targets,
                 prepared.free_slots,
                 prepared.source.theme_completed_minutes_by_target,
+                fixed_items=prepared.fixed_plan_items,
             )
             result = self._attempt_service.validate_schedule(
                 participant_id=participant_id,
@@ -1619,7 +1774,38 @@ class PlanGenerationPipelineService:
                     "Final plan validation failed: "
                     + ", ".join(sorted({issue.code for issue in result.issues}))
                 )
+            validate_detailed_workload(placements, workload)
             return placements
+
+        fixed_target_ids = {item.study_target_id for item in prepared.carried_items}
+        # The existing mandatory scheduler may pack adjacent slots. If so,
+        # try a conservative recovery-aware witness before establishing the
+        # optional target coverage floor. AI retains the original free slots.
+        fixed_intervals = fixed_study_intervals(prepared.fixed_plan_items)
+        coverage_schedule = mandatory_schedule
+        if not valid_study_timeline([
+            *fixed_intervals, *(placement_interval(p) for p in mandatory_schedule.placements)
+        ]):
+            witness_slots = recovery_witness_slots(prepared.free_slots, fixed_intervals)
+            _, alternative = self._schedule_mandatory_with_repair(
+                chunks=mandatory_chunks, free_slots=witness_slots,
+                study_targets=prepared.source.study_targets,
+            )
+            if alternative.success:
+                coverage_schedule = alternative
+        requested = self._study_targets_by_day(prepared)
+        minimum_distinct_targets = detailed_coverage_minimum(
+            candidates, coverage_schedule.remaining_slots, fixed_target_ids,
+            mandatory_placements=coverage_schedule.placements,
+            fixed_items=prepared.fixed_plan_items,
+            study_targets=requested,
+        )
+
+        workload = detailed_workload_witness(
+            candidates, requested, coverage_schedule.remaining_slots,
+            mandatory_placements=coverage_schedule.placements,
+            fixed_items=prepared.fixed_plan_items,
+        )
 
         scheduled_chunks = self._generate_day_output(
             participant_id=participant_id,
@@ -1628,6 +1814,9 @@ class PlanGenerationPipelineService:
             candidates=candidates,
             now=now,
             validator=validate_placement,
+            minimum_distinct_targets=minimum_distinct_targets,
+            already_scheduled_target_ids=fixed_target_ids,
+            workload=workload,
         )
 
         # ------------------------------------------
@@ -1712,6 +1901,123 @@ class PlanGenerationPipelineService:
     # Context
     # =====================================================
 
+    def _study_targets_by_day(self, prepared: _PreparedContext) -> dict[date, int]:
+        start = to_jst(prepared.effective_from).date()
+        days = tuple(start + timedelta(days=i) for i in range(7))
+        source = prepared.source
+        targets = {}
+        for day in days:
+            reference = (
+                source.daily_target_minutes
+                if source.time_mode == PlanningTimeMode.DAILY_TARGET
+                else default_study_minutes(day)
+            )
+            if reference is None:
+                raise SourceDataIncompleteError("時間設定モードを選んでください。")
+            credit = prepared.studied_today_minutes if day == start else 0
+            if source.time_mode == PlanningTimeMode.DETAILED:
+                credit += sum(
+                    item.planned_minutes for item in prepared.fixed_plan_items
+                    if item.start_at is not None and to_jst(item.start_at).date() == day
+                )
+                capacity = sum(
+                    maximum_study_minutes(slot.duration_minutes)
+                    for slot in prepared.free_slots if to_jst(slot.start_at).date() == day
+                )
+                targets[day] = min(capacity, max(0, reference - credit))
+            else:
+                targets[day] = max(0, reference - credit)
+        return targets
+
+    def _daily_preflight(
+        self, prepared: _PreparedContext,
+    ) -> tuple[list[Candidate], int | None, tuple[str, ...]]:
+        mode = prepared.source.time_mode
+        start = to_jst(prepared.effective_from).date()
+        end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
+        requested = self._study_targets_by_day(prepared)
+        candidates = daily_candidates(
+            prepared.work_segments,
+            prepared.source.study_targets,
+            prepared.source.goals,
+            start,
+            end,
+            effective_from=prepared.effective_from,
+            recurring_budget=sum(requested.values()),
+        )
+        daily_target = (
+            prepared.source.daily_target_minutes
+            if mode == PlanningTimeMode.DAILY_TARGET
+            else None
+        )
+        if mode == PlanningTimeMode.DAILY_TARGET and (
+            daily_target is None or daily_target <= 0 or daily_target % 5
+        ):
+            raise SourceDataIncompleteError("Invalid daily target")
+        if prepared.carried_items:
+            raise UserModifiedConflictError(
+                "時刻つきの手動予定を日別計画に安全に引き継げません。"
+            )
+        messages = []
+        for goal in prepared.source.goals:
+            if goal.deadline_at <= prepared.effective_from:
+                remaining = sum(segment.estimated_minutes for segment in prepared.work_segments
+                                if goal.id in segment.required_by_goal_ids)
+                if remaining:
+                    messages.append(
+                        f"「{goal.title}」は当初の期限（{self._deadline_label(goal.deadline_at)}）に間に合わず、"
+                        f"見積もり{math.ceil(remaining)}分の作業が残っています。期限後の学習として計画します。"
+                    )
+        for target in prepared.source.study_targets:
+            if target.deadline_date is not None and target.deadline_date < start:
+                remaining = sum(c.amount * c.minutes_per_unit for c in candidates if c.target_id == target.id)
+                if remaining:
+                    messages.append(
+                        f"「{target.title}」の達成期限（{target.deadline_date:%m/%d}）は計画の開始日より前です。"
+                        f"残り見積もり{math.ceil(remaining)}分を期限後の学習として計画します。"
+                    )
+        if daily_target is not None:
+            days = tuple(start + timedelta(days=i) for i in range(7))
+            loads = daily_deadline_loads(candidates, days, requested)
+            day, required, capacity = max(loads, key=lambda row: row[1] - row[2])
+            if required > capacity:
+                count = (day - start).days + 1
+                messages.append(
+                    f"{day:%m/%d}までの残り{count}日で必要な作業が見積もり{required}分。"
+                    f"残りの学習時間の目安は合計{capacity}分なので、"
+                    f"合計で少なくとも{required-capacity}分、目安を超えます。"
+                    "締切に必要な作業を優先して計画します。"
+                )
+            indivisible = daily_indivisible_excess(candidates, daily_target)
+            if indivisible > max(0, required - capacity):
+                messages.append(
+                    f"1単位の所要時間から、合計で少なくとも{indivisible}分の目安超過が必要です。"
+                )
+        else:
+            estimate = math.ceil(sum(c.amount * c.minutes_per_unit for c in candidates if not c.recurring))
+            if any(c.recurring for c in candidates):
+                messages.append(
+                    f"範囲や所要量が決まっている残り作業は見積もり{estimate}分です。"
+                    "継続的な学習テーマも平日・土日の学習目安に合わせて配分します。"
+                )
+            else:
+                messages.append(f"登録済みの残り作業の所要時間は見積もり{estimate}分です。")
+        if daily_target is not None:
+            future_deadlines = sorted({c.actual_deadline for c in candidates if c.actual_deadline and c.actual_deadline > end})
+            for deadline in future_deadlines:
+                count = (deadline - start).days + 1
+                required = math.ceil(sum(c.amount * c.minutes_per_unit for c in candidates
+                                        if c.actual_deadline and c.actual_deadline <= deadline))
+                capacity = count * daily_target - min(daily_target, prepared.studied_today_minutes)
+                if required > capacity:
+                    messages.append(
+                        f"{deadline:%m/%d}までの残り{count}日で必要な作業が見積もり{required}分。"
+                        f"残りの学習時間の目安は合計{capacity}分なので、"
+                        f"合計で少なくとも{required-capacity}分、目安を超えます。"
+                    )
+            candidates = [c for c in candidates if c.required or math.ceil(c.minutes_per_unit) <= daily_target]
+        return candidates, daily_target, tuple(messages)
+
     def _generate_daily_plan(
         self,
         *,
@@ -1726,35 +2032,8 @@ class PlanGenerationPipelineService:
             PlanningTimeMode.DAILY_TARGET,
             PlanningTimeMode.UNSPECIFIED,
         }
-        start = to_jst(prepared.effective_from).date()
-        end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
-        candidates = daily_candidates(
-            prepared.work_segments,
-            prepared.source.study_targets,
-            prepared.source.goals,
-            start,
-            end,
-        )
-        daily_target = (
-            prepared.source.daily_target_minutes
-            if mode == PlanningTimeMode.DAILY_TARGET
-            else None
-        )
-        if mode == PlanningTimeMode.DAILY_TARGET and (
-            daily_target is None or daily_target <= 0 or daily_target % 5
-        ):
-            raise SourceDataIncompleteError("Invalid daily target")
-        if daily_target is not None:
-            candidates = [
-                c
-                for c in candidates
-                if c.required or math.ceil(c.minutes_per_unit) <= daily_target
-            ]
+        candidates, daily_target, messages = self._daily_preflight(prepared)
 
-        if prepared.carried_items:
-            raise UserModifiedConflictError(
-                "時刻つきの手動予定を日別計画に安全に引き継げません。"
-            )
         # Daily modes have no projected calendar capacity. Do not create a
         # feasibility snapshot that would imply deadline achievement.
         if attempt.stage == AttemptStage.FEASIBILITY:
@@ -1779,12 +2058,19 @@ class PlanGenerationPipelineService:
                     now=now,
                 )
 
+        start = to_jst(prepared.effective_from).date()
+        days = tuple(start + timedelta(days=i) for i in range(7))
+        requested = self._study_targets_by_day(prepared)
+        workload = daily_workload_witness(candidates, requested)
+        minimum_distinct_targets = daily_coverage_minimum(candidates, days, requested)
         tasks = self._generate_day_output(
             participant_id=participant_id,
             attempt_id=attempt.id,
             prepared=prepared,
             candidates=candidates,
             now=now,
+            minimum_distinct_targets=minimum_distinct_targets,
+            workload=workload,
             validator=lambda output, days: allocate_daily(
                 output,
                 candidates,
@@ -1792,6 +2078,7 @@ class PlanGenerationPipelineService:
                 prepared.source.study_targets,
                 daily_target,
                 prepared.source.theme_completed_minutes_by_target,
+                workload=workload,
             ),
         )
 
@@ -1814,6 +2101,7 @@ class PlanGenerationPipelineService:
             attempt_id=attempt.id,
             stage=AttemptStage.SCHEDULING,
             plan=plan,
+            preflight_messages=messages,
         )
 
     def _prepare_context(
@@ -1920,6 +2208,32 @@ class PlanGenerationPipelineService:
             )
         )
 
+        studied_today_minutes = 0
+        if to_jst(effective_from).date() == to_jst(reference_time).date():
+            carried_ids = {item.source_plan_item_id for item in carried_items}
+            for result in self._study_result_repository.list_day_results(
+                participant_id=participant_id, day=to_jst(reference_time).date(),
+            ):
+                if result.status == StudyResultStatus.NOT_DONE or result.plan_item_id in carried_ids:
+                    continue
+                if result.actual_minutes is not None:
+                    studied_today_minutes += result.actual_minutes
+                    continue
+                item = self._study_result_repository.get_plan_item(
+                    participant_id=participant_id, plan_item_id=result.plan_item_id,
+                )
+                if item is None:
+                    continue
+                if result.status == StudyResultStatus.COMPLETED:
+                    studied_today_minutes += item.planned_minutes
+                elif (
+                    item.range_start is not None and item.range_end is not None
+                    and result.actual_end_position is not None
+                ):
+                    fraction = min(1, max(0, (result.actual_end_position - item.range_start + 1)
+                                           / (item.range_end - item.range_start + 1)))
+                    studied_today_minutes += math.floor(item.planned_minutes * fraction)
+
         return _PreparedContext(
             source=source,
             snapshot=snapshot,
@@ -1942,6 +2256,7 @@ class PlanGenerationPipelineService:
             work_segments=(
                 work_segments
             ),
+            studied_today_minutes=studied_today_minutes,
         )
 
     def _load_source_data(
@@ -2095,48 +2410,80 @@ class PlanGenerationPipelineService:
         prepared: _PreparedContext,
         strict_goal_ids: set[int],
     ) -> FeasibilityResult:
-
-        return (
-            self
-            ._feasibility_analyzer
-            .analyze(
-                effective_from=(
-                    prepared
-                    .effective_from
-                ),
-                goals=(
-                    prepared
-                    .source
-                    .goals
-                ),
-                work_segments=(
-                    prepared
-                    .work_segments
-                ),
-                weekly_available_times=(
-                    prepared
-                    .source
-                    .weekly_available_times
-                ),
-                extra_available_times=(
-                    prepared
-                    .source
-                    .extra_available_times
-                ),
-                busy_events=(
-                    prepared
-                    .source
-                    .busy_events
-                ),
-                fixed_plan_items=(
-                    prepared
-                    .fixed_plan_items
-                ),
-                strict_goal_ids=(
-                    strict_goal_ids
-                ),
+        source = prepared.source
+        direct_goals = [
+            Goal(
+                id=-target.id, participant_id=target.participant_id,
+                study_target_id=target.id, goal_type=GoalType.ASSIGNMENT,
+                title=target.title, importance=Importance.HIGH,
+                deadline_at=datetime.combine(target.deadline_date + timedelta(days=1), time.min, JST),
+                deadline_is_date_only=True,
+                ranges=[GoalRange(r.start_position, r.end_position) for r in target.ranges],
             )
+            for target in source.study_targets
+            if target.kind == StudyTargetKind.MATERIAL and target.deadline_date is not None
+        ]
+        goals = (*source.goals, *direct_goals)
+        segments = (
+            self._work_segment_builder.build(
+                study_targets=source.study_targets, goals=goals,
+                theme_completed_minutes_by_target=source.theme_completed_minutes_by_target,
+            ) if direct_goals else prepared.work_segments
         )
+
+        # Fixed material work consumes its slot, but work already assigned to a
+        # fixed slot before the corresponding deadline does not need another one.
+        goal_deadlines = {goal.id: goal.deadline_at for goal in goals}
+        for item in prepared.carried_items:
+            if item.range_start is None or item.range_end is None:
+                continue
+            remaining = []
+            for segment in segments:
+                if segment.study_target_id != item.study_target_id or segment.kind != StudyTargetKind.MATERIAL:
+                    remaining.append(segment)
+                    continue
+                first = max(segment.range_start, item.range_start)
+                last = min(segment.range_end, item.range_end)
+                satisfied = {g for g in segment.required_by_goal_ids if item.end_at <= goal_deadlines[g]}
+                if first > last or not satisfied:
+                    remaining.append(segment)
+                    continue
+                unit_minutes = segment.estimated_minutes / segment.material_unit_count
+                for start, end, remove in (
+                    (segment.range_start, first - 1, set()),
+                    (first, last, satisfied),
+                    (last + 1, segment.range_end, set()),
+                ):
+                    if start <= end:
+                        remaining.append(replace(
+                            segment, range_start=start, range_end=end,
+                            estimated_minutes=(end - start + 1) * unit_minutes,
+                            required_by_goal_ids=tuple(g for g in segment.required_by_goal_ids if g not in remove),
+                            direct_goal_ids=tuple(g for g in segment.direct_goal_ids if g not in remove),
+                        ))
+            segments = remaining
+
+        def analyze(ids: set[int]) -> FeasibilityResult:
+            return self._feasibility_analyzer.analyze(
+                effective_from=prepared.effective_from, goals=goals,
+                work_segments=segments,
+                weekly_available_times=source.weekly_available_times,
+                extra_available_times=source.extra_available_times,
+                busy_events=source.busy_events,
+                fixed_plan_items=prepared.fixed_plan_items,
+                strict_goal_ids=ids,
+            )
+
+        direct_ids = {goal.id for goal in direct_goals}
+        if direct_ids:
+            direct_only = analyze(direct_ids)
+            if not direct_only.strict_set_feasible:
+                raise SchedulingFailedError(
+                    " ".join(self._deadline_warnings(direct_only, prepared.effective_from))
+                    + " 学習タスクの達成期限・学習量・学習できる時間を見直してください。"
+                )
+        result = analyze(strict_goal_ids | direct_ids)
+        return replace(result, goal_results=tuple(g for g in result.goal_results if g.goal_id not in direct_ids))
 
     # =====================================================
     # Replan / carry-forward
@@ -2995,219 +3342,6 @@ class PlanGenerationPipelineService:
 
         return (
             "PLAN_GENERATION_FAILED"
-        )
-
-    def _build_mandatory_failure_diagnostic(
-        self,
-        *,
-        chunks: Sequence[
-            WorkChunk
-        ],
-        free_slots: Sequence[
-            FreeSlot
-        ],
-        effective_from: datetime,
-        horizon_end: datetime,
-    ) -> str:
-        total_mandatory_minutes = sum(
-            chunk.scheduled_duration_minutes
-            for chunk in chunks
-        )
-
-        total_free_minutes = sum(
-            int(
-                (
-                    slot.end_at
-                    - slot.start_at
-                ).total_seconds()
-                // 60
-            )
-            for slot in free_slots
-        )
-
-        lines: list[str] = [
-            (
-                "mandatory WorkChunks "
-                "could not be placed"
-            ),
-            "",
-            (
-                "Plan horizon: "
-                f"{effective_from.isoformat()}"
-                " -> "
-                f"{horizon_end.isoformat()}"
-            ),
-            (
-                "Mandatory minutes: "
-                f"{total_mandatory_minutes}"
-            ),
-            (
-                "FreeSlot minutes: "
-                f"{total_free_minutes}"
-            ),
-            (
-                "Mandatory chunk count: "
-                f"{len(chunks)}"
-            ),
-            (
-                "FreeSlot count: "
-                f"{len(free_slots)}"
-            ),
-            "",
-            "MANDATORY CHUNKS:",
-        ]
-
-        for chunk in sorted(
-            chunks,
-            key=lambda value: (
-                (
-                    value.must_finish_before
-                    if (
-                        value.must_finish_before
-                        is not None
-                    )
-                    else datetime.max.replace(
-                        tzinfo=JST
-                    )
-                ),
-                value.study_target_id,
-                value.sequence_no,
-                value.chunk_id,
-            ),
-        ):
-            lines.append(
-
-                    f"- id={chunk.chunk_id}"
-                    f", target="
-                    f"{chunk.study_target_id}"
-                    f", kind={chunk.kind.value}"
-                    f", duration="
-                    f"{chunk.scheduled_duration_minutes}"
-                    f", mandatory="
-                    f"{chunk.mandatory}"
-                    f", not_before="
-                    f"{chunk.not_before}"
-                    f", must_finish_before="
-                    f"{chunk.must_finish_before}"
-                    f", range="
-                    f"{chunk.range_start}"
-                    "-"
-                    f"{chunk.range_end}"
-                    f", required_by_goals="
-                    f"{chunk.required_by_goal_ids}"
-
-            )
-
-        lines.append(
-            ""
-        )
-
-        lines.append(
-            "FREE SLOTS:"
-        )
-
-        for slot in sorted(
-            free_slots,
-            key=lambda value: (
-                value.start_at,
-                value.end_at,
-            ),
-        ):
-            duration = int(
-                (
-                    slot.end_at
-                    - slot.start_at
-                ).total_seconds()
-                // 60
-            )
-
-            lines.append(
-
-                    f"- {slot.start_at.isoformat()}"
-                    " -> "
-                    f"{slot.end_at.isoformat()}"
-                    f" ({duration} min)"
-
-            )
-
-        if (
-            total_mandatory_minutes
-            > total_free_minutes
-        ):
-            lines.extend(
-                [
-                    "",
-                    "DIAGNOSIS:",
-                    (
-                        "Total mandatory minutes "
-                        "exceed total 7-day "
-                        "FreeSlot capacity."
-                    ),
-                ]
-            )
-
-        else:
-            largest_chunk = max(
-                (
-                    chunk
-                    .scheduled_duration_minutes
-                    for chunk in chunks
-                ),
-                default=0,
-            )
-
-            largest_slot = max(
-                (
-                    int(
-                        (
-                            slot.end_at
-                            - slot.start_at
-                        ).total_seconds()
-                        // 60
-                    )
-                    for slot in free_slots
-                ),
-                default=0,
-            )
-
-            lines.extend(
-                [
-                    "",
-                    "DIAGNOSIS:",
-                    (
-                        "Total capacity is enough, "
-                        "so placement failed because "
-                        "of slot fragmentation, "
-                        "deadline/not_before constraints, "
-                        "Material precedence, "
-                        "or missing deterministic repair."
-                    ),
-                    (
-                        "Largest chunk: "
-                        f"{largest_chunk} min"
-                    ),
-                    (
-                        "Largest slot: "
-                        f"{largest_slot} min"
-                    ),
-                ]
-            )
-
-            if (
-                largest_chunk
-                > largest_slot
-            ):
-                lines.append(
-
-                        "At least one mandatory "
-                        "WorkChunk is larger than "
-                        "every available FreeSlot. "
-                        "WorkChunk splitting is required."
-
-                )
-
-        return "\n".join(
-            lines
         )
 
     def _build_learning_policy_minimum_chunks(
