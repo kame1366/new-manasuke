@@ -2251,3 +2251,91 @@ def test_unselected_bare_command_can_choose_group_instead_of_individual(tmp_path
     results = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
     assert len(results) == 3
     assert all(r.status == StudyResultStatus.NOT_DONE for r in results.values())
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_theme_goal_minutes_prompt_matches_active_goal_and_archived_history(tmp_path, monkeypatch, chat_api, archived):
+    _, api = chat_api
+    db, plan_id, _ = _seed(tmp_path)
+    target = next(t for t in StudyTargetRepository(db).list_active_by_participant(_USER) if t.kind == StudyTargetKind.THEME)
+    goal_id = GoalRepository(db).create(Goal(0, _USER, target.id, GoalType.TEST, "30分の目標",
+                                           _NOW + timedelta(days=3), Importance.MEDIUM, target_minutes=30))
+    if archived:
+        with transaction(db) as conn:
+            conn.execute("UPDATE goals SET archived_at=? WHERE id=?", (to_db_utc(_NOW), goal_id))
+    app = _app(db, monkeypatch)
+    _send(app, "/完了 英作文")
+    if archived:
+        assert "完了として記録したよ" in _messages(app)[-1]
+        result, = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id).values()
+        assert result.actual_minutes is None
+    else:
+        assert "時間を下から入力" in _messages(app)[-1]
+        assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+        next(widget for widget in app.sidebar.number_input if widget.label == "実際に取り組んだ時間（分）").set_value(30).run()
+        _click(app, "記録を保存")
+        result, = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id).values()
+        assert result.actual_minutes == 30
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_group_theme_after_achievement_or_archiving_does_not_require_minutes(tmp_path, archived):
+    db, plan_id, target_id, group = _seed_group(tmp_path, PlanningTimeMode.DAILY_TARGET, theme=True)
+    target_repo = StudyTargetRepository(db)
+    goal_id = GoalRepository(db).create(Goal(0, _USER, target_id, GoalType.TEST, "目標",
+                                           _NOW + timedelta(days=3), Importance.MEDIUM, target_minutes=30))
+    if not archived:
+        with transaction(db) as conn:
+            conn.execute("UPDATE study_targets SET continue_after_time_goal=1 WHERE id=?", (target_id,))
+    service = StudyResultService(db_path=db)
+    with pytest.raises(DomainValidationError, match="actual_minutes"):
+        service.record(participant_id=_USER, plan_item_id=group[0].id,
+                       status=StudyResultStatus.COMPLETED, now=_NOW)
+    first = service.record(participant_id=_USER, plan_item_id=group[0].id,
+                           status=StudyResultStatus.COMPLETED, actual_minutes=30, now=_NOW)
+    if archived:
+        with transaction(db) as conn:
+            conn.execute("UPDATE goals SET archived_at=? WHERE id=?", (to_db_utc(_NOW), goal_id))
+    assert not service.theme_requires_actual_minutes(participant_id=_USER, study_target_id=target_id)
+    assert not chat._requires_minutes(db, _USER, target_repo.get_by_id(_USER, target_id))
+    # Previous finite work still needs its time when removing it would reopen the goal.
+    assert service.theme_requires_actual_minutes(participant_id=_USER, study_target_id=target_id,
+                                                 previous_minutes=30) is (not archived)
+    remaining = service.record_group(participant_id=_USER, group=group,
+                                     unrecorded_ids=tuple(item.id for item in group[1:]),
+                                     status=StudyResultStatus.COMPLETED, now=_NOW)
+    assert [r.actual_minutes for r in remaining] == [None, None]
+    assert StudyResultRepository(db).sum_theme_actual_minutes_by_target(participant_id=_USER)[target_id] == 30
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=_USER, plan_item_id=group[0].id) == first
+    # An omitted actual_minutes retains the old recorded time on correction.
+    edited = service.correct(participant_id=_USER, plan_item_id=group[-1].id,
+                             status=StudyResultStatus.PARTIAL, actual_minutes=5, now=_NOW)
+    preserved = service.correct(participant_id=_USER, plan_item_id=group[-1].id,
+                                status=StudyResultStatus.COMPLETED, now=_NOW)
+    assert preserved.id == edited.id and preserved.actual_minutes == 5
+    assert StudyResultRepository(db).sum_theme_actual_minutes_by_target(participant_id=_USER)[target_id] == 35
+
+
+def test_settings_continuation_checkbox_only_for_theme_with_active_time_goal(tmp_path, monkeypatch):
+    db, _, _ = _seed(tmp_path)
+    target_repo = StudyTargetRepository(db)
+    theme = next(t for t in target_repo.list_active_by_participant(_USER) if t.kind == StudyTargetKind.THEME)
+    other = target_repo.create(StudyTarget(0, _USER, StudyTargetKind.THEME, "通常のテーマ"))
+    goal = GoalRepository(db).create(Goal(0, _USER, theme.id, GoalType.TEST, "時間目標",
+                                         _NOW + timedelta(days=3), Importance.MEDIUM, target_minutes=30))
+    app = _app(db, monkeypatch)
+    app.switch_page("pages/01_learning_settings.py").run()
+    selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
+    selector.set_value(other).run()
+    assert not any(widget.label == "時間目標の達成後も続ける" for widget in app.checkbox)
+    selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
+    selector.set_value(theme.id).run()
+    checkbox = next(widget for widget in app.checkbox if widget.label == "時間目標の達成後も続ける")
+    assert not checkbox.value
+    checkbox.set_value(True)
+    next(button for button in app.button if button.label == "変更を保存").click().run()
+    assert not app.exception and not app.error
+    assert target_repo.get_by_id(_USER, theme.id).continue_after_time_goal is True
+    assert [g.id for g in GoalRepository(db).list_active_by_participant(_USER)] == [goal]
+    assert target_repo.get_by_id(_USER, other).continue_after_time_goal is False

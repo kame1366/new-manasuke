@@ -16,6 +16,7 @@ from domain.enums import (
 )
 from domain.errors import DomainValidationError
 from domain.models import LearningPolicy, StudyTarget, StudyTargetRange
+from domain.theme_work import theme_time_goal_minutes
 from domain.time_rules import JST, now_jst
 from repositories.availability_repository import (
     AvailabilityConflictError,
@@ -23,10 +24,12 @@ from repositories.availability_repository import (
     AvailabilityRepository,
     EventKind,
 )
+from repositories.goal_repository import GoalRepository
 from repositories.learning_policy_repository import (
     LearningPolicyRepository,
 )
 from repositories.participant_repository import ParticipantRepository
+from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
@@ -244,6 +247,9 @@ try:
             participant_id
         )
     )
+
+    active_goals = GoalRepository(db_path).list_active_by_participant(participant_id)
+    theme_completed = StudyResultRepository(db_path).sum_theme_actual_minutes_by_target(participant_id=participant_id)
 
     policies = (
         learning_policy_repository
@@ -682,6 +688,18 @@ with tab_targets:
                     st.write(f"学習範囲：{ranges_text}")
             else:
                 st.caption("テーマ")
+                time_goal = theme_time_goal_minutes(target, active_goals)
+                if time_goal is None:
+                    st.caption("継続学習。完了記録は予定1件の結果です。")
+                else:
+                    completed = theme_completed.get(target.id, 0)
+                    st.caption(f"時間目標：実績 {completed}分／{time_goal}分")
+                    if target.continue_after_time_goal:
+                        st.caption("時間目標の達成後も継続します。")
+                    elif completed >= time_goal:
+                        st.caption("時間目標を達成済みのため、次の計画への自動配分は終了しています。編集から継続を選べます。")
+                    else:
+                        st.caption("時間目標を達成すると自動配分を終了します。")
 
             if target.note:
                 st.caption(target.note)
@@ -843,10 +861,24 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
                     key=f"{form_prefix}_priority",
                 )
 
+                new_continuation = None
+                if selected_target.kind == StudyTargetKind.THEME:
+                    time_goal = theme_time_goal_minutes(selected_target, active_goals)
+                    if time_goal is not None:
+                        st.caption(f"時間目標：実績 {theme_completed.get(selected_target.id, 0)}分／{time_goal}分")
+                        new_continuation = st.checkbox(
+                            "時間目標の達成後も続ける",
+                            value=selected_target.continue_after_time_goal,
+                            key=f"{form_prefix}_continue_after_time_goal",
+                            help="達成前は残りの時間と目標の期限を使います。実績で時間目標を満たしたあとも、継続テーマとして新しい予定を作ります。",
+                        )
+
                 new_has_deadline = st.checkbox(
                     "達成期限を設定する",
                     value=selected_target.deadline_date is not None,
                     key=f"{form_prefix}_has_deadline",
+                    help="計画の配分に使う期限です。テーマの予定1件の完了記録とは別に扱います。"
+                    if selected_target.kind == StudyTargetKind.THEME else None,
                 )
                 new_deadline_date = None
                 if new_has_deadline:
@@ -880,6 +912,7 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
                         deadline_date=new_deadline_date,
                         estimated_minutes_per_unit=new_estimate,
                         policy=updated_policy,
+                        continue_after_time_goal=new_continuation,
                         expected_version=st.session_state[
                             edit_version_key
                         ],

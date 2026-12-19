@@ -11,6 +11,7 @@ from domain.models import (
     LearningPolicy,
     StudyTarget,
 )
+from domain.theme_work import theme_remaining_minutes
 from domain.time_rules import to_jst
 from planning.free_slot_builder import FreeSlot
 from planning.work_chunk_builder import (
@@ -437,35 +438,18 @@ class OptionalAllocationContextBuilder:
                     THEME_MINIMUM_OPTIONAL_MINUTES
                 )
 
-                target_minutes_values = [
-                    goal.target_minutes
-                    for goal
-                    in goals_by_target.get(
-                        target.id,
-                        [],
-                    )
-                    if (
-                        goal.target_minutes
-                        is not None
-                    )
-                ]
-
-                if target_minutes_values:
-                    completed = (
-                        theme_completed.get(
-                            target.id,
-                            0,
-                        )
-                    )
-
-                    remaining_target_minutes = max(
-                        0,
-                        max(
-                            target_minutes_values
-                        )
-                        - completed
-                        - mandatory_minutes,
-                    )
+                remaining = theme_remaining_minutes(
+                    target, goals_by_target.get(target.id, []), theme_completed.get(target.id, 0),
+                )
+                if remaining is not None:
+                    # Planned work does not attain an actual goal. It only
+                    # reduces the remaining amount to offer in this plan.
+                    remaining_target_minutes = max(0, remaining - sum(
+                        chunk.theme_minute_end - chunk.theme_minute_start
+                        for chunk in mandatory_chunks
+                        if chunk.mandatory and chunk.study_target_id == target.id
+                        and chunk.kind == StudyTargetKind.THEME
+                    ))
 
                     maximum_optional = min(
                         self._capacity_in_slots(

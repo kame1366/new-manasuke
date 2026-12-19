@@ -12,6 +12,7 @@ from domain.enums import (
     PlanItemOrigin,
     PlanningTimeMode,
     PlanOperationType,
+    StudyTargetKind,
 )
 from domain.time_rules import now_jst, to_jst
 from planning.target_coverage import TargetWorkState, target_work_state
@@ -571,6 +572,13 @@ except Exception:
     st.stop()
 
 
+try:
+    plan_results = StudyResultRepository(db_path).list_plan_results(participant_id=participant_id, plan_id=plan.id)
+except Exception:
+    logger.exception("Failed to load recorded plan outcomes")
+    plan_results = None
+
+
 targets_by_id = {
     target.id: target
     for target in study_targets
@@ -658,12 +666,27 @@ with st.container(border=True):
                 message = f"{names[target.id]}｜予定 {count}件（{details}）"
                 if target.archived_at is not None:
                     message += "・現在はアーカイブ済み"
+                elif target.kind == StudyTargetKind.THEME:
+                    if plan_results is not None:
+                        target_items = [item for item in visible_items if item.study_target_id == target.id and not item.is_cancelled]
+                        recorded = sum(item.id in plan_results for item in target_items)
+                        if recorded:
+                            message += f"・記録済み {recorded}件"
+                        upcoming = [item.study_date or to_jst(item.start_at).date() for item in target_items
+                                    if item.id not in plan_results and (
+                                        item.study_date >= now.date() if item.study_date is not None else item.start_at >= now
+                                    )]
+                        if upcoming:
+                            first = min(upcoming)
+                            message += f"・次の予定 {first.month}/{first.day}"
+                    if work_states.get(target.id) == TargetWorkState.COMPLETED:
+                        message += "・時間目標を達成済み"
             else:
                 message = f"{names[target.id]}｜予定 0件"
                 if summary and summary.cancelled_count:
                     message += f"（取消 {summary.cancelled_count}件）"
                 if work_states.get(target.id) == TargetWorkState.COMPLETED:
-                    message += "・現在は完了済み"
+                    message += "・時間目標を達成したため今回の追加予定なし" if target.kind == StudyTargetKind.THEME else "・現在は完了済み"
                 elif work_states.get(target.id) == TargetWorkState.ARCHIVED:
                     message += "・現在はアーカイブ済み"
                 elif plan.source_planning_data_version != version_status.current_version:
@@ -754,6 +777,9 @@ for day_offset in range((end_date - start_date).days + 1):
                     st.caption(
                         f"{sum(entry.planned_minutes for entry in group)}分"
                     )
+                recorded = sum(entry.id in plan_results for entry in group) if plan_results is not None else 0
+                if recorded:
+                    st.caption("この予定は記録済み" if len(group) == 1 else f"記録済み {recorded}/{len(group)}件")
                 if can_select_chat_task and not item.is_cancelled:
                     if len(group) == 1:
                         st.button(

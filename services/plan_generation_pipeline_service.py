@@ -58,6 +58,7 @@ from domain.models import (
     StudyTarget,
 )
 from domain.plan_item_grouping import scheduled_remainder_sources
+from domain.theme_work import theme_remaining_minutes
 from domain.time_rules import (
     JST,
     ensure_aware,
@@ -1585,6 +1586,7 @@ class PlanGenerationPipelineService:
                     prepared
                     .horizon_end
                 ),
+                goals=prepared.source.goals,
                 existing_mandatory_chunks=(
                     mandatory_chunks
                 ),
@@ -1856,6 +1858,7 @@ class PlanGenerationPipelineService:
         remaining_work = daily_candidates(
             prepared.work_segments, prepared.source.study_targets,
             prepared.source.goals, start, end, effective_from=prepared.effective_from,
+            theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
         )
         required_target_ids = self._required_target_ids(prepared)
         fixed_target_ids = {item.study_target_id for item in prepared.carried_items}
@@ -1893,6 +1896,7 @@ class PlanGenerationPipelineService:
             tuple(mandatory_chunks) + tuple(optional_chunks),
             prepared.source.study_targets,
             prepared.source.goals,
+            theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
         )
 
         requested = self._study_targets_by_day(prepared)
@@ -2170,6 +2174,7 @@ class PlanGenerationPipelineService:
             end,
             effective_from=prepared.effective_from,
             recurring_budget=sum(requested.values()),
+            theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
         )
         daily_target = (
             prepared.source.daily_target_minutes
@@ -3588,6 +3593,7 @@ class PlanGenerationPipelineService:
         effective_from: datetime,
         horizon_end: datetime,
         existing_mandatory_chunks: Sequence[WorkChunk],
+        goals: Sequence[Goal] = (),
     ) -> list[WorkChunk]:
         """LearningPolicyの最低条件をPython側のHard workとして構築する。"""
         ensure_aware(effective_from)
@@ -3670,17 +3676,21 @@ class PlanGenerationPipelineService:
                     units_used += unit_count
 
             elif target.kind == StudyTargetKind.THEME:
-                start = theme_completed_minutes_by_target.get(target.id, 0)
-                start = max(start, existing_theme_ends.get(target.id, 0))
+                completed = theme_completed_minutes_by_target.get(target.id, 0)
+                remaining = theme_remaining_minutes(target, goals, completed)
+                start = max(completed, existing_theme_ends.get(target.id, 0))
                 for session_index in range(session_count):
-                    end = start + session_minutes
+                    amount = session_minutes if remaining is None else min(session_minutes, completed + remaining - start)
+                    if amount <= 0:
+                        break
+                    end = start + amount
                     result.append(
                         WorkChunk(
                             chunk_id=f"{target.id}:POLICY:{session_index + 1}",
                             study_target_id=target.id,
                             kind=StudyTargetKind.THEME,
-                            estimated_minutes=float(session_minutes),
-                            scheduled_duration_minutes=session_minutes,
+                            estimated_minutes=float(amount),
+                            scheduled_duration_minutes=scheduled_duration_minutes(amount),
                             sequence_no=1000 + session_index,
                             mandatory=True,
                             required_by_goal_ids=(),

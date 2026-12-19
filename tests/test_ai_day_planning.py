@@ -1792,3 +1792,196 @@ def test_long_deadline_and_fixed_item_coverage_survive_replan(tmp_path, monkeypa
     assert {i.study_target_id for i in planned} == {material, theme}
     assert sum(i.range_end - i.range_start + 1 for i in planned if i.study_target_id == material) < 50
     assert len(calls) == 2
+
+
+def _theme_only_database(tmp_path, mode, *, daily_target=30, deadline_date=None):
+    db, material = setup(tmp_path, mode, deadline=False, units=1, target_minutes=daily_target)
+    with transaction(db) as conn:
+        conn.execute("UPDATE study_targets SET next_position=2 WHERE id=?", (material,))
+    theme = StudyTargetRepository(db).create(StudyTarget(
+        0, PID, StudyTargetKind.THEME, "英語予習", deadline_date=deadline_date,
+    ))
+    return db, theme
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+@pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
+@pytest.mark.parametrize("actual_minutes", [None, 30])
+@pytest.mark.parametrize("dated", [False, True])
+def test_recurring_theme_remains_after_record_and_later_week(tmp_path, monkeypatch, mode, operation, actual_minutes, dated):
+    from domain.enums import StudyResultStatus
+    from repositories.study_result_repository import StudyResultRepository
+    from services.study_result_service import StudyResultService
+
+    db, theme = _theme_only_database(tmp_path, mode, deadline_date=NOW.date()+timedelta(days=3) if dated else None)
+    service = PlanGenerationApplicationService(db_path=db)
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == {theme}
+        assert {candidate["target_id"] for candidate in payload["candidates"]} == {theme}
+        return {"allocations": payload["reference_allocations"]}
+    calls = mock_sdk(monkeypatch, decide)
+    initial = generate(db).plan
+    item = items(db, initial)[0]
+    recorded_at = item.end_at or NOW + timedelta(minutes=30)
+    result = StudyResultService(db_path=db).record(participant_id=PID, plan_item_id=item.id,
+        status=StudyResultStatus.COMPLETED, actual_minutes=actual_minutes, now=recorded_at)
+    updated = service.generate(participant_id=PID, operation_type=operation, now=recorded_at).plan
+    assert {i.study_target_id for i in items(db, updated)} == {theme}
+    assert updated.version_no == initial.version_no + 1
+    if mode == PlanningTimeMode.DAILY_TARGET and not dated:
+        if operation == PlanOperationType.REPLAN_NOW:
+            day = recorded_at.date().isoformat()
+            assert calls[-1]["study_target_minutes_by_day"][day] == 0
+            assert all(i.study_date > recorded_at.date() for i in items(db, updated))
+        else:
+            assert calls[-1]["study_target_minutes_by_day"][calls[-1]["days"][0]] == 30
+    next_week = service.generate(participant_id=PID, operation_type=operation,
+                                 now=recorded_at + timedelta(days=8)).plan
+    assert {i.study_target_id for i in items(db, next_week)} == {theme}
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=PID, plan_item_id=item.id) == result
+    assert len(StudyResultRepository(db).list_plan_results(participant_id=PID, plan_id=initial.id)) == 1
+    assert not StudyResultRepository(db).list_plan_results(participant_id=PID, plan_id=updated.id)
+    assert StudyTargetRepository(db).get_by_id(PID, theme).archived_at is None
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+@pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
+@pytest.mark.parametrize("continue_after", [False, True])
+def test_finite_theme_residual_and_explicit_continuation_with_correction(tmp_path, monkeypatch, mode, operation, continue_after):
+    from domain.enums import StudyResultStatus
+    from domain.models import LearningPolicy
+    from repositories.participant_repository import ParticipantRepository
+    from repositories.study_result_repository import StudyResultRepository
+    from services.study_result_service import StudyResultService
+    from services.study_target_settings_service import StudyTargetSettingsService
+
+    db, theme = _theme_only_database(tmp_path, mode, daily_target=60)
+    target_repo = StudyTargetRepository(db)
+    goal_id = GoalRepository(db).create(Goal(0, PID, theme, GoalType.TEST, "30分の目標",
+                                             NOW + timedelta(days=3), Importance.MEDIUM, target_minutes=30))
+    result_repo = StudyResultRepository(db)
+    generator = PlanGenerationApplicationService(db_path=db)
+    results = StudyResultService(db_path=db)
+    calls = mock_sdk(monkeypatch, lambda payload: {"allocations": payload["reference_allocations"]})
+    initial = generate(db).plan
+    assert sum(c["amount"] for c in calls[-1]["candidates"]) == 30
+    item = items(db, initial)[0]
+    recorded_at = item.end_at or NOW + timedelta(minutes=30)
+    original = results.record(participant_id=PID, plan_item_id=item.id, status=StudyResultStatus.COMPLETED,
+                              actual_minutes=10, now=recorded_at)
+    assert target_repo.get_by_id(PID, theme).continue_after_time_goal is False
+    if continue_after:
+        target = target_repo.get_by_id(PID, theme)
+        version = ParticipantRepository(db).get_planning_data_version(PID)
+        StudyTargetSettingsService(db).update_settings(
+            participant_id=PID, study_target_id=theme, title=target.title, note=target.note,
+            deadline_date=target.deadline_date, estimated_minutes_per_unit=None,
+            policy=LearningPolicy.default_for_target(target), expected_version=version,
+            continue_after_time_goal=True,
+        )
+        assert ParticipantRepository(db).get_planning_data_version(PID) == version + 1
+        assert result_repo.get_by_plan_item(participant_id=PID, plan_item_id=item.id) == original
+    def replan():
+        return generator.generate(participant_id=PID, operation_type=operation, now=recorded_at).plan
+    first = replan()
+    assert sum(c["amount"] for c in calls[-1]["candidates"]) == 20
+    assert not any(c.get("recurring") for c in calls[-1]["candidates"])
+    assert all(i.study_target_id == theme for i in items(db, first))
+    results.correct(participant_id=PID, plan_item_id=item.id, status=StudyResultStatus.PARTIAL,
+                    actual_minutes=30, now=recorded_at)
+    count = len(calls)
+    attained = replan()
+    assert result_repo.sum_theme_actual_minutes_by_target(participant_id=PID)[theme] == 30
+    if continue_after:
+        assert len(calls) == count + 1
+        assert {i.study_target_id for i in items(db, attained)} == {theme}
+        assert all(c.get("recurring") for c in calls[-1]["candidates"])
+        assert not results.theme_requires_actual_minutes(participant_id=PID, study_target_id=theme)
+    else:
+        assert len(calls) == count
+        assert not items(db, attained)
+        with connect(db) as conn:
+            row = conn.execute("SELECT status,error_type FROM ai_interactions ORDER BY id DESC LIMIT 1").fetchone()
+        assert tuple(row) == ("SKIPPED", "NO_ALLOCATABLE_WORK")
+    results.correct(participant_id=PID, plan_item_id=item.id, status=StudyResultStatus.PARTIAL,
+                    actual_minutes=25, now=recorded_at)
+    residual = replan()
+    assert sum(c["amount"] for c in calls[-1]["candidates"]) == 5
+    assert not any(c.get("recurring") for c in calls[-1]["candidates"])
+    assert {i.study_target_id for i in items(db, residual)} == {theme}
+    assert result_repo.sum_theme_actual_minutes_by_target(participant_id=PID)[theme] == 25
+    assert result_repo.get_by_plan_item(participant_id=PID, plan_item_id=item.id).id == original.id
+    assert results.theme_requires_actual_minutes(participant_id=PID, study_target_id=theme)
+    assert [g.id for g in GoalRepository(db).list_active_by_participant(PID)] == [goal_id]
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM study_result_revisions").fetchone()[0] == 2
+    assert target_repo.get_by_id(PID, theme).continue_after_time_goal == continue_after
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_theme_result_change_during_generation_preserves_prior_plan(tmp_path, monkeypatch, mode):
+    from domain.enums import StudyResultStatus
+    from repositories.study_result_repository import StudyResultRepository
+    from services.study_result_service import StudyResultService
+
+    db, theme = _theme_only_database(tmp_path, mode)
+    mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
+    initial = generate(db).plan
+    item = items(db, initial)[0]
+    now = item.end_at or NOW + timedelta(minutes=10)
+    def decide(payload):
+        StudyResultService(db_path=db).record(participant_id=PID, plan_item_id=item.id,
+            status=StudyResultStatus.COMPLETED, actual_minutes=30, now=now)
+        return {"allocations": payload["reference_allocations"]}
+    calls = mock_sdk(monkeypatch, decide)
+    with pytest.raises(PlanningDataChangedError):
+        PlanGenerationApplicationService(db_path=db).generate(
+            participant_id=PID, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now,
+        )
+    assert len(calls) == 1
+    assert PlanRepository(db).list_by_participant(PID) == [initial]
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=PID, plan_item_id=item.id).actual_minutes == 30
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_continued_goal_with_new_finite_goal_and_ai_omission(tmp_path, monkeypatch, mode):
+    from domain.enums import StudyResultStatus
+    from domain.models import LearningPolicy
+    from repositories.participant_repository import ParticipantRepository
+    from services.study_result_service import StudyResultService
+    from services.study_target_settings_service import StudyTargetSettingsService
+
+    db, theme = _theme_only_database(tmp_path, mode, daily_target=60)
+    goal_repo = GoalRepository(db)
+    first_goal = goal_repo.create(Goal(0, PID, theme, GoalType.TEST, "30分の目標",
+                                      NOW+timedelta(days=2), Importance.MEDIUM, target_minutes=30))
+    target = StudyTargetRepository(db).get_by_id(PID, theme)
+    StudyTargetSettingsService(db).update_settings(
+        participant_id=PID, study_target_id=theme, title=target.title, note=None,
+        deadline_date=None, estimated_minutes_per_unit=None, policy=LearningPolicy.default_for_target(target),
+        expected_version=ParticipantRepository(db).get_planning_data_version(PID), continue_after_time_goal=True,
+    )
+    mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
+    initial = generate(db).plan
+    item = items(db, initial)[0]
+    now = item.end_at or NOW + timedelta(minutes=30)
+    StudyResultService(db_path=db).record(participant_id=PID, plan_item_id=item.id,
+                                          status=StudyResultStatus.COMPLETED, actual_minutes=30, now=now)
+    service = PlanGenerationApplicationService(db_path=db)
+    calls = mock_sdk(monkeypatch, lambda p: {"allocations": []})
+    ongoing = service.generate(participant_id=PID, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now).plan
+    assert len(calls) == 2 and {i.study_target_id for i in items(db, ongoing)} == {theme}
+    assert all(c.get("recurring") for c in calls[0]["candidates"])
+    with connect(db) as conn:
+        assert conn.execute("SELECT error_type FROM ai_interactions ORDER BY id DESC LIMIT 1").fetchone()[0] == "VALIDATED_REFERENCE_FALLBACK"
+    new_goal = goal_repo.create(Goal(0, PID, theme, GoalType.TEST, "追加の目標",
+                                     NOW+timedelta(days=4), Importance.MEDIUM, target_minutes=50))
+    def decide(payload):
+        assert sum(c["amount"] for c in payload["candidates"]) == 20
+        assert not any(c.get("recurring") for c in payload["candidates"])
+        return {"allocations": payload["reference_allocations"]}
+    calls = mock_sdk(monkeypatch, decide)
+    new_plan = service.generate(participant_id=PID, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now).plan
+    assert len(calls) == 1 and {i.study_target_id for i in items(db, new_plan)} == {theme}
+    assert {g.id for g in goal_repo.list_active_by_participant(PID)} == {first_goal, new_goal}

@@ -7,6 +7,7 @@ from typing import TypeAlias
 from domain.enums import StudyTargetKind
 from domain.errors import DomainValidationError
 from domain.models import Goal, StudyTarget
+from domain.theme_work import theme_remaining_minutes
 
 
 @dataclass(
@@ -709,7 +710,12 @@ class WorkSegmentBuilder:
         goals: Sequence[Goal],
         completed_minutes: int,
     ) -> list[WorkSegment]:
-        if not goals:
+        goals = [goal for goal in goals if goal.archived_at is None]
+        if not goals or (
+            target.continue_after_time_goal
+            and any(goal.target_minutes is not None for goal in goals)
+            and theme_remaining_minutes(target, goals, completed_minutes) is None
+        ):
             start = max(completed_minutes, 0)
             end = start + 30
             return [

@@ -25,7 +25,6 @@ from planning.study_result_errors import (
     StudyResultCorrectionLockedError,
     StudyResultCorrectionOrderError,
 )
-from repositories.goal_repository import GoalRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -405,12 +404,12 @@ def _handle_schedule(
     return True
 
 
-def _requires_minutes(db_path: Path, participant_id: str, target: StudyTarget) -> bool:
-    return target.kind == StudyTargetKind.THEME and any(
-        goal.study_target_id == target.id and goal.target_minutes is not None
-        for goal in GoalRepository(db_path).list_by_participant(participant_id)
+def _requires_minutes(
+    db_path: Path, participant_id: str, target: StudyTarget, *, previous_minutes: int | None = None,
+) -> bool:
+    return target.kind == StudyTargetKind.THEME and StudyResultService(db_path=db_path).theme_requires_actual_minutes(
+        participant_id=participant_id, study_target_id=target.id, previous_minutes=previous_minutes,
     )
-
 
 def _queue_prompt(participant_id: str) -> None:
     # Streamlit calls on_submit for the widget event, before running the page.
@@ -537,13 +536,15 @@ def _reply_already_recorded(participant_id: str) -> None:
     _append_message(
         participant_id,
         "assistant",
-        "このタスクはすでに記録があるよ。修正するなら「/記録の訂正」を送ってね。",
+        "この予定はすでに記録があるよ。修正するなら「/記録の訂正」を送ってね。",
     )
 
 
 def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> str:
     work = format_plan_item_work(item=item, target=target)
     if result.status == StudyResultStatus.COMPLETED:
+        if target.kind == StudyTargetKind.THEME:
+            return f"{work}の予定を完了として記録したよ。おつかれさま！"
         return f"{work}を完了として記録したよ。おつかれさま！"
     if result.status == StudyResultStatus.PARTIAL:
         actual_end_position = result.actual_end_position
@@ -1155,7 +1156,7 @@ def _result_fields(
             key=f"{key}_position",
         )
     if target.kind == StudyTargetKind.THEME:
-        required = _requires_minutes(db_path, participant_id, target)
+        required = _requires_minutes(db_path, participant_id, target, previous_minutes=proposed_minutes)
         if required or st.checkbox(
             "実際に取り組んだ時間も記録する",
             value=proposed_minutes is not None,

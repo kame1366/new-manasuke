@@ -53,12 +53,15 @@ class StudyTarget:
 
     archived_at: datetime | None = None
     deadline_date: date | None = None
+    continue_after_time_goal: bool = False
 
     def __post_init__(self):
         if not self.title.strip():
             raise ValueError("title must not be empty")
 
         if self.kind == StudyTargetKind.MATERIAL:
+            if self.continue_after_time_goal:
+                raise ValueError("Only themes can continue after a time goal")
             if self.unit_type is None:
                 raise ValueError(
                     "MATERIAL requires unit_type"

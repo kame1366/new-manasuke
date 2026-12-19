@@ -189,6 +189,7 @@ class StudyTargetSettingsService:
         estimated_minutes_per_unit: float | None,
         policy: LearningPolicy,
         expected_version: int,
+        continue_after_time_goal: bool | None = None,
     ) -> None:
         """学習タスクの基本情報と学習方針を一括更新する。"""
 
@@ -236,7 +237,7 @@ class StudyTargetSettingsService:
 
             row = connection.execute(
                 """
-                SELECT kind
+                SELECT kind, continue_after_time_goal
                 FROM study_targets
                 WHERE id = ?
                   AND participant_id = ?
@@ -250,6 +251,19 @@ class StudyTargetSettingsService:
                 )
 
             kind = StudyTargetKind(row["kind"])
+            continuation = bool(row["continue_after_time_goal"])
+            if continue_after_time_goal is not None:
+                if continue_after_time_goal and kind != StudyTargetKind.THEME:
+                    raise ValueError("時間目標の達成後の継続はテーマだけに設定できます。")
+                if continue_after_time_goal and not continuation:
+                    active_goal = connection.execute(
+                        """SELECT 1 FROM goals WHERE participant_id = ? AND study_target_id = ?
+                           AND archived_at IS NULL AND target_minutes IS NOT NULL LIMIT 1""",
+                        (participant_id, study_target_id),
+                    ).fetchone()
+                    if active_goal is None:
+                        raise ValueError("有効な時間目標があるテーマに設定してください。")
+                continuation = continue_after_time_goal
 
             if kind == StudyTargetKind.MATERIAL:
                 estimate = estimated_minutes_per_unit
@@ -280,6 +294,7 @@ class StudyTargetSettingsService:
                     note = ?,
                     deadline_date = ?,
                     estimated_minutes_per_unit = ?,
+                    continue_after_time_goal = ?,
                     updated_at = ?
                 WHERE id = ?
                   AND participant_id = ?
@@ -293,6 +308,7 @@ class StudyTargetSettingsService:
                         else None
                     ),
                     estimate,
+                    int(continuation),
                     now_text,
                     study_target_id,
                     participant_id,

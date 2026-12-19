@@ -6,6 +6,7 @@ from enum import StrEnum
 from ai.errors import AITargetCoverageError
 from domain.enums import StudyTargetKind
 from domain.models import Goal, StudyTarget
+from domain.theme_work import theme_remaining_minutes
 
 
 class TargetWorkState(StrEnum):
@@ -33,7 +34,7 @@ def target_work_state(
                   and g.archived_at is None and g.target_minutes is not None]
     if any(minutes < 0 for minutes in quantified):
         return TargetWorkState.INVALID
-    if quantified and max(quantified) <= theme_completed.get(target.id, 0):
+    if theme_remaining_minutes(target, goals, theme_completed.get(target.id, 0)) == 0:
         return TargetWorkState.COMPLETED
     return TargetWorkState.REMAINING
 

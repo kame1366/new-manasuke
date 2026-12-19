@@ -681,10 +681,17 @@ class StudyResultRepository:
         time_feeling: str | None,
         memo: str | None,
         now: datetime,
+        expected_snapshot: str | None = None,
+        expected_planning_data_version: int | None = None,
     ) -> StudyResult:
-        with transaction(
-            self._db_path
-        ) as connection:
+        with transaction(self._db_path, immediate=True) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
+            if expected_planning_data_version is not None:
+                participant = connection.execute(
+                    "SELECT planning_data_version FROM participants WHERE id = ?", (participant_id,)
+                ).fetchone()
+                if participant is None or participant["planning_data_version"] != expected_planning_data_version:
+                    raise PlanningDataChangedError("Study settings changed before theme result save")
             self._assert_plan_item_owned(
                 connection,
                 participant_id=(
@@ -963,6 +970,8 @@ class StudyResultRepository:
         time_feeling: str | None,
         memo: str | None,
         now: datetime,
+        expected_snapshot: str | None = None,
+        expected_planning_data_version: int | None = None,
     ) -> StudyResult:
         updated = StudyResult(
             id=previous.id,
@@ -986,9 +995,14 @@ class StudyResultRepository:
             memo=memo,
         )
 
-        with transaction(
-            self._db_path
-        ) as connection:
+        with transaction(self._db_path, immediate=True) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
+            if expected_planning_data_version is not None:
+                participant = connection.execute(
+                    "SELECT planning_data_version FROM participants WHERE id = ?", (participant_id,)
+                ).fetchone()
+                if participant is None or participant["planning_data_version"] != expected_planning_data_version:
+                    raise PlanningDataChangedError("Study settings changed before theme result save")
             self._assert_result_current(
                 connection,
                 previous,

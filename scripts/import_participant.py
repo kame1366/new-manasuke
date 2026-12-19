@@ -343,6 +343,10 @@ def import_participant(
                 for raw_range in ranges_raw
             ]
 
+            continuation = item.get("continue_after_time_goal", False)
+            if not isinstance(continuation, bool):
+                raise ValueError("continue_after_time_goal must be a boolean")
+
             target = StudyTarget(
                 id=0,
                 participant_id=participant_id,
@@ -372,6 +376,7 @@ def import_participant(
                 ),
                 note=item.get("note"),
                 ranges=ranges,
+                continue_after_time_goal=continuation,
             )
 
             target_id = (

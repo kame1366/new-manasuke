@@ -740,9 +740,9 @@ def test_weekly_coverage_summary_includes_later_days_and_selected_version(tmp_pa
     assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
     captions = {c.value for c in app.caption}
     assert "数学リベンジャーズ｜予定 1件（12/19）" in captions
-    assert "サイドリーダー｜予定 1件（12/20）" in captions
-    assert "数学予習｜予定 1件（12/21）" in captions
-    assert "英語予習｜予定 1件（12/22）" in captions
+    assert "サイドリーダー｜予定 1件（12/20）・次の予定 12/20" in captions
+    assert "数学予習｜予定 1件（12/21）・次の予定 12/21" in captions
+    assert "英語予習｜予定 1件（12/22）・次の予定 12/22" in captions
     assert any(f"計画の版：{plan.version_no}" in c for c in captions)
 
 

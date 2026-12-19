@@ -81,10 +81,11 @@ class StudyTargetRepository:
                 estimated_minutes_per_unit,
                 note,
                 deadline_date,
+                continue_after_time_goal,
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 participant_id,
@@ -103,6 +104,7 @@ class StudyTargetRepository:
                     if target.deadline_date is not None
                     else None
                 ),
+                int(target.continue_after_time_goal),
                 now_text,
                 now_text,
             ),
@@ -161,6 +163,7 @@ class StudyTargetRepository:
                     estimated_minutes_per_unit,
                     note,
                     deadline_date,
+                    continue_after_time_goal,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -210,6 +213,7 @@ class StudyTargetRepository:
                     estimated_minutes_per_unit,
                     note,
                     deadline_date,
+                    continue_after_time_goal,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -324,6 +328,7 @@ class StudyTargetRepository:
                 else None
             ),
             ranges=ranges,
+            continue_after_time_goal=bool(row["continue_after_time_goal"]),
             archived_at=(
                 from_db_utc(row["archived_at"])
                 if row["archived_at"] is not None

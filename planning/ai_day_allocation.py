@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
@@ -17,6 +17,7 @@ from ai.errors import (
 )
 from domain.enums import StudyTargetKind
 from domain.models import Goal, StudyTarget
+from domain.theme_work import theme_remaining_minutes
 from domain.time_rules import floor_to_5_minutes, to_jst
 from planning.daily_plan_allocator import DailyPlanTask, _goal_deadline_date
 from planning.free_slot_builder import FreeSlot
@@ -90,10 +91,15 @@ def daily_candidates(
     *,
     effective_from: datetime | None = None,
     recurring_budget: int = 30,
+    theme_completed_minutes_by_target: Mapping[int, int] | None = None,
 ) -> list[Candidate]:
     goal_by_id = {goal.id: goal for goal in goals}
+    completed = theme_completed_minutes_by_target or {}
     candidates = []
     for target in targets:
+        continuing_theme = target.kind == StudyTargetKind.THEME and (
+            theme_remaining_minutes(target, goals, completed.get(target.id, 0)) is None
+        )
         target_segments = [
             segment for segment in segments if segment.study_target_id == target.id
         ]
@@ -159,17 +165,12 @@ def daily_candidates(
                     )
                 )
                 work.append((None, segment.theme_minutes, 1.0, deadline, overdue))
-        recurring = (
-            target.kind == StudyTargetKind.THEME and target.deadline_date is None
-            and not any(goal.study_target_id == target.id and goal.target_minutes is not None for goal in goals)
-        )
+        recurring = continuing_theme and target.deadline_date is None
         if recurring:
             # An open-ended preparation/practice theme is recurring study, not
             # a finite 30-minute remainder for the whole week.
             work = [(None, max(30, recurring_budget), 1.0, None, False)]
-        elif target.kind == StudyTargetKind.THEME and not work and not any(
-            goal.study_target_id == target.id and goal.target_minutes is not None for goal in goals
-        ):
+        elif continuing_theme and not work:
             overdue = target.deadline_date is not None and target.deadline_date < start
             work = [(None, 30, 1.0, target.deadline_date, overdue)]
         for first, amount, minutes_per_unit, deadline, overdue in work:
@@ -192,9 +193,11 @@ def daily_candidates(
 
 
 def detailed_candidates(
-    chunks: Sequence[WorkChunk], targets: Sequence[StudyTarget], goals: Sequence[Goal]
+    chunks: Sequence[WorkChunk], targets: Sequence[StudyTarget], goals: Sequence[Goal],
+    *, theme_completed_minutes_by_target: Mapping[int, int] | None = None,
 ) -> list[Candidate]:
     targets_by_id = {t.id: t for t in targets}
+    completed = theme_completed_minutes_by_target or {}
     goals_by_id = {g.id: g for g in goals}
     candidates = []
     positions = {
@@ -250,7 +253,7 @@ def detailed_candidates(
                 actual_deadline,
                 recurring=(
                     not material and target_deadline is None
-                    and not any(g.study_target_id == chunk.study_target_id and g.target_minutes is not None for g in goals)
+                    and theme_remaining_minutes(targets_by_id[chunk.study_target_id], goals, completed.get(chunk.study_target_id, 0)) is None
                     and not chunk.mandatory
                 ),
             )

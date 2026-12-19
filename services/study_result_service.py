@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import EllipsisType
 
 from db.connection import connect
 from domain.enums import (
@@ -20,6 +21,7 @@ from domain.plan_item_grouping import (
     group_adjacent_plan_items,
     scheduled_remainder_sources,
 )
+from domain.theme_work import theme_requires_actual_minutes
 from domain.time_rules import (
     ensure_aware,
 )
@@ -272,9 +274,10 @@ class StudyResultService:
                     "actual_end_position"
                 )
 
+            snapshot, version = self._theme_result_context(participant_id)
             requires_actual_minutes = (
                 self
-                ._theme_requires_actual_minutes(
+                .theme_requires_actual_minutes(
                     participant_id=(
                         participant_id
                     ),
@@ -314,7 +317,7 @@ class StudyResultService:
                         time_feeling
                     ),
                     memo=memo,
-                    now=now,
+                    now=now, expected_snapshot=snapshot, expected_planning_data_version=version,
                 )
             )
 
@@ -437,7 +440,7 @@ class StudyResultService:
                 target=target, new_next_position=next_position, candidates=candidates,
             )
         else:
-            required = self._theme_requires_actual_minutes(
+            required = self.theme_requires_actual_minutes(
                 participant_id=participant_id, study_target_id=target.id,
             )
             if actual_minutes is not None and actual_minutes < 0:
@@ -488,9 +491,7 @@ class StudyResultService:
         actual_end_position: (
             int | None
         ) = None,
-        actual_minutes: (
-            int | None
-        ) = None,
+        actual_minutes: int | None | EllipsisType = ...,
         time_feeling: (
             str | None
         ) = None,
@@ -530,6 +531,11 @@ class StudyResultService:
                 previous.study_target_id,
             )
         )
+
+        # Preserve a previously recorded time when a caller edits only other
+        # fields. An explicit None is still an intentional clearing request.
+        if actual_minutes is ...:
+            actual_minutes = previous.actual_minutes
 
         # Group recording can add later untouched material entries without
         # advancing progress. They must not block correction of the actual
@@ -655,15 +661,17 @@ class StudyResultService:
             target.kind
             == StudyTargetKind.THEME
         ):
+            snapshot, version = self._theme_result_context(participant_id)
             requires_actual_minutes = (
                 self
-                ._theme_requires_actual_minutes(
+                .theme_requires_actual_minutes(
                     participant_id=(
                         participant_id
                     ),
                     study_target_id=(
                         target.id
                     ),
+                    previous_minutes=previous.actual_minutes,
                 )
             )
 
@@ -697,7 +705,7 @@ class StudyResultService:
                         time_feeling
                     ),
                     memo=memo,
-                    now=now,
+                    now=now, expected_snapshot=snapshot, expected_planning_data_version=version,
                 )
             )
 
@@ -846,25 +854,21 @@ class StudyResultService:
 
         return version
 
-    def _theme_requires_actual_minutes(
-        self,
-        *,
-        participant_id: str,
-        study_target_id: int,
-    ) -> bool:
-        goals = (
-            self._goal_repository
-            .list_by_participant(
-                participant_id
-            )
-        )
+    def _theme_result_context(self, participant_id: str) -> tuple[str, int]:
+        connection = connect(self._db_path)
+        try:
+            return plan_snapshot(connection, participant_id), self._require_version(participant_id)
+        finally:
+            connection.close()
 
-        return any(
-            (
-                goal.study_target_id
-                == study_target_id
-                and goal.target_minutes
-                is not None
-            )
-            for goal in goals
+    def theme_requires_actual_minutes(
+        self, *, participant_id: str, study_target_id: int, previous_minutes: int | None = None,
+    ) -> bool:
+        target = self._require_target(participant_id, study_target_id)
+        if target.kind != StudyTargetKind.THEME:
+            return False
+        goals = self._goal_repository.list_active_by_participant(participant_id)
+        completed = self._result_repository.sum_theme_actual_minutes_by_target(participant_id=participant_id)
+        return theme_requires_actual_minutes(
+            target, goals, completed.get(study_target_id, 0), previous_minutes=previous_minutes,
         )
