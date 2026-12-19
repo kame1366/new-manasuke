@@ -593,6 +593,7 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
             participant_id=participant_id, operation_type=PlanOperationType.REPLAN_NOW, now=now
         )
         assert early_replan.succeeded
+    StudyTargetRepository(db_path).create(StudyTarget(0, participant_id, StudyTargetKind.THEME, "新しい英語予習"))
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
     monkeypatch.setattr("ui.chat.now_jst", lambda: now)
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
@@ -618,6 +619,7 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
     assert newest_plan.version_no == initial.plan.version_no + len(status.future_plans)
     assert newest_plan.effective_from.astimezone(JST).date() == now.date() + timedelta(days=1)
     assert any(f"計画の版：{newest_plan.version_no}" in caption.value for caption in app.caption)
+    assert any("新しい英語予習｜予定 " in caption.value and "0件" not in caption.value for caption in app.caption)
 
     if with_pending_replan:
         radio = next(radio for radio in app.radio if radio.label == "表示する計画")
@@ -631,6 +633,8 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
     assert not app.toast
     assert "現在の学習計画" in {heading.value for heading in app.subheader}
     assert any("対象期間：" in caption.value and "12/15" in caption.value for caption in app.caption)
+    assert any("新しい英語予習｜予定 0件" in caption.value and "設定変更前" in caption.value
+               and f"第{newest_plan.version_no}版" in caption.value for caption in app.caption)
 
 
 def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
@@ -687,3 +691,98 @@ def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
         participant_id=participant_id, plan_item_id=item.id
     )
     assert result.status is StudyResultStatus.NOT_DONE
+
+
+def test_weekly_coverage_summary_includes_later_days_and_selected_version(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from config import Settings
+
+    db_path = tmp_path / "coverage.db"
+    run_migrations(db_path)
+    pid = "participant-daily"
+    now = datetime(2026, 12, 19, 13, 33, tzinfo=JST)
+    ParticipantRepository(db_path).create(pid, now)
+    ParticipantRepository(db_path).save_time_settings(participant_id=pid, mode=PlanningTimeMode.DETAILED, daily_target_minutes=None)
+    repo = StudyTargetRepository(db_path)
+    material = repo.create(StudyTarget(id=0, participant_id=pid, kind=StudyTargetKind.MATERIAL,
+                                      title="数学リベンジャーズ", unit_type=UnitType.PAGE,
+                                      next_position=1, estimated_minutes_per_unit=15,
+                                      ranges=[StudyTargetRange(0, 1, 2)]))
+    reader, math_id, english = [repo.create(StudyTarget(0, pid, StudyTargetKind.THEME, title))
+                                 for title in ("サイドリーダー", "数学予習", "英語予習")]
+    AvailabilityRepository(db_path).replace_available_times(pid, [AvailableTime(day, 18 * 60, 18 * 60 + 30)
+                                                               for day in (5, 6, 0, 1)])
+    def parse(**kwargs):
+        payload = json.loads(kwargs["input"])
+        by_target = {target: next(c for c in payload["candidates"] if c["target_id"] == target)
+                     for target in (material, reader, math_id, english)}
+        rows = [dict(day=payload["days"][i], candidate_id=c["id"], study_target_id=target,
+                     amount=2 if target == material else 30, reason="balance", review_minutes=0,
+                     review_from=None, break_before_minutes=0)
+                for i, (target, c) in enumerate(by_target.items())]
+        return SimpleNamespace(status="completed", output_parsed={"allocations": rows}, id="mock-coverage")
+    monkeypatch.setattr("services.plan_generation_pipeline_service.get_settings", lambda: Settings("mock", "mock-model", 1, 1))
+    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **kw: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    plan = PlanGenerationApplicationService(db_path=db_path).generate(participant_id=pid, operation_type=PlanOperationType.INITIAL, now=now).plan
+    rows = PlanRepository(db_path).list_items(participant_id=pid, plan_id=plan.id)
+    assert {i.study_target_id for i in rows} == {material, reader, math_id, english}
+    assert {i.study_target_id for i in rows if i.start_at.astimezone(JST).date() <= now.date() + timedelta(days=1)} == {material, reader}
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = pid
+    app.run()
+    assert not app.exception and not app.error
+    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    captions = {c.value for c in app.caption}
+    assert "数学リベンジャーズ｜予定 1件（12/19）" in captions
+    assert "サイドリーダー｜予定 1件（12/20）" in captions
+    assert "数学予習｜予定 1件（12/21）" in captions
+    assert "英語予習｜予定 1件（12/22）" in captions
+    assert any(f"計画の版：{plan.version_no}" in c for c in captions)
+
+
+def test_generation_coverage_error_names_missing_target_without_claiming_existing_plan(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from config import Settings
+
+    db_path = _database(tmp_path, PlanningTimeMode.DETAILED)
+    pid = "participant-daily"
+    (target,) = StudyTargetRepository(db_path).list_active_by_participant(pid)
+    # 30 units at 3 minutes require a single minimum 10-minute session;
+    # a second target cannot fit into the sole 10-minute free slot.
+    StudyTargetRepository(db_path).create(StudyTarget(0, pid, StudyTargetKind.THEME, "英語予習"))
+    now = datetime(2026, 12, 15, 10, tzinfo=JST)
+    AvailabilityRepository(db_path).replace_available_times(pid, [AvailableTime(now.weekday(), 18*60, 18*60+10)])
+    def parse(**kwargs):
+        payload = json.loads(kwargs["input"])
+        first = next(c for c in payload["candidates"] if c["target_id"] == target.id)
+        return SimpleNamespace(status="completed", id="mock-omission", output_parsed={"allocations": [dict(
+            day=payload["days"][0], candidate_id=first["id"], study_target_id=target.id, amount=1,
+            reason="balance", review_minutes=0, review_from=None, break_before_minutes=0,
+        )]})
+    monkeypatch.setattr("services.plan_generation_pipeline_service.get_settings", lambda: Settings("mock", "mock-model", 1, 1))
+    monkeypatch.setattr("services.plan_generation_pipeline_service.OpenAI", lambda **kw: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    # Simulate a user reaching generation despite a previous capacity preview.
+    from services.plan_generation_pipeline_service import PlanPreflight
+    monkeypatch.setattr(PlanGenerationApplicationService, "preview", lambda *args, **kwargs: PlanPreflight())
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = pid
+    app.run()
+    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+    assert not app.exception
+    assert any("英語予習" in e.value and "学習できる時間" in e.value for e in app.error)
+    assert all("保持しています" not in e.value for e in app.error)
+    assert not PlanRepository(db_path).list_by_participant(pid)
+    app.run()
+    assert any("英語予習" in e.value for e in app.error)

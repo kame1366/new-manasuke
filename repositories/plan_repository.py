@@ -33,6 +33,7 @@ from planning.placement_engine import (
 from planning.replan_rules import (
     CarryForwardPlanItem,
 )
+from planning.target_coverage import validate_covered_target_ids
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
 )
@@ -103,6 +104,7 @@ class PlanRepository:
         daily_target_minutes: int | None = None,
         now: datetime,
         expected_snapshot: str | None = None,
+        required_target_ids: Sequence[int] | set[int] = (),
     ) -> Plan:
         with transaction(
             self._db_path, immediate=True
@@ -402,6 +404,16 @@ class PlanRepository:
 
                 save_item_reason(connection, item_cursor.lastrowid, placement.reason)
 
+            # Check the rows actually inserted into this new plan inside the
+            # same transaction, before publishing a successful attempt.
+            coverage_rows = connection.execute(
+                """SELECT DISTINCT study_target_id FROM plan_items
+                   WHERE plan_id = ? AND is_cancelled = 0 AND planned_minutes > 0
+                     AND start_at >= ? AND end_at <= ? AND start_at < end_at""",
+                (plan_id, to_db_utc(effective_from), to_db_utc(horizon_end)),
+            ).fetchall()
+            validate_covered_target_ids(required_target_ids, (row["study_target_id"] for row in coverage_rows))
+
             cursor = connection.execute(
                 """
                 UPDATE plan_generation_attempts
@@ -480,6 +492,7 @@ class PlanRepository:
         daily_target_minutes: int | None,
         now: datetime,
         expected_snapshot: str | None = None,
+        required_target_ids: Sequence[int] | set[int] = (),
     ) -> Plan:
         if time_mode == PlanningTimeMode.DETAILED:
             raise DomainValidationError("daily plan requires a daily time mode")
@@ -593,6 +606,16 @@ class PlanRepository:
                 )
 
                 save_item_reason(connection, item_cursor.lastrowid, task.reason)
+
+            # Check the rows actually inserted into this new plan inside the
+            # same transaction, before publishing a successful attempt.
+            coverage_rows = connection.execute(
+                """SELECT DISTINCT study_target_id FROM plan_items
+                   WHERE plan_id = ? AND is_cancelled = 0 AND planned_minutes > 0
+                     AND study_date >= ? AND study_date < ?""",
+                (plan_id, to_jst(effective_from).date().isoformat(), to_jst(horizon_end).date().isoformat()),
+            ).fetchall()
+            validate_covered_target_ids(required_target_ids, (row["study_target_id"] for row in coverage_rows))
 
             cursor = connection.execute(
                 """

@@ -247,6 +247,7 @@ class PlanGenerationAttemptService:
         | None = None,
         now: datetime,
         expected_snapshot: str | None = None,
+        required_target_ids: set[int] | None = None,
     ) -> Plan:
         ensure_aware(
             effective_from
@@ -343,6 +344,7 @@ class PlanGenerationAttemptService:
                     ),
                     now=now,
                     expected_snapshot=expected_snapshot,
+                    required_target_ids=required_target_ids or set(),
                 )
             )
 

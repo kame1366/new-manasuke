@@ -48,3 +48,34 @@ def test_goal_decision_list_excludes_archived_goals():
     start = source.index("    def list_goals_for_decision(")
     end = source.index("    def continue_after_goal_decision(", start)
     assert "list_active_by_participant(" in source[start:end]
+
+
+def test_summary_counts_by_id_and_excludes_moved_sources_cancellations_and_other_versions():
+    from datetime import datetime, timedelta
+
+    from domain.enums import PlanItemOrigin, PlanningTimeMode, StudyTargetKind
+    from domain.models import Plan, PlanItem, StudyTarget
+    from domain.time_rules import JST
+    from ui.plan_coverage import (
+        display_target_names,
+        summarize_plan_targets,
+        visible_plan_items,
+    )
+
+    now = datetime(2026, 12, 19, tzinfo=JST)
+    plan = Plan(3, "p", 3, now, now, now + timedelta(days=7), 1, PlanningTimeMode.DAILY_TARGET, 60)
+    def item(id, target, day, *, cancelled=False, moved_from=None, plan_id=3):
+        return PlanItem(id=id, plan_id=plan_id, study_target_id=target, start_at=None, end_at=None,
+                        study_date=now.date()+timedelta(days=day), sequence_in_day=id,
+                        planned_minutes=10, origin=PlanItemOrigin.USER_CREATED if moved_from else PlanItemOrigin.SYSTEM_GENERATED,
+                        is_cancelled=cancelled, cancelled_at=now if cancelled else None,
+                        carried_from_plan_item_id=moved_from)
+    summary = summarize_plan_targets(visible_plan_items(plan, [
+        item(1, 10, 0), item(2, 10, 3, moved_from=1), item(3, 11, 1, cancelled=True),
+        item(4, 11, 2, plan_id=2), item(5, 11, 7),
+    ]))
+    assert summary[10].count == 1 and summary[10].dates == (now.date()+timedelta(days=3),)
+    assert summary[11].count == 0 and summary[11].cancelled_count == 1
+    names = display_target_names([StudyTarget(10, "p", StudyTargetKind.THEME, "予習"),
+                                  StudyTarget(11, "p", StudyTargetKind.THEME, "予習")])
+    assert names[10] != names[11]

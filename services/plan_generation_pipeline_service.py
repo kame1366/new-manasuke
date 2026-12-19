@@ -57,6 +57,7 @@ from domain.models import (
     PlanItem,
     StudyTarget,
 )
+from domain.plan_item_grouping import scheduled_remainder_sources
 from domain.time_rules import (
     JST,
     ensure_aware,
@@ -116,6 +117,12 @@ from planning.study_breaks import (
     valid_study_timeline,
 )
 from planning.study_workload import default_study_minutes
+from planning.target_coverage import (
+    required_target_ids as registered_required_target_ids,
+)
+from planning.target_coverage import (
+    validate_covered_target_ids,
+)
 from planning.weekly_progress import (
     calculate_weekly_progress,
     limit_weekly_candidates,
@@ -527,21 +534,42 @@ class PlanGenerationPipelineService:
 
     def _generate_day_output(
         self, *, participant_id, attempt_id, prepared, candidates, validator, now,
-        required_target_ids, already_scheduled_target_ids=(), workload=None, progress=None,
+        required_target_ids, workload=None, progress=None,
         reference_rows=(),
     ):
         mode = prepared.source.time_mode
         days = tuple(
             to_jst(prepared.effective_from).date() + timedelta(days=i) for i in range(7)
         )
+        # The coverage set used for validation must describe the actual
+        # planned placements, including only in-horizon fixed items.
+        fixed_ids = {
+            item.study_target_id for item in prepared.fixed_plan_items
+            if not item.is_cancelled and item.planned_minutes > 0
+            and item.start_at is not None and item.end_at is not None
+            and prepared.effective_from <= item.start_at < item.end_at <= prepared.horizon_end
+        } if mode == PlanningTimeMode.DETAILED else set()
+
+        def validate_allocations(output):
+            validate_target_coverage(output, required_target_ids, fixed_ids)
+            result = validator(output, days)
+            if mode == PlanningTimeMode.DETAILED:
+                placed_ids = {p.chunk.study_target_id for p in result
+                              if prepared.effective_from <= p.start_at < p.end_at <= prepared.horizon_end
+                              and p.chunk.scheduled_duration_minutes > 0}
+            else:
+                placed_ids = {task.study_target_id for task in result
+                              if task.study_date in days and task.planned_minutes > 0}
+            validate_covered_target_ids(required_target_ids, placed_ids | fixed_ids)
+            return result
+
         # A reference allocation is offered only after the same hard checks
         # used for an AI response have accepted it.
         reference = DayPlanningOutput(allocations=list(reference_rows)) if reference_rows else None
         minimum_progress = {}
         if reference is not None:
             try:
-                validate_target_coverage(reference, required_target_ids, already_scheduled_target_ids)
-                validator(reference, days)
+                validate_allocations(reference)
             except AIOutputInvalidError:
                 reference = None
             else:
@@ -550,8 +578,7 @@ class PlanGenerationPipelineService:
                         minimum_progress[row.study_target_id] = minimum_progress.get(row.study_target_id, 0) + row.amount
 
         def validate_output(output):
-            validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
-            result = validator(output, days)
+            result = validate_allocations(output)
             if minimum_progress:
                 actual = {}
                 for row in output.allocations:
@@ -575,7 +602,7 @@ class PlanGenerationPipelineService:
             slots=prepared.free_slots,
             completed=prepared.source.theme_completed_minutes_by_target,
             required_target_ids=required_target_ids,
-            already_scheduled_target_ids=already_scheduled_target_ids,
+            already_scheduled_target_ids=fixed_ids,
             fixed_items=prepared.fixed_plan_items,
             workload=workload,
             weekly_progress=tuple(p.payload() for p in (progress or {}).values()),
@@ -776,8 +803,14 @@ class PlanGenerationPipelineService:
             baseline = self._analyze_feasibility(prepared=prepared, strict_goal_ids=strict)
             warnings = self._deadline_warnings(baseline, prepared.effective_from)
             if warnings:
+                coverage_warnings = self._coverage_capacity_warnings(prepared)
+                if coverage_warnings:
+                    return PlanPreflight(coverage_warnings, blocked=True)
                 return PlanPreflight((*warnings, "作成時に目標の期限条件を選択するか、学習設定を見直してください。"))
-            self._mandatory_preflight(prepared=prepared, strict_goal_ids=strict)
+            mandatory_chunks, _, _ = self._mandatory_preflight(prepared=prepared, strict_goal_ids=strict)
+            coverage_warnings = self._coverage_capacity_warnings(prepared, mandatory_chunks)
+            if coverage_warnings:
+                return PlanPreflight(coverage_warnings, blocked=True)
         except SchedulingFailedError as exc:
             return PlanPreflight((str(exc),), blocked=True)
         return PlanPreflight()
@@ -1529,14 +1562,11 @@ class PlanGenerationPipelineService:
             not_before=(prepared.effective_from),
         )
 
+        remaining_ids = self._required_target_ids(prepared)
         policy_chunks = (
             self
             ._build_learning_policy_minimum_chunks(
-                study_targets=(
-                    prepared
-                    .source
-                    .study_targets
-                ),
+                study_targets=[t for t in prepared.source.study_targets if t.id in remaining_ids],
                 learning_policies=(
                     prepared
                     .source
@@ -1688,6 +1718,40 @@ class PlanGenerationPipelineService:
 
         return mandatory_chunks, all_mandatory_chunks, mandatory_schedule
 
+    @staticmethod
+    def _required_target_ids(prepared: _PreparedContext) -> set[int]:
+        source = prepared.source
+        return registered_required_target_ids(source.study_targets, source.goals, source.theme_completed_minutes_by_target)
+
+    def _coverage_capacity_warnings(self, prepared, mandatory_chunks=()):
+        required = self._required_target_ids(prepared)
+        fixed = {item.study_target_id for item in prepared.carried_items}
+        covered = {chunk.study_target_id for chunk in mandatory_chunks} | fixed
+        targets = [t for t in prepared.source.study_targets if t.id in required - fixed]
+        minimum = {t.id: scheduled_duration_minutes(t.estimated_minutes_per_unit)
+                   if t.kind == StudyTargetKind.MATERIAL else 10 for t in targets}
+        longest = max((slot.duration_minutes for slot in prepared.free_slots), default=0)
+        warnings = tuple(
+            f"「{t.title}」の学習時間を確保できません。1回に必要な時間は{minimum[t.id]}分、"
+            f"連続した空き枠は{longest}分です。学習できる時間や教材1単位の所要時間を見直してください。"
+            for t in targets if minimum[t.id] > longest
+        )
+        if warnings:
+            return warnings
+        # Optimistic combined lower bound; ignore recovery when long units are
+        # present. A failed search by itself does not establish impossibility.
+        mandatory_minutes = sum(scheduled_duration_minutes(c.estimated_minutes) for c in mandatory_chunks)
+        uncovered = [t for t in targets if t.id not in covered]
+        needed = mandatory_minutes + sum(minimum[t.id] for t in uncovered)
+        long_indivisible = any(minutes > MAX_CONTINUOUS_STUDY_MINUTES for minutes in minimum.values())
+        capacity = sum(slot.duration_minutes if long_indivisible else maximum_study_minutes(slot.duration_minutes)
+                       for slot in prepared.free_slots)
+        if needed > capacity and uncovered:
+            titles = "、".join(t.title for t in uncovered)
+            return (f"「{titles}」を含む全学習タスクの最低限の予定と必須作業には少なくとも{needed}分必要です。"
+                    f"利用できる学習時間は最大{capacity}分です。学習できる時間や学習量・休憩のための枠を見直してください。",)
+        return ()
+
     def _run_after_goal_decision(
         self,
         *,
@@ -1793,7 +1857,7 @@ class PlanGenerationPipelineService:
             prepared.work_segments, prepared.source.study_targets,
             prepared.source.goals, start, end, effective_from=prepared.effective_from,
         )
-        required_target_ids = {c.target_id for c in remaining_work}
+        required_target_ids = self._required_target_ids(prepared)
         fixed_target_ids = {item.study_target_id for item in prepared.carried_items}
         offered_target_ids = {c.study_target_id for c in (*mandatory_chunks, *optional_chunks)}
         # Optional theme budgets are rounded down to the scheduler grid. A
@@ -1816,9 +1880,12 @@ class PlanGenerationPipelineService:
             offered_target_ids.add(candidate.target_id)
         missing_ids = required_target_ids - offered_target_ids - fixed_target_ids
         if missing_ids:
+            physical_warnings = self._coverage_capacity_warnings(prepared, mandatory_chunks)
+            if physical_warnings:
+                raise SchedulingFailedError(" ".join(physical_warnings))
             titles = "、".join(t.title for t in prepared.source.study_targets if t.id in missing_ids)
             raise SchedulingFailedError(
-                f"「{titles}」の学習時間を確保できません。"
+                f"「{titles}」の学習候補を確保できませんでした。"
                 "全学習タスクを1週間に1回以上配置できるよう、学習できる時間や教材1単位の所要時間を見直してください。"
             )
 
@@ -1848,6 +1915,7 @@ class PlanGenerationPipelineService:
         candidates = limit_weekly_candidates(
             candidates, progress, fixed_amounts=fixed_amounts, fixed_prefixes=fixed_prefixes,
         )
+        validate_covered_target_ids(required_target_ids, {c.target_id for c in candidates} | fixed_target_ids)
 
         def validate_placement(output, days):
             placements = place_detailed(
@@ -1880,6 +1948,7 @@ class PlanGenerationPipelineService:
                     + ", ".join(sorted({issue.code for issue in result.issues}))
                 )
             validate_detailed_workload(placements, workload, candidates=candidates, already_scheduled=fixed_target_ids)
+            validate_covered_target_ids(required_target_ids, {p.chunk.study_target_id for p in placements} | fixed_target_ids)
             return placements
 
         # The existing mandatory scheduler may pack adjacent slots. If so,
@@ -1897,13 +1966,38 @@ class PlanGenerationPipelineService:
             )
             if alternative.success:
                 workload_schedule = alternative
-        reference_rows = []
-        workload = detailed_workload_witness(
-            candidates, requested, workload_schedule.remaining_slots,
-            mandatory_placements=workload_schedule.placements,
-            fixed_items=prepared.fixed_plan_items,
-            paced_target_ids=progress, reference_rows=reference_rows,
-        )
+        # First construct a coverage-first plan, then retain a higher-volume
+        # ordinary allocation if it also passes every final check. The latter
+        # preserves useful study volume when minimum-sized rows introduce
+        # extra rounding or gaps.
+        reference_options = []
+        days = tuple(requested)
+        for reserve_coverage in (True, False):
+            rows = []
+            workload = detailed_workload_witness(
+                candidates, requested, workload_schedule.remaining_slots,
+                mandatory_placements=workload_schedule.placements,
+                fixed_items=prepared.fixed_plan_items, paced_target_ids=progress,
+                reference_rows=rows, reserve_coverage=reserve_coverage,
+                all_slots=prepared.free_slots,
+            )
+            output = DayPlanningOutput(allocations=rows)
+            try:
+                validate_target_coverage(output, required_target_ids, fixed_target_ids)
+                placed = validate_placement(output, days)
+            except AIOutputInvalidError:
+                continue
+            loads = {day: 0 for day in days}
+            for placement in placed:
+                loads[to_jst(placement.start_at).date()] += placement.chunk.scheduled_duration_minutes
+            excess = sum(max(0, loads[day] - requested[day]) for day in days)
+            reference_options.append((workload, rows, excess))
+        if reference_options:
+            workload, reference_rows, _ = min(reference_options, key=lambda option: (option[2], -option[0].minimum_total))
+        else:
+            # A failed reference search does not establish impossibility.
+            # Keep the ordinary workload requirements for the AI to satisfy.
+            reference_rows = []
 
         scheduled_chunks = self._generate_day_output(
             participant_id=participant_id,
@@ -1913,7 +2007,6 @@ class PlanGenerationPipelineService:
             now=now,
             validator=validate_placement,
             required_target_ids=required_target_ids,
-            already_scheduled_target_ids=fixed_target_ids,
             workload=workload, progress=progress, reference_rows=reference_rows,
         )
 
@@ -1977,6 +2070,7 @@ class PlanGenerationPipelineService:
                 ),
                 now=now,
                 expected_snapshot=prepared.snapshot,
+                required_target_ids=required_target_ids,
             )
         )
 
@@ -2190,9 +2284,10 @@ class PlanGenerationPipelineService:
                 )
 
         requested = self._study_targets_by_day(prepared)
-        required_target_ids = {c.target_id for c in candidates}
+        required_target_ids = self._required_target_ids(prepared)
         progress = self._weekly_progress(prepared, candidates, requested)
         candidates = limit_weekly_candidates(candidates, progress)
+        validate_covered_target_ids(required_target_ids, {c.target_id for c in candidates})
         reference_rows = []
         workload = daily_workload_witness(candidates, requested, paced_target_ids=progress, reference_rows=reference_rows)
         if required_target_ids - {row.study_target_id for row in reference_rows} or workload.minimum_total == 0:
@@ -2227,6 +2322,7 @@ class PlanGenerationPipelineService:
             horizon_end=prepared.horizon_end,
             tasks=tasks,
             expected_snapshot=prepared.snapshot,
+            required_target_ids=required_target_ids,
             time_mode=mode,
             daily_target_minutes=(
                 prepared.source.daily_target_minutes
@@ -2700,10 +2796,11 @@ class PlanGenerationPipelineService:
         }
 
         # アーカイブ済みStudyTargetの予定は引き継がない
+        moved_sources = scheduled_remainder_sources(plan_items)
         active_plan_items = [
             item
             for item in plan_items
-            if item.study_target_id in active_target_ids
+            if item.study_target_id in active_target_ids and item.id not in moved_sources
         ]
 
         return (

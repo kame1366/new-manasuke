@@ -14,13 +14,16 @@ from domain.enums import (
     PlanOperationType,
 )
 from domain.time_rules import now_jst, to_jst
+from planning.target_coverage import TargetWorkState, target_work_state
 from repositories.availability_repository import AvailabilityRepository
+from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import (
     ParticipantRepository,
 )
 from repositories.plan_repository import (
     PlanRepository,
 )
+from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import (
     StudyTargetRepository,
 )
@@ -38,13 +41,17 @@ from ui.formatters import (
     format_plan_items_work,
     format_time,
     group_adjacent_plan_items,
-    scheduled_remainder_sources,
 )
 from ui.messages import (
     user_message_for_exception,
 )
 from ui.navigation import PLAN_PAGE, open_settings, render_navigation
 from ui.notifications import show_flash
+from ui.plan_coverage import (
+    display_target_names,
+    summarize_plan_targets,
+    visible_plan_items,
+)
 from ui.readiness import has_available_time, missing_plan_setup, visible_attempt
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
@@ -56,6 +63,30 @@ logger = logging.getLogger(
 
 def navigate_to_settings(section: str) -> None:
     open_settings(participant_id, section)
+
+
+def plan_error_context(status):
+    plan_ids = tuple(sorted(p.id for p in (status.active_plan, *status.future_plans) if p is not None))
+    return status.current_version, plan_ids
+
+
+def render_generation_error(exc: Exception) -> None:
+    global generation_error_rendered
+    generation_error_rendered = True
+    try:
+        status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now_jst())
+        names = display_target_names(study_target_repository.list_by_participant(participant_id))
+        context = plan_error_context(status)
+        message = user_message_for_exception(exc, target_names=names, has_existing_plan=bool(context[1]))
+        st.session_state[plan_error_key] = (context, message)
+    except Exception:
+        logger.exception("Failed to resolve plan generation error context")
+        message = user_message_for_exception(exc)
+    st.error(message)
+
+
+def clear_generation_error() -> None:
+    st.session_state.pop(plan_error_key, None)
 
 
 def render_preflight(
@@ -82,6 +113,7 @@ def render_preflight(
 
 
 def request_plan_generation(operation_type: PlanOperationType) -> None:
+    clear_generation_error()
     try:
         with st.spinner(
             "学習計画を作っています..."
@@ -109,9 +141,7 @@ def request_plan_generation(operation_type: PlanOperationType) -> None:
 
     except Exception as exc:
         logger.error("Plan generation failed (%s)", type(exc).__name__)
-        st.error(
-            user_message_for_exception(exc)
-        )
+        render_generation_error(exc)
 
 
 def render_clear_plan() -> None:
@@ -127,6 +157,7 @@ def render_clear_plan() -> None:
             logger.exception("Failed to clear study plans")
             st.error("学習計画をクリアできませんでした。時間をおいてもう一度お試しください。")
             return
+        clear_generation_error()
         if cleared:
             st.session_state[f"plan-generation-flash-{participant_id}"] = "学習計画をクリアしました。"
         else:
@@ -145,6 +176,8 @@ participant_id = require_participant()
 render_navigation("学習計画")
 db_path = get_db_path()
 now = now_jst()
+plan_error_key = f"plan-generation-error-{participant_id}"
+generation_error_rendered = False
 show_flash(f"plan-generation-flash-{participant_id}")
 show_flash(f"plan-clear-info-flash-{participant_id}", kind="info")
 for message in st.session_state.pop(f"plan-preflight-flash-{participant_id}", ()):
@@ -248,6 +281,7 @@ if active_attempt is not None:
                 )
 
             if submitted:
+                clear_generation_error()
                 try:
                     with st.spinner(
                         "選択内容を検証し、"
@@ -276,9 +310,7 @@ if active_attempt is not None:
 
                 except Exception as exc:
                     logger.error("Plan generation resume failed (%s)", type(exc).__name__)
-                    st.error(
-                        user_message_for_exception(exc)
-                    )
+                    render_generation_error(exc)
 
     elif active_attempt.stage == AttemptStage.SCHEDULING:
         # A help-driven visit is read-only, including subsequent reruns.
@@ -292,6 +324,7 @@ if active_attempt is not None:
             resume = True
         try:
             if resume:
+                clear_generation_error()
                 with st.spinner("学習する日時を調整しています。"):
                     result = generation_service.resume_scheduling(
                         participant_id=participant_id,
@@ -306,7 +339,7 @@ if active_attempt is not None:
                     st.rerun()
         except Exception as exc:
             logger.error("Plan generation resume failed (%s)", type(exc).__name__)
-            st.error(user_message_for_exception(exc))
+            render_generation_error(exc)
 
     else:
         stage_labels = {
@@ -337,6 +370,14 @@ except Exception:
         "学習計画の状態を確認できませんでした。"
     )
     st.stop()
+
+
+previous_error = st.session_state.get(plan_error_key)
+if previous_error is not None:
+    if previous_error[0] != plan_error_context(version_status):
+        clear_generation_error()
+    elif not generation_error_rendered:
+        st.error(previous_error[1])
 
 
 display_plans = {}
@@ -541,10 +582,8 @@ items_by_date: dict[
     list,
 ] = {}
 
-moved_sources = scheduled_remainder_sources(plan_items)
-for item in plan_items:
-    if item.id in moved_sources:
-        continue
+visible_items = visible_plan_items(plan, plan_items)
+for item in visible_items:
     local_date = item.study_date
     if local_date is None:
         assert item.start_at is not None
@@ -576,6 +615,7 @@ summary_groups = [
     and group[0].study_target_id in targets_by_id
 ]
 with st.container(border=True):
+    st.caption(f"計画の版：{plan.version_no} ｜ 設定版：{plan.source_planning_data_version}（現在 {version_status.current_version}）")
     st.caption(
         "対象期間："
         f"{format_datetime(plan.effective_from)}〜"
@@ -590,6 +630,55 @@ with st.container(border=True):
         )
     else:
         overview[1].metric("時間設定", "日別の学習量")
+
+    summary_by_target = summarize_plan_targets(visible_items)
+    names = display_target_names(study_targets)
+    active_targets = [target for target in study_targets if target.archived_at is None or target.id in summary_by_target]
+    try:
+        goals = GoalRepository(db_path).list_active_by_participant(participant_id)
+        theme_completed = StudyResultRepository(db_path).sum_theme_actual_minutes_by_target(participant_id=participant_id)
+        work_states = {target.id: target_work_state(target, goals, theme_completed) for target in active_targets}
+    except Exception:
+        logger.exception("Failed to resolve target work states")
+        work_states = {}
+    future_summaries = []
+    if plan == version_status.active_plan:
+        try:
+            for future in version_status.future_plans:
+                other_items = plan_repository.list_items(participant_id=participant_id, plan_id=future.id)
+                future_summaries.append((future, summarize_plan_targets(visible_plan_items(future, other_items))))
+        except Exception:
+            logger.exception("Failed to load upcoming target coverage")
+    with st.expander("学習タスクごとの7日間の予定"):
+        for target in active_targets:
+            summary = summary_by_target.get(target.id)
+            count = summary.count if summary else 0
+            if count:
+                details = "、".join(f"{day.month}/{day.day}" for day in summary.dates)
+                message = f"{names[target.id]}｜予定 {count}件（{details}）"
+                if target.archived_at is not None:
+                    message += "・現在はアーカイブ済み"
+            else:
+                message = f"{names[target.id]}｜予定 0件"
+                if summary and summary.cancelled_count:
+                    message += f"（取消 {summary.cancelled_count}件）"
+                if work_states.get(target.id) == TargetWorkState.COMPLETED:
+                    message += "・現在は完了済み"
+                elif work_states.get(target.id) == TargetWorkState.ARCHIVED:
+                    message += "・現在はアーカイブ済み"
+                elif plan.source_planning_data_version != version_status.current_version:
+                    message += "・設定変更前の計画"
+                elif work_states.get(target.id) == TargetWorkState.INVALID:
+                    message += "・学習設定の確認が必要"
+                else:
+                    message += "・この版には有効な予定がありません"
+                for future, future_summary in future_summaries:
+                    scheduled = future_summary.get(target.id)
+                    if scheduled and scheduled.count:
+                        first = scheduled.dates[0]
+                        message += f"・適用予定の第{future.version_no}版に{scheduled.count}件（初回 {first.month}/{first.day}）"
+                        break
+            st.caption(message)
 
 for day_offset in range((end_date - start_date).days + 1):
     study_date = start_date + timedelta(days=day_offset)
@@ -721,12 +810,4 @@ if (
     st.caption(
         "計画作成時の設定バージョンと"
         "現在の設定バージョンは一致しています。"
-    )
-
-    st.caption(
-        f"計画の版：{plan.version_no}  ｜  "
-        "対象期間："
-        f"{format_datetime(plan.effective_from)}"
-        " 〜 "
-        f"{format_datetime(plan.horizon_end)}"
     )

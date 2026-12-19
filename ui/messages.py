@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ai.errors import (
     AIConfigurationError,
     AIGenerationError,
@@ -27,6 +29,8 @@ from planning.study_result_errors import (
 
 def user_message_for_exception(
     exc: Exception,
+    *, target_names: Mapping[int, str] | None = None,
+    has_existing_plan: bool = False,
 ) -> str:
     from planning.replan_rules import UserModifiedConflictError
     from services.plan_generation_pipeline_service import SchedulingFailedError
@@ -111,7 +115,8 @@ def user_message_for_exception(
     if isinstance(exc, AIStudyWorkloadError):
         return (
             "学習時間の目安と実行可能な学習量に合う計画案を取得できませんでした。"
-            "現在の計画を保持しています。もう一度お試しください。"
+            + ("既存の計画を保持しています。" if has_existing_plan else "")
+            + "もう一度お試しください。"
         )
 
     if isinstance(exc, AIStudyBreakError):
@@ -121,9 +126,14 @@ def user_message_for_exception(
         )
 
     if isinstance(exc, AITargetCoverageError):
+        names = [target_names[target_id] for target_id in exc.missing_target_ids
+                 if target_names and target_id in target_names]
+        missing = f"未配分の学習タスクは「{'、'.join(names)}」です。" if names else ""
         return (
             "全学習タスクを1週間に1回以上配置できる計画案を取得できませんでした。"
-            "現在の計画は保持されています。学習できる時間を確認して、もう一度計画作成をお試しください。"
+            + missing
+            + ("既存の計画を保持しています。" if has_existing_plan else "")
+            + "学習設定の「学習タスク」や「学習できる時間」を見直して、もう一度計画を作成してください。"
         )
 
     if isinstance(

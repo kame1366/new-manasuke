@@ -943,7 +943,8 @@ def test_daily_target_stretches_only_enough_to_cover_all_tasks(tmp_path, monkeyp
     assert sum(item.planned_minutes for item in planned) == 40
 
 
-def test_detailed_optional_target_can_use_slot_from_mandatory_preflight(tmp_path, monkeypatch):
+@pytest.mark.parametrize("omit_optional", [False, True])
+def test_detailed_optional_target_can_use_slot_from_mandatory_preflight(tmp_path, monkeypatch, omit_optional):
     db, required = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=True, unit_minutes=30, units=1)
     optional = StudyTargetRepository(db).create(StudyTarget(
         id=0, participant_id=PID, kind=StudyTargetKind.MATERIAL, title="長い教材",
@@ -958,16 +959,21 @@ def test_detailed_optional_target_can_use_slot_from_mandatory_preflight(tmp_path
     def decide(payload):
         assert set(payload["required_target_ids"]) == {required, optional}
         by_target = {c["target_id"]: c for c in payload["candidates"]}
+        assert {r["study_target_id"] for r in payload["reference_allocations"]} == {required, optional}
+        if omit_optional:
+            return {"allocations": [row(payload, by_target[required], 0)]}
         return {"allocations": [row(payload, by_target[optional], 0), row(payload, by_target[required], 1)]}
 
-    mock_sdk(monkeypatch, decide)
+    calls = mock_sdk(monkeypatch, decide)
     planned = items(db, generate(db).plan)
     assert {item.study_target_id for item in planned} == {required, optional}
     assert [item.planned_minutes for item in planned] == [60, 30]
+    assert len(calls) == (2 if omit_optional else 1)
 
 
 
-def test_detailed_reference_can_flex_for_minimum_coverage_within_free_time(tmp_path, monkeypatch):
+@pytest.mark.parametrize("omit_one", [False, True])
+def test_detailed_reference_can_flex_for_minimum_coverage_within_free_time(tmp_path, monkeypatch, omit_one):
     db, first = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, unit_minutes=60, units=1)
     target_ids = {first}
     for i in range(2):
@@ -983,14 +989,24 @@ def test_detailed_reference_can_flex_for_minimum_coverage_within_free_time(tmp_p
     def decide(payload):
         assert set(payload["required_target_ids"]) == target_ids
         assert payload["study_target_minutes_by_day"][payload["days"][0]] == 120
+        candidates = payload["candidates"][:2] if omit_one else payload["candidates"]
         return {"allocations": [row(payload, c, 0, break_before=5 if i else 0)
-                                for i, c in enumerate(payload["candidates"])]}
+                                for i, c in enumerate(candidates)]}
 
-    mock_sdk(monkeypatch, decide)
+    calls = mock_sdk(monkeypatch, decide)
     planned = items(db, generate(db).plan)
     assert {item.study_target_id for item in planned} == target_ids
     assert sum(item.planned_minutes for item in planned) == 180
     assert planned[-1].end_at == NOW.replace(hour=21, minute=10)
+    assert {entry["study_target_id"] for entry in calls[0]["reference_allocations"]} == target_ids
+    assert len(calls) == (2 if omit_one else 1)
+    with connect(db) as conn:
+        history = [tuple(r) for r in conn.execute("SELECT status, error_type FROM ai_interactions ORDER BY id")]
+    if omit_one:
+        assert history == [("FAILED", "AI_OUTPUT_INVALID"), ("FAILED", "AI_OUTPUT_INVALID"),
+                           ("SKIPPED", "VALIDATED_REFERENCE_FALLBACK")]
+    else:
+        assert history == [("SUCCEEDED", None)]
 
 
 def test_detailed_short_theme_remainder_is_offered(tmp_path, monkeypatch):
@@ -1588,3 +1604,191 @@ def test_tiny_daily_target_recovers_repeated_omission_with_minimum_overload(tmp_
     assert sum(i.planned_minutes for i in planned if i.study_target_id == material) == 20
     with connect(db) as connection:
         assert connection.execute("SELECT error_type FROM ai_interactions ORDER BY id DESC LIMIT 1").fetchone()[0] == "VALIDATED_REFERENCE_FALLBACK"
+
+
+def test_image_like_four_targets_recover_two_missing_themes(tmp_path, monkeypatch):
+    db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, unit_minutes=14.6, units=57)
+    with transaction(db) as conn:
+        conn.execute("UPDATE study_targets SET title='数学リベンジャーズ', next_position=9, deadline_date='2027-01-07' WHERE id=?", (material,))
+    math_id, english_id, reader_id = [StudyTargetRepository(db).create(StudyTarget(
+        0, PID, StudyTargetKind.THEME, title,
+    )) for title in ("数学予習", "英語予習", "サイドリーダー")]
+    windows = [AvailableTime(day, start, end) for day in range(7)
+               for start, end in ([(450, 500), (1125, 1170), (1260, 1380)] if day < 5
+                                  else [(510, 720), (780, 1140), (1245, 1340)])]
+    AvailabilityRepository(db).replace_available_times(PID, windows)
+    all_ids = {material, math_id, english_id, reader_id}
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == all_ids
+        assert {c["target_id"] for c in payload["candidates"]} == all_ids
+        assert {r["study_target_id"] for r in payload["reference_allocations"]} == all_ids
+        return {"allocations": [r for r in payload["reference_allocations"]
+                                if r["study_target_id"] in {material, reader_id}]}
+    calls = mock_sdk(monkeypatch, decide)
+    now = datetime(2026, 12, 19, 13, 33, tzinfo=JST)
+    plan = PlanGenerationApplicationService(db_path=db).generate(
+        participant_id=PID, operation_type=PlanOperationType.INITIAL, now=now,
+    ).plan
+    planned = items(db, plan)
+    assert {i.study_target_id for i in planned} == all_ids
+    assert plan.version_no == 1 and len(calls) == 2
+    material_items = [i for i in planned if i.study_target_id == material]
+    assert material_items[0].range_start == 9 and material_items[-1].range_end < 57
+    with connect(db) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT status, error_type FROM ai_interactions ORDER BY id")] == [
+            ("FAILED", "AI_OUTPUT_INVALID"), ("FAILED", "AI_OUTPUT_INVALID"),
+            ("SKIPPED", "VALIDATED_REFERENCE_FALLBACK"),
+        ]
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_missing_candidate_is_detected_independently_of_weekly_limit(tmp_path, monkeypatch, mode):
+    db, material = setup(tmp_path, mode, deadline=False, units=2)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "英語予習"))
+    mock_sdk(monkeypatch, lambda p: {"allocations": mock_workload_allocations(p)})
+    original = generate(db).plan
+    from planning.weekly_progress import limit_weekly_candidates
+    def drop_target(*args, **kwargs):
+        return [c for c in limit_weekly_candidates(*args, **kwargs) if c.target_id != theme]
+    monkeypatch.setattr("services.plan_generation_pipeline_service.limit_weekly_candidates", drop_target)
+    calls = mock_sdk(monkeypatch, lambda p: pytest.fail("missing candidate must be detected before AI"))
+    with pytest.raises(AITargetCoverageError) as exc:
+        generate(db)
+    assert exc.value.missing_target_ids == (theme,)
+    assert not calls
+    assert {i.study_target_id for i in items(db, original)} == {material, theme}
+    assert PlanRepository(db).list_by_participant(PID) == [original]
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_atomic_save_checks_actual_rows_even_after_valid_ai_output(tmp_path, monkeypatch, mode):
+    db, _ = setup(tmp_path, mode, deadline=False, units=2)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "英語予習"))
+    calls = mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
+    method = "save_generated_plan_atomic" if mode == PlanningTimeMode.DETAILED else "save_generated_daily_plan_atomic"
+    original = getattr(PlanRepository, method)
+    def drop_before_insert(self, **kwargs):
+        if mode == PlanningTimeMode.DETAILED:
+            kwargs["scheduled_chunks"] = tuple(p for p in kwargs["scheduled_chunks"] if p.chunk.study_target_id != theme)
+        else:
+            kwargs["tasks"] = tuple(t for t in kwargs["tasks"] if t.study_target_id != theme)
+        return original(self, **kwargs)
+    monkeypatch.setattr(PlanRepository, method, drop_before_insert)
+    with pytest.raises(AITargetCoverageError) as exc:
+        generate(db)
+    assert exc.value.missing_target_ids == (theme,)
+    assert len(calls) == 1
+    with connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM plans").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM plan_items").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM plan_generation_attempts").fetchone()[0] == "FAILED"
+
+
+def test_preflight_names_optional_target_that_cannot_fit_a_contiguous_window(tmp_path, monkeypatch):
+    db, _ = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, unit_minutes=60, units=1)
+    AvailabilityRepository(db).replace_available_times(PID, [AvailableTime(NOW.weekday(), 18 * 60, 18 * 60 + 30)])
+    report = PlanGenerationApplicationService(db_path=db).preview(
+        participant_id=PID, operation_type=PlanOperationType.INITIAL, now=NOW,
+    )
+    assert report.blocked
+    assert "英単語" in report.messages[0] and "60分" in report.messages[0] and "連続した空き枠は30分" in report.messages[0]
+    mock_sdk(monkeypatch, lambda p: pytest.fail("must not call AI"))
+    from services.plan_generation_pipeline_service import SchedulingFailedError
+    with pytest.raises(SchedulingFailedError, match="連続した空き枠は30分"):
+        generate(db)
+
+
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+@pytest.mark.parametrize("tamper", [False, True])
+def test_reference_fallback_checkpoint_revalidates_all_targets_on_resume(tmp_path, monkeypatch, mode, tamper):
+    db, material = setup(tmp_path, mode, deadline=False, units=2, unit_minutes=15)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "英語予習"))
+    calls = mock_sdk(monkeypatch, lambda p: {"allocations": [r for r in p["reference_allocations"]
+                                                           if r["study_target_id"] == material]})
+    method = "save_generated_plan_atomic" if mode == PlanningTimeMode.DETAILED else "save_generated_daily_plan_atomic"
+    original = getattr(PlanRepository, method)
+    class Interrupted(BaseException):
+        pass
+    def interrupt(*args, **kwargs):
+        raise Interrupted()
+    monkeypatch.setattr(PlanRepository, method, interrupt)
+    with pytest.raises(Interrupted):
+        generate(db)
+    service = PlanGenerationApplicationService(db_path=db)
+    attempt = service.get_active_attempt(participant_id=PID)
+    assert attempt.stage.value == "SCHEDULING" and len(calls) == 2
+    monkeypatch.setattr(PlanRepository, method, original)
+    if tamper:
+        with transaction(db) as conn:
+            record = conn.execute("SELECT id, structured_output_json FROM ai_interactions WHERE error_type='VALIDATED_REFERENCE_FALLBACK'").fetchone()
+            value = json.loads(record["structured_output_json"])
+            value["output"]["allocations"] = [r for r in value["output"]["allocations"] if r["study_target_id"] != theme]
+            conn.execute("UPDATE ai_interactions SET structured_output_json=? WHERE id=?", (json.dumps(value), record["id"]))
+        with pytest.raises(AITargetCoverageError):
+            service.resume_scheduling(participant_id=PID, attempt_id=attempt.id, now=NOW)
+        assert not PlanRepository(db).list_by_participant(PID)
+    else:
+        result = service.resume_scheduling(participant_id=PID, attempt_id=attempt.id, now=NOW)
+        assert {i.study_target_id for i in items(db, result.plan)} == {material, theme}
+    assert len(calls) == 2
+
+
+def test_completed_quantified_theme_is_not_reintroduced_by_minimum_policy(tmp_path, monkeypatch):
+    from domain.enums import StudyResultStatus
+    from domain.models import LearningPolicy
+    from repositories.learning_policy_repository import LearningPolicyRepository
+    from services.study_result_service import StudyResultService
+
+    db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, units=2)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "完了する課題"))
+    GoalRepository(db).create(Goal(
+        id=0, participant_id=PID, study_target_id=theme, goal_type=GoalType.TEST, title="課題",
+        importance=Importance.MEDIUM, deadline_at=NOW + timedelta(days=4), target_minutes=10,
+    ))
+    mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
+    original = generate(db).plan
+    theme_item = next(i for i in items(db, original) if i.study_target_id == theme)
+    StudyResultService(db_path=db).record(participant_id=PID, plan_item_id=theme_item.id,
+                                         status=StudyResultStatus.COMPLETED, actual_minutes=10, now=theme_item.end_at)
+    LearningPolicyRepository(db).create(PID, LearningPolicy(
+        theme, "継続学習", Importance.MEDIUM, minimum_sessions_per_week=1, minimum_minutes=10,
+    ))
+    def decide(payload):
+        assert set(payload["required_target_ids"]) == {material}
+        assert {c["target_id"] for c in payload["candidates"]} == {material}
+        return {"allocations": payload["reference_allocations"]}
+    calls = mock_sdk(monkeypatch, decide)
+    plan = PlanGenerationApplicationService(db_path=db).generate(
+        participant_id=PID, operation_type=PlanOperationType.INITIAL, now=theme_item.end_at,
+    ).plan
+    assert len(calls) == 1
+    assert {i.study_target_id for i in items(db, plan)} == {material}
+    assert any(i.study_target_id == theme for i in items(db, original))
+
+
+def test_long_deadline_and_fixed_item_coverage_survive_replan(tmp_path, monkeypatch):
+    db, material = setup(tmp_path, PlanningTimeMode.DETAILED, deadline=False, units=50, unit_minutes=10)
+    with transaction(db) as conn:
+        conn.execute("UPDATE study_targets SET deadline_date='2027-01-07' WHERE id=?", (material,))
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "英語予習"))
+    mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
+    original = generate(db).plan
+    fixed = next(i for i in items(db, original) if i.study_target_id == material)
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET origin='USER_MODIFIED' WHERE id=?", (fixed.id,))
+    def decide(payload):
+        assert payload["already_scheduled_target_ids"] == [material]
+        assert payload["required_target_ids"] == [theme]
+        assert payload["weekly_progress"]
+        assert {r["study_target_id"] for r in payload["reference_allocations"]} >= {theme}
+        return {"allocations": [r for r in payload["reference_allocations"] if r["study_target_id"] == material]}
+    calls = mock_sdk(monkeypatch, decide)
+    plan = PlanGenerationApplicationService(db_path=db).generate(
+        participant_id=PID, operation_type=PlanOperationType.REPLAN_NOW, now=NOW + timedelta(minutes=5),
+    ).plan
+    planned = items(db, plan)
+    carried = next(i for i in planned if i.carried_from_plan_item_id == fixed.id)
+    assert (carried.start_at, carried.end_at, carried.range_start, carried.range_end) == (fixed.start_at, fixed.end_at, fixed.range_start, fixed.range_end)
+    assert {i.study_target_id for i in planned} == {material, theme}
+    assert sum(i.range_end - i.range_start + 1 for i in planned if i.study_target_id == material) < 50
+    assert len(calls) == 2

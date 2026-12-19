@@ -14,12 +14,12 @@ from ai.errors import (
     AIPlacementInvalidError,
     AIStudyBreakError,
     AIStudyWorkloadError,
-    AITargetCoverageError,
 )
 from domain.enums import StudyTargetKind
 from domain.models import Goal, StudyTarget
-from domain.time_rules import to_jst
+from domain.time_rules import floor_to_5_minutes, to_jst
 from planning.daily_plan_allocator import DailyPlanTask, _goal_deadline_date
+from planning.free_slot_builder import FreeSlot
 from planning.placement_engine import PlacementEngine
 from planning.study_breaks import (
     MAX_CONTINUOUS_STUDY_MINUTES,
@@ -30,6 +30,7 @@ from planning.study_breaks import (
     valid_study_timeline,
 )
 from planning.study_workload import WorkloadRequirement
+from planning.target_coverage import validate_covered_target_ids
 from planning.work_chunk_builder import WorkChunk, scheduled_duration_minutes
 from planning.work_segment_builder import WorkSegment
 
@@ -434,13 +435,159 @@ def daily_workload_witness(
     return WorkloadRequirement.from_witness(study_targets, loads, recurring=recurring)
 
 
+def _candidate_chunk(candidate: Candidate, offset: int, amount: int, *, label: str) -> WorkChunk:
+    chunk = candidate.chunk
+    assert chunk is not None
+    if offset == 0 and amount == candidate.amount:
+        return chunk
+    estimate = amount * candidate.minutes_per_unit
+    changes = {
+        "chunk_id": f"{chunk.chunk_id}:{label}:{offset}",
+        "estimated_minutes": estimate,
+        "scheduled_duration_minutes": scheduled_duration_minutes(estimate),
+    }
+    if candidate.range_start is not None:
+        changes.update(range_start=candidate.range_start + offset,
+                       range_end=candidate.range_start + offset + amount - 1)
+    else:
+        changes.update(theme_minute_start=chunk.theme_minute_start + offset,
+                       theme_minute_end=chunk.theme_minute_start + offset + amount)
+    return replace(chunk, **changes)
+
+
+def _reserve_detailed_sessions(sessions, slots, fixed, placed, study_targets):
+    """Bounded search for required sessions and one minimum session per target.
+
+    A failure is only a failure to find a reference. AI may still find a valid
+    schedule. Prefer sessions within the daily reference, then use real free
+    time for the minimum coverage that the final validator permits.
+    """
+    engine = PlacementEngine()
+    gap = timedelta(minutes=MIN_BREAK_MINUTES)
+    # Bound alternative orders/placements even on highly fragmented calendars.
+    remaining_nodes = 0
+
+    def choices(candidate, amount, open_slots, timeline, loads, cursor, allow_overload):
+        chunk = _candidate_chunk(candidate, 0, amount, label="COVERAGE")
+        duration = timedelta(minutes=chunk.scheduled_duration_minutes)
+        result = []
+        for slot in open_slots:
+            earliest = max(slot.start_at, chunk.not_before or slot.start_at)
+            if candidate.range_start is not None:
+                earliest = max(earliest, cursor.get(candidate.target_id, earliest))
+            latest = floor_to_5_minutes(min(slot.end_at, chunk.must_finish_before or slot.end_at) - duration)
+            if latest < earliest:
+                continue
+            # Earliest, earliest after recovery, and right-aligned allow a
+            # constrained session to use the other side of a window later.
+            seen = set()
+            for anchor in (earliest, earliest + gap, latest):
+                if anchor > latest:
+                    continue
+                outcome = engine.place_chunk(chunk=chunk, free_slots=(slot,),
+                                             additional_not_before=anchor, prefer_new_study_day=False)
+                placement = outcome.placement
+                if placement is None or placement.start_at in seen:
+                    continue
+                seen.add(placement.start_at)
+                day = to_jst(placement.start_at).date()
+                if day not in study_targets or (candidate.deadline and day > candidate.deadline):
+                    continue
+                interval = placement_interval(placement)
+                if not valid_study_timeline([*timeline, interval]):
+                    continue
+                overload = max(0, loads[day] + chunk.scheduled_duration_minutes - study_targets[day])
+                if overload and not allow_overload and not candidate.required:
+                    continue
+                result.append((overload, placement, slot, outcome.remaining_slots))
+        return sorted(result, key=lambda option: (option[0], option[1].start_at))
+
+    def search(pending, open_slots, rows, allow_overload):
+        nonlocal remaining_nodes
+        remaining_nodes -= 1
+        if not pending:
+            return rows, open_slots
+        if remaining_nodes <= 0:
+            return None
+        timeline = [*fixed, *(placement_interval(p) for p, _, _ in rows)]
+        loads = dict.fromkeys(study_targets, 0)
+        cursor = {}
+        for placement, candidate, _ in rows:
+            day = to_jst(placement.start_at).date()
+            loads[day] += placement.chunk.scheduled_duration_minutes
+            if candidate.range_start is not None:
+                cursor[candidate.target_id] = max(cursor.get(candidate.target_id, placement.end_at), placement.end_at)
+        # Only the next pending material candidate for each target is ready.
+        ready = []
+        seen_material = set()
+        for candidate, amount in pending:
+            if candidate.range_start is not None:
+                if candidate.target_id in seen_material:
+                    continue
+                seen_material.add(candidate.target_id)
+            options = choices(candidate, amount, open_slots, timeline, loads, cursor, allow_overload)
+            if not options:
+                return None
+            ready.append((candidate, amount, options))
+        candidate, amount, options = min(ready, key=lambda entry: (
+            len({option[2] for option in entry[2]}),
+            -entry[2][0][1].chunk.scheduled_duration_minutes,
+            entry[0].id,
+        ))
+        rest = [entry for entry in pending if entry[0].id != candidate.id]
+        for _, placement, slot, unused in options[:24]:
+            remaining = [s for s in open_slots if s != slot] + list(unused)
+            result = search(rest, remaining, [*rows, (placement, candidate, amount)], allow_overload)
+            if result is not None:
+                return result
+            if remaining_nodes <= 0:
+                break
+        return None
+
+    # Already-given mandatory placements must themselves respect recovery.
+    if not valid_study_timeline([*fixed, *(placement_interval(p) for p, _, _ in placed)]):
+        return None
+    try:
+        for allow_overload in (False, True):
+            remaining_nodes = max(256, len(sessions) + 1)
+            result = search(list(sessions), list(slots), list(placed), allow_overload)
+            if result is not None:
+                return result
+    except RecursionError:
+        pass
+    return None
+
+
 def detailed_workload_witness(
     candidates, study_targets: dict[date, int], remaining_slots,
     mandatory_placements=(), fixed_items=(), *, paced_target_ids=(),
     reference_rows: list[DayAllocation] | None = None,
+    reserve_coverage: bool = False, all_slots: Sequence[FreeSlot] = (),
 ) -> WorkloadRequirement:
     """Construct a conservative rest-aware workload using actual free windows."""
     fixed = fixed_study_intervals(fixed_items)
+    by_chunk_id = {c.chunk.chunk_id: c for c in candidates if c.chunk is not None}
+    timed_rows = [(p, by_chunk_id[p.chunk.chunk_id], by_chunk_id[p.chunk.chunk_id].amount)
+                  for p in mandatory_placements if p.chunk.chunk_id in by_chunk_id]
+    if reserve_coverage:
+        fixed_ids = {item.study_target_id for item in fixed_items if not item.is_cancelled}
+        minimum_sessions = [
+            (c, _fit_quantity(c, c.amount, scheduled_duration_minutes(c.minutes_per_unit), detailed=True))
+            for c in _first_optional_by_target(candidates, fixed_ids).values()
+        ]
+        reserved = None
+        if len(timed_rows) == len(mandatory_placements) == sum(c.required for c in candidates):
+            reserved = _reserve_detailed_sessions(minimum_sessions, remaining_slots, fixed, timed_rows, study_targets)
+        if reserved is None and all_slots:
+            # A greedy mandatory schedule can occupy a window needed by an
+            # uncovered target. Search both kinds of session together instead.
+            sessions = sorted([*((c, c.amount) for c in candidates if c.required), *minimum_sessions],
+                              key=lambda entry: entry[0].id)
+            reserved = _reserve_detailed_sessions(sessions, all_slots, fixed, [], study_targets)
+        if reserved is None:
+            return WorkloadRequirement(study_targets, {}, 0)
+        timed_rows, remaining_slots = reserved
+        mandatory_placements = [p for p, _, _ in timed_rows]
     timeline = fixed + [placement_interval(p) for p in mandatory_placements]
     if not valid_study_timeline(timeline):
         return WorkloadRequirement(study_targets, {}, 0)
@@ -448,8 +595,6 @@ def detailed_workload_witness(
     used_by_target = defaultdict(int)
     cursor = {}
     paced = set(paced_target_ids)
-    timed_rows = []
-    by_chunk_id = {c.chunk.chunk_id: c for c in candidates if c.chunk is not None}
     for placement in mandatory_placements:
         day = to_jst(placement.start_at).date()
         target_id = placement.chunk.study_target_id
@@ -457,11 +602,10 @@ def detailed_workload_witness(
         loads[day] += minutes
         used_by_target[target_id] += minutes
         cursor[target_id] = max(cursor.get(target_id, placement.end_at), placement.end_at)
-        if reference_rows is not None and placement.chunk.chunk_id in by_chunk_id:
-            c = by_chunk_id[placement.chunk.chunk_id]
-            timed_rows.append((placement, c, c.amount))
     for item in fixed_items:
-        used_by_target[item.study_target_id] += item.planned_minutes
+        if not item.is_cancelled:
+            used_by_target[item.study_target_id] += item.planned_minutes
+    reserved_amounts = {c.id: amount for _, c, amount in timed_rows if not c.required}
     # This partition is a proof, not an instruction to use fixed-length breaks
     # in the generated plan. AI still selects the actual schedule and pauses.
     recovery_slack = {}
@@ -480,8 +624,9 @@ def detailed_workload_witness(
     slots = list(recovery_witness_slots(remaining_slots, timeline))
     queues = defaultdict(deque)
     for c in candidates:
-        if not c.required:
-            queues[c.target_id].append((c, 0))
+        offset = reserved_amounts.get(c.id, 0)
+        if not c.required and offset < c.amount:
+            queues[c.target_id].append((c, offset))
     engine = PlacementEngine()
     for day, goal in study_targets.items():
         daily_capacity = {d: max(0, study_targets[d] - loads[d]) for d in study_targets}
@@ -513,20 +658,7 @@ def detailed_workload_witness(
                     quantity = _fit_quantity(c, min(c.amount - offset, pace_limit), capacity, detailed=True)
                     if not quantity:
                         continue
-                    estimate = quantity * c.minutes_per_unit
-                    changes = {
-                        "chunk_id": f"{chunk.chunk_id}:WITNESS:{offset}",
-                        "estimated_minutes": estimate,
-                        "scheduled_duration_minutes": scheduled_duration_minutes(estimate),
-                    }
-                    if c.range_start is not None:
-                        changes.update(range_start=c.range_start + offset, range_end=c.range_start + offset + quantity - 1)
-                    else:
-                        changes.update(
-                            theme_minute_start=chunk.theme_minute_start + offset,
-                            theme_minute_end=chunk.theme_minute_start + offset + quantity,
-                        )
-                    optional_chunk = replace(chunk, **changes)
+                    optional_chunk = _candidate_chunk(c, offset, quantity, label="WITNESS")
                     outcome = engine.place_chunk(
                         chunk=optional_chunk, free_slots=(slot,),
                         additional_not_before=start, prefer_new_study_day=False,
@@ -624,9 +756,7 @@ def validate_target_coverage(
     already_scheduled: Iterable[int] = (),
 ) -> None:
     included = {row.study_target_id for row in output.allocations} | set(already_scheduled)
-    missing = set(required_target_ids) - included
-    if missing:
-        raise AITargetCoverageError(missing)
+    validate_covered_target_ids(required_target_ids, included)
 
 
 def build_payload(
@@ -1040,26 +1170,7 @@ def place_detailed(output, candidates, days, targets, slots, completed, *, fixed
     fixed = fixed_study_intervals(fixed_items)
     engine = PlacementEngine()
     for row, candidate, offset, reason in validate_rows(output, candidates, days):
-        chunk = candidate.chunk
-        assert chunk is not None
-        if offset or row.amount != candidate.amount:
-            estimated = row.amount * candidate.minutes_per_unit
-            changes = dict(
-                chunk_id=f"{chunk.chunk_id}:DAY:{offset}",
-                estimated_minutes=estimated,
-                scheduled_duration_minutes=scheduled_duration_minutes(estimated),
-            )
-            if chunk.kind == StudyTargetKind.MATERIAL:
-                changes.update(
-                    range_start=chunk.range_start + offset,
-                    range_end=chunk.range_start + offset + row.amount - 1,
-                )
-            else:
-                changes.update(
-                    theme_minute_start=chunk.theme_minute_start + offset,
-                    theme_minute_end=chunk.theme_minute_start + offset + row.amount,
-                )
-            chunk = replace(chunk, **changes)
+        chunk = _candidate_chunk(candidate, offset, row.amount, label="DAY")
         description = _review(row, candidate, target_map, previous, completed)
         chunk = replace(
             chunk,
