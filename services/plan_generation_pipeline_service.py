@@ -19,6 +19,7 @@ from ai.errors import (
     AIOutputInvalidError,
     AIPlacementInvalidError,
     AIRequestTimeoutError,
+    AIStudyWorkloadError,
     PlanningDataChangedError,
 )
 from ai.planning_generator import DAY_PLANNING_PROMPT_VERSION, PlanningGenerator
@@ -115,6 +116,10 @@ from planning.study_breaks import (
     valid_study_timeline,
 )
 from planning.study_workload import default_study_minutes
+from planning.weekly_progress import (
+    calculate_weekly_progress,
+    limit_weekly_candidates,
+)
 from planning.work_chunk_builder import (
     WorkChunk,
     WorkChunkBuilder,
@@ -522,12 +527,41 @@ class PlanGenerationPipelineService:
 
     def _generate_day_output(
         self, *, participant_id, attempt_id, prepared, candidates, validator, now,
-        required_target_ids, already_scheduled_target_ids=(), workload=None,
+        required_target_ids, already_scheduled_target_ids=(), workload=None, progress=None,
+        reference_rows=(),
     ):
         mode = prepared.source.time_mode
         days = tuple(
             to_jst(prepared.effective_from).date() + timedelta(days=i) for i in range(7)
         )
+        # A reference allocation is offered only after the same hard checks
+        # used for an AI response have accepted it.
+        reference = DayPlanningOutput(allocations=list(reference_rows)) if reference_rows else None
+        minimum_progress = {}
+        if reference is not None:
+            try:
+                validate_target_coverage(reference, required_target_ids, already_scheduled_target_ids)
+                validator(reference, days)
+            except AIOutputInvalidError:
+                reference = None
+            else:
+                for row in reference.allocations:
+                    if row.study_target_id in (progress or {}):
+                        minimum_progress[row.study_target_id] = minimum_progress.get(row.study_target_id, 0) + row.amount
+
+        def validate_output(output):
+            validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
+            result = validator(output, days)
+            if minimum_progress:
+                actual = {}
+                for row in output.allocations:
+                    actual[row.study_target_id] = actual.get(row.study_target_id, 0) + row.amount
+                missing = {target: amount for target, amount in minimum_progress.items()
+                           if actual.get(target, 0) < amount}
+                if missing:
+                    raise AIStudyWorkloadError(f"Weekly deadline progress is too low. Minimum amounts by target: {missing}.")
+            return result
+
         payload = build_payload(
             candidates=candidates,
             targets=prepared.source.study_targets,
@@ -544,7 +578,10 @@ class PlanGenerationPipelineService:
             already_scheduled_target_ids=already_scheduled_target_ids,
             fixed_items=prepared.fixed_plan_items,
             workload=workload,
+            weekly_progress=tuple(p.payload() for p in (progress or {}).values()),
         )
+        payload["reference_allocations"] = reference.model_dump(mode="json")["allocations"] if reference else []
+        payload["minimum_weekly_amount_by_target"] = minimum_progress
         payload_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
@@ -571,13 +608,10 @@ class PlanGenerationPipelineService:
                     "Planning context changed before resuming allocation"
                 )
             output = DayPlanningOutput.model_validate(checkpoint["output"])
-            validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
-            return validator(output, days)
+            return validate_output(output)
 
-        if not candidates or (
-            mode == PlanningTimeMode.DETAILED and not prepared.free_slots
-        ):
-            validate_target_coverage(DayPlanningOutput(allocations=[]), required_target_ids, already_scheduled_target_ids)
+        def save_without_ai(output, reason):
+            result = validate_output(output)
             with transaction(self._db_path, immediate=True) as connection:
                 current = (
                     PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
@@ -594,13 +628,14 @@ class PlanGenerationPipelineService:
                 connection.execute(
                     """INSERT INTO ai_interactions
                     (participant_id, attempt_id, operation_type, created_at, prompt_version, model_name, status, request_status, error_type, structured_output_json)
-                    VALUES (?, ?, 'PLANNING_GENERATION', ?, ?, '', 'SKIPPED', 'SKIPPED', 'NO_ALLOCATABLE_WORK', ?)""",
+                    VALUES (?, ?, 'PLANNING_GENERATION', ?, ?, '', 'SKIPPED', 'SKIPPED', ?, ?)""",
                     (
                         participant_id,
                         attempt_id,
                         to_db_utc(now),
                         DAY_PLANNING_PROMPT_VERSION,
-                        checkpoint_json(DayPlanningOutput(allocations=[])),
+                        reason,
+                        checkpoint_json(output),
                     ),
                 )
                 PlanGenerationAttemptRepository.advance_stage_in_transaction(
@@ -610,7 +645,11 @@ class PlanGenerationPipelineService:
                     next_stage=AttemptStage.SCHEDULING,
                     now=now,
                 )
-            return validator(DayPlanningOutput(allocations=[]), days)
+            return result
+
+        if not candidates or (mode == PlanningTimeMode.DETAILED and not prepared.free_slots):
+            empty = DayPlanningOutput(allocations=[])
+            return save_without_ai(empty, "NO_ALLOCATABLE_WORK")
         try:
             generator = self._day_generator()
         except AIGenerationError:
@@ -649,6 +688,7 @@ class PlanGenerationPipelineService:
                 model_name=generator.model_name,
                 now=now,
             )
+            output = None
             try:
                 output = generator.generate_days(payload, correction_feedback=feedback)
                 with transaction(self._db_path) as connection:
@@ -662,8 +702,7 @@ class PlanGenerationPipelineService:
                         connection, participant_id=participant_id, attempt=current
                     )
                     assert_plan_snapshot(connection, participant_id, prepared.snapshot)
-                validate_target_coverage(output, required_target_ids, already_scheduled_target_ids)
-                result = validator(output, days)
+                result = validate_output(output)
                 self._checkpoint_repository.record_planning_ai_success(
                     participant_id=participant_id,
                     attempt_id=attempt_id,
@@ -679,6 +718,13 @@ class PlanGenerationPipelineService:
                     error_type=self._error_type(exc),
                 )
                 if index == 1:
+                    # Provider responses remain recorded as failed. A locally
+                    # validated allocation can recover semantic scheduling
+                    # failures without asking the learner to generate again.
+                    known = {c.id: c.target_id for c in candidates}
+                    if (reference is not None and output is not None
+                        and all(known.get(row.candidate_id) == row.study_target_id for row in output.allocations)):
+                        return save_without_ai(reference, "VALIDATED_REFERENCE_FALLBACK")
                     raise
                 feedback = str(exc)
             except Exception as exc:
@@ -1477,7 +1523,8 @@ class PlanGenerationPipelineService:
             goals=(prepared.source.goals),
             work_segments=(mandatory_segments),
             target_deadlines=target_deadlines,
-            strict_goal_ids=(strict_goal_ids),
+            strict_goal_ids={g.id for g in prepared.source.goals
+                             if g.id in strict_goal_ids and g.deadline_at <= prepared.horizon_end},
             preferred_chunk_minutes_by_target=(preferred_chunk_minutes),
             not_before=(prepared.effective_from),
         )
@@ -1661,6 +1708,9 @@ class PlanGenerationPipelineService:
         # AI②前 Soft allocation context
         # ------------------------------------------
 
+        due_strict_goal_ids = {g.id for g in prepared.source.goals
+                               if g.id in strict_goal_ids and g.deadline_at <= prepared.horizon_end}
+        optional_goal_ids = best_effort_goal_ids | (strict_goal_ids - due_strict_goal_ids)
         optional_context = (
             self
             ._optional_context_builder
@@ -1685,10 +1735,10 @@ class PlanGenerationPipelineService:
                     .work_segments
                 ),
                 strict_goal_ids=(
-                    strict_goal_ids
+                    due_strict_goal_ids
                 ),
                 best_effort_goal_ids=(
-                    best_effort_goal_ids
+                    optional_goal_ids
                 ),
                 mandatory_chunks=(
                     all_mandatory_chunks
@@ -1726,8 +1776,8 @@ class PlanGenerationPipelineService:
             study_targets=prepared.source.study_targets,
             learning_policies=prepared.source.learning_policies,
             work_segments=prepared.work_segments,
-            strict_goal_ids=strict_goal_ids,
-            best_effort_goal_ids=best_effort_goal_ids,
+            strict_goal_ids=due_strict_goal_ids,
+            best_effort_goal_ids=optional_goal_ids,
             mandatory_chunks=all_mandatory_chunks,
             not_before=prepared.effective_from,
             theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
@@ -1778,6 +1828,27 @@ class PlanGenerationPipelineService:
             prepared.source.goals,
         )
 
+        requested = self._study_targets_by_day(prepared)
+        progress = self._weekly_progress(prepared, remaining_work, requested)
+        fixed_amounts = {}
+        fixed_prefixes = {}
+        targets_by_id = {t.id: t for t in prepared.source.study_targets}
+        for item in prepared.carried_items:
+            if item.study_target_id not in progress:
+                continue
+            if item.range_start is not None:
+                amount = item.range_end - item.range_start + 1
+                target = targets_by_id[item.study_target_id]
+                path = WorkSegmentBuilder._build_material_path(target)
+                prefix = path.index(item.range_end) - path.index(target.next_position) + 1
+                fixed_prefixes[item.study_target_id] = max(prefix, fixed_prefixes.get(item.study_target_id, 0))
+            else:
+                amount = item.planned_minutes - item.review_minutes
+            fixed_amounts[item.study_target_id] = fixed_amounts.get(item.study_target_id, 0) + amount
+        candidates = limit_weekly_candidates(
+            candidates, progress, fixed_amounts=fixed_amounts, fixed_prefixes=fixed_prefixes,
+        )
+
         def validate_placement(output, days):
             placements = place_detailed(
                 output,
@@ -1826,11 +1897,12 @@ class PlanGenerationPipelineService:
             )
             if alternative.success:
                 workload_schedule = alternative
-        requested = self._study_targets_by_day(prepared)
+        reference_rows = []
         workload = detailed_workload_witness(
             candidates, requested, workload_schedule.remaining_slots,
             mandatory_placements=workload_schedule.placements,
             fixed_items=prepared.fixed_plan_items,
+            paced_target_ids=progress, reference_rows=reference_rows,
         )
 
         scheduled_chunks = self._generate_day_output(
@@ -1842,7 +1914,7 @@ class PlanGenerationPipelineService:
             validator=validate_placement,
             required_target_ids=required_target_ids,
             already_scheduled_target_ids=fixed_target_ids,
-            workload=workload,
+            workload=workload, progress=progress, reference_rows=reference_rows,
         )
 
         # ------------------------------------------
@@ -1954,6 +2026,40 @@ class PlanGenerationPipelineService:
             else:
                 targets[day] = max(0, reference - credit)
         return targets
+
+    def _weekly_progress(self, prepared, candidates, requested):
+        end = to_jst(prepared.horizon_end).date() - timedelta(days=1)
+        deadlines = sorted({c.actual_deadline for c in candidates if c.actual_deadline and c.actual_deadline > end})
+        if not deadlines:
+            return {}
+        source = prepared.source
+        future_by_day = {}
+        if source.time_mode == PlanningTimeMode.DETAILED:
+            slots = self._free_slot_builder.build(
+                window_start=prepared.horizon_end,
+                window_end=datetime.combine(deadlines[-1] + timedelta(days=1), time.min, JST),
+                weekly_available_times=source.weekly_available_times,
+                extra_available_times=source.extra_available_times,
+                busy_events=source.busy_events,
+                fixed_plan_items=(),
+            )
+            for slot in slots:
+                day = to_jst(slot.start_at).date()
+                future_by_day[day] = future_by_day.get(day, 0) + maximum_study_minutes(slot.duration_minutes)
+        future_minutes_by_deadline = {}
+        day = end + timedelta(days=1)
+        total = 0
+        for deadline in deadlines:
+            while day <= deadline:
+                reference = (source.daily_target_minutes if source.time_mode == PlanningTimeMode.DAILY_TARGET
+                             else default_study_minutes(day))
+                total += min(reference, future_by_day.get(day, 0)) if source.time_mode == PlanningTimeMode.DETAILED else reference
+                day += timedelta(days=1)
+            future_minutes_by_deadline[deadline] = total
+        return calculate_weekly_progress(
+            candidates, end=end, current_minutes=sum(requested.values()),
+            future_minutes_by_deadline=future_minutes_by_deadline,
+        )
 
     def _daily_preflight(
         self, prepared: _PreparedContext,
@@ -2084,8 +2190,17 @@ class PlanGenerationPipelineService:
                 )
 
         requested = self._study_targets_by_day(prepared)
-        workload = daily_workload_witness(candidates, requested)
         required_target_ids = {c.target_id for c in candidates}
+        progress = self._weekly_progress(prepared, candidates, requested)
+        candidates = limit_weekly_candidates(candidates, progress)
+        reference_rows = []
+        workload = daily_workload_witness(candidates, requested, paced_target_ids=progress, reference_rows=reference_rows)
+        if required_target_ids - {row.study_target_id for row in reference_rows} or workload.minimum_total == 0:
+            reference_rows = []
+            daily_workload_witness(
+                candidates, requested, paced_target_ids=progress, reference_rows=reference_rows,
+                reserve_coverage=True,
+            )
         tasks = self._generate_day_output(
             participant_id=participant_id,
             attempt_id=attempt.id,
@@ -2093,7 +2208,7 @@ class PlanGenerationPipelineService:
             candidates=candidates,
             now=now,
             required_target_ids=required_target_ids,
-            workload=workload,
+            workload=workload, progress=progress, reference_rows=reference_rows,
             validator=lambda output, days: allocate_daily(
                 output,
                 candidates,

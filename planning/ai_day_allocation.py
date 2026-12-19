@@ -291,20 +291,44 @@ def _fit_quantity(candidate: Candidate, amount: int, minutes: int, *, detailed: 
     return 0
 
 
+def _paced_amount_for_day(remaining: int, day: date, daily_capacity, *, theme: bool) -> int:
+    """Spread a paced prefix in proportion to the remaining week's time."""
+    capacity = sum(minutes for study_day, minutes in daily_capacity.items() if study_day >= day)
+    if not capacity:
+        return remaining
+    proportional = (remaining * daily_capacity[day] + capacity - 1) // capacity
+    return min(remaining, max(10 if theme else 1, proportional))
+
+
+def _reference_row(candidate: Candidate, day: date, amount: int, pause: int) -> DayAllocation:
+    return DayAllocation(
+        day=day, candidate_id=candidate.id, study_target_id=candidate.target_id,
+        amount=amount, reason="deadline" if candidate.actual_deadline else "balance",
+        review_minutes=0, review_from=None, break_before_minutes=pause,
+    )
+
+
 def daily_workload_witness(
     candidates, study_targets: dict[date, int], *, earliest_by_target=None,
+    paced_target_ids=(), reference_rows: list[DayAllocation] | None = None,
+    reserve_coverage: bool = False,
 ) -> WorkloadRequirement:
     """Only enforce workload that can be assigned within the day references."""
     days = tuple(study_targets)
     loads = dict.fromkeys(days, 0)
     used_by_target = defaultdict(int)
     last_day = dict(earliest_by_target or {})
-    required = sorted((c for c in candidates if c.required), key=lambda c: (c.deadline, c.id))
+    paced = set(paced_target_ids)
+    coverage = _daily_coverage_work(candidates, days) if reserve_coverage else []
+    required = sorted([*(c for c in candidates if c.required), *coverage], key=lambda c: (c.deadline, c.id))
+    reserved_ids = {c.id for c in coverage}
+    overloaded = False
     recurring = any(c.recurring for c in candidates)
     # Schedule deadline work first. If the normal budget is insufficient, the
     # existing deadline-overload validator remains authoritative.
     for c in required:
         remaining = c.amount
+        earliest = last_day.get(c.target_id, days[0])
         for day in days:
             if day > c.deadline or not remaining:
                 break
@@ -317,34 +341,77 @@ def daily_workload_witness(
                 if not quantity:
                     break
                 minutes = math.ceil(quantity * c.minutes_per_unit)
+                if reference_rows is not None:
+                    reference_rows.append(_reference_row(c, day, quantity, MIN_BREAK_MINUTES if loads[day] else 0))
                 loads[day] += minutes
                 used_by_target[c.target_id] += minutes
                 last_day[c.target_id] = day
                 remaining -= quantity
-        if remaining:
+        if remaining and not reserve_coverage:
             return WorkloadRequirement(study_targets, {}, 0)
+        if remaining:
+            # The reference may exceed the soft daily target for required work
+            # or the minimum contact with a target. The actual overload proof
+            # in allocate_daily still decides whether this solution is valid.
+            available_days = [day for day in days if earliest <= day <= c.deadline]
+            if not available_days:
+                return WorkloadRequirement(study_targets, {}, 0)
+            extra = defaultdict(int)
+            unit_minutes = math.ceil(c.minutes_per_unit)
+            for _ in range(remaining):
+                day = min(available_days, key=lambda d: (
+                    max(0, loads[d] + unit_minutes - study_targets[d]) - max(0, loads[d] - study_targets[d]),
+                    max(0, loads[d] - study_targets[d]), d,
+                ))
+                extra[day] += 1
+                loads[day] += unit_minutes
+                used_by_target[c.target_id] += unit_minutes
+                last_day[c.target_id] = max(last_day.get(c.target_id, day), day)
+            if reference_rows is not None:
+                block = max(1, math.floor(MAX_CONTINUOUS_STUDY_MINUTES / c.minutes_per_unit))
+                for day, amount in extra.items():
+                    while amount:
+                        quantity = min(block, amount)
+                        reference_rows.append(_reference_row(c, day, quantity, MIN_BREAK_MINUTES))
+                        amount -= quantity
+            overloaded = True
 
     queues = defaultdict(deque)
     for c in candidates:
-        if not c.required:
-            queues[c.target_id].append((c, c.amount))
+        remaining = c.amount - int(c.id in reserved_ids)
+        if not c.required and remaining:
+            queues[c.target_id].append((c, remaining))
     for day in days:
+        daily_capacity = {d: max(0, study_targets[d] - loads[d]) for d in days}
+        pace_remaining = {
+            target_id: _paced_amount_for_day(
+                sum(amount for _, amount in queue), day, daily_capacity,
+                theme=queue[0][0].range_start is None,
+            ) for target_id, queue in queues.items() if target_id in paced and queue
+        }
         while loads[day] < study_targets[day]:
             available = study_targets[day] - loads[day]
             progress = False
-            for target_id in sorted(queues, key=lambda t: (used_by_target[t], t)):
+            for target_id in sorted(queues, key=lambda t: (used_by_target[t] > 0, t not in paced, used_by_target[t], t)):
                 if not queues[target_id] or day < last_day.get(target_id, days[0]):
                     continue
                 c, remaining = queues[target_id][0]
                 if c.deadline is not None and day > c.deadline:
                     continue
                 limit = max(MAX_CONTINUOUS_STUDY_MINUTES, math.ceil(c.minutes_per_unit))
-                quantity = _fit_quantity(c, remaining, min(available, limit), detailed=False)
+                pace_limit = pace_remaining.get(target_id, remaining)
+                if c.actual_deadline is not None and c.actual_deadline <= days[-1]:
+                    pace_limit = remaining
+                quantity = _fit_quantity(c, min(remaining, pace_limit), min(available, limit), detailed=False)
                 if not quantity:
                     continue
                 minutes = math.ceil(quantity * c.minutes_per_unit)
+                if reference_rows is not None:
+                    reference_rows.append(_reference_row(c, day, quantity, MIN_BREAK_MINUTES if loads[day] else 0))
                 loads[day] += minutes
                 used_by_target[target_id] += minutes
+                if target_id in pace_remaining:
+                    pace_remaining[target_id] = max(0, pace_remaining[target_id] - quantity)
                 queues[target_id].popleft()
                 if quantity < remaining:
                     queues[target_id].appendleft((c, remaining - quantity))
@@ -360,12 +427,17 @@ def daily_workload_witness(
         for c in candidates
     ):
         return WorkloadRequirement(study_targets, {}, 0)
+    if reference_rows is not None:
+        reference_rows.sort(key=lambda row: row.day)
+    if overloaded:
+        return WorkloadRequirement(study_targets, {}, 0)
     return WorkloadRequirement.from_witness(study_targets, loads, recurring=recurring)
 
 
 def detailed_workload_witness(
     candidates, study_targets: dict[date, int], remaining_slots,
-    mandatory_placements=(), fixed_items=(),
+    mandatory_placements=(), fixed_items=(), *, paced_target_ids=(),
+    reference_rows: list[DayAllocation] | None = None,
 ) -> WorkloadRequirement:
     """Construct a conservative rest-aware workload using actual free windows."""
     fixed = fixed_study_intervals(fixed_items)
@@ -375,6 +447,9 @@ def detailed_workload_witness(
     loads = dict.fromkeys(study_targets, 0)
     used_by_target = defaultdict(int)
     cursor = {}
+    paced = set(paced_target_ids)
+    timed_rows = []
+    by_chunk_id = {c.chunk.chunk_id: c for c in candidates if c.chunk is not None}
     for placement in mandatory_placements:
         day = to_jst(placement.start_at).date()
         target_id = placement.chunk.study_target_id
@@ -382,6 +457,9 @@ def detailed_workload_witness(
         loads[day] += minutes
         used_by_target[target_id] += minutes
         cursor[target_id] = max(cursor.get(target_id, placement.end_at), placement.end_at)
+        if reference_rows is not None and placement.chunk.chunk_id in by_chunk_id:
+            c = by_chunk_id[placement.chunk.chunk_id]
+            timed_rows.append((placement, c, c.amount))
     for item in fixed_items:
         used_by_target[item.study_target_id] += item.planned_minutes
     # This partition is a proof, not an instruction to use fixed-length breaks
@@ -406,9 +484,16 @@ def detailed_workload_witness(
             queues[c.target_id].append((c, 0))
     engine = PlacementEngine()
     for day, goal in study_targets.items():
+        daily_capacity = {d: max(0, study_targets[d] - loads[d]) for d in study_targets}
+        pace_remaining = {
+            target_id: _paced_amount_for_day(
+                sum(c.amount - offset for c, offset in queue), day, daily_capacity,
+                theme=queue[0][0].range_start is None,
+            ) for target_id, queue in queues.items() if target_id in paced and queue
+        }
         while loads[day] < goal:
             progress = False
-            for target_id in sorted(queues, key=lambda t: (used_by_target[t], t)):
+            for target_id in sorted(queues, key=lambda t: (used_by_target[t] > 0, t not in paced, used_by_target[t], t)):
                 if not queues[target_id]:
                     continue
                 c, offset = queues[target_id][0]
@@ -422,7 +507,10 @@ def detailed_workload_witness(
                         start = max(start, cursor.get(target_id, start))
                     end = min(slot.end_at, chunk.must_finish_before or slot.end_at)
                     capacity = min(goal - loads[day], int((end - start).total_seconds() // 60))
-                    quantity = _fit_quantity(c, c.amount - offset, capacity, detailed=True)
+                    pace_limit = pace_remaining.get(target_id, c.amount - offset)
+                    if c.actual_deadline is not None and c.actual_deadline <= max(study_targets):
+                        pace_limit = c.amount - offset
+                    quantity = _fit_quantity(c, min(c.amount - offset, pace_limit), capacity, detailed=True)
                     if not quantity:
                         continue
                     estimate = quantity * c.minutes_per_unit
@@ -449,11 +537,15 @@ def detailed_workload_witness(
                     if not valid_study_timeline([*timeline, interval]):
                         continue
                     timeline.append(interval)
+                    if reference_rows is not None:
+                        timed_rows.append((outcome.placement, c, quantity))
                     slots.remove(slot)
                     slots.extend(outcome.remaining_slots)
                     loads[day] += optional_chunk.scheduled_duration_minutes
                     used_by_target[target_id] += optional_chunk.scheduled_duration_minutes
                     cursor[target_id] = outcome.placement.end_at
+                    if target_id in pace_remaining:
+                        pace_remaining[target_id] = max(0, pace_remaining[target_id] - quantity)
                     queues[target_id].popleft()
                     if offset + quantity < c.amount:
                         queues[target_id].appendleft((c, offset + quantity))
@@ -465,6 +557,17 @@ def detailed_workload_witness(
                 break
     if any(not used_by_target[c.target_id] for c in candidates):
         return WorkloadRequirement(study_targets, {}, 0)
+    if reference_rows is not None:
+        previous_end = None
+        for placement, candidate, amount in sorted(timed_rows, key=lambda row: row[0].start_at):
+            day = to_jst(placement.start_at).date()
+            previous_ends = [i.end_at for i in fixed if i.end_at <= placement.start_at
+                             and to_jst(i.end_at).date() == day]
+            if previous_end is not None and to_jst(previous_end).date() == day:
+                previous_ends.append(previous_end)
+            pause = int((placement.start_at - max(previous_ends)).total_seconds() // 60) if previous_ends else 0
+            reference_rows.append(_reference_row(candidate, day, amount, pause))
+            previous_end = placement.end_at
     return WorkloadRequirement.from_witness(
         study_targets, loads, recurring=any(c.recurring for c in candidates),
         recovery_slack=recovery_slack,
@@ -541,6 +644,7 @@ def build_payload(
     already_scheduled_target_ids=(),
     fixed_items=(),
     workload: WorkloadRequirement | None = None,
+    weekly_progress=(),
 ):
     by_target = defaultdict(list)
     for candidate in candidates:
@@ -559,6 +663,7 @@ def build_payload(
             [item.start_at.isoformat(), item.end_at.isoformat()] for item in fixed_items
         ],
         "required_target_ids": sorted(set(required_target_ids) - set(already_scheduled_target_ids)),
+        "weekly_progress": list(weekly_progress),
         "already_scheduled_target_ids": sorted(already_scheduled_target_ids),
         "days": [day.isoformat() for day in days],
         "daily_target_minutes": daily_target,
@@ -643,7 +748,10 @@ def validate_rows(
             raise AIOutputInvalidError("candidate after its deadline")
         previous_day = row.day
         if used[candidate.id] + row.amount > candidate.amount:
-            raise AIOutputInvalidError("candidate amount exceeds remaining work")
+            raise AIOutputInvalidError(
+                f"Candidate {candidate.id} for target {candidate.target_id} exceeds its weekly amount: "
+                f"{used[candidate.id] + row.amount}/{candidate.amount}. Reduce the quantity."
+            )
         # A later material range may never skip earlier new work.
         if candidate.range_start is not None:
             for predecessor in by_target[candidate.target_id]:
@@ -653,7 +761,10 @@ def validate_rows(
                     raise AIOutputInvalidError("material sequence has a gap")
         offset = used[candidate.id]
         used[candidate.id] += row.amount
-        yield row, candidate, offset, _reason(row, candidate)
+        reason = _reason(row, candidate)
+        if candidate.actual_deadline is not None and candidate.actual_deadline > days[-1]:
+            reason = f"{candidate.actual_deadline:%m/%d}の期限から逆算した今週分の学習を進めるため。"
+        yield row, candidate, offset, reason
     if any(c.required and used[c.id] != c.amount for c in candidates):
         raise AIOutputInvalidError("required work is missing")
 
@@ -758,7 +869,7 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
             continuous_minutes == 0 and long_unit
         ):
             raise AIStudyBreakError(
-                "Continuous study is too long. Split divisible work into shorter rows and choose "
+                f"Continuous study is too long on {row.day}, candidate {candidate.id}. Split divisible work into shorter rows and choose "
                 "positive break_before_minutes between study blocks."
             )
         continuous_minutes += minutes
@@ -815,7 +926,10 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
     if caps is not None:
         overloaded = [day for day in days if loads[day] > caps[day]]
         if any(optional[day] for day in overloaded):
-            raise AIOutputInvalidError("optional work beyond minimum target coverage or review exceeds daily study target")
+            raise AIStudyWorkloadError(
+                "Optional work beyond minimum target coverage or review exceeds daily study target: "
+                + ", ".join(f"{day}: {loads[day]}/{caps[day]} minutes" for day in overloaded if optional[day])
+            )
         obligations = [*(c for c in candidates if c.required), *coverage]
         required_excess = max(
             [0] + [
@@ -832,7 +946,7 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
         if (daily_target is not None or any(coverage_loads[day] for day in overloaded)) and excess > max(required_excess, indivisible_excess) and not _proven_minimal_overload(
             obligations, days, caps, excess
         ):
-            raise AIOutputInvalidError("daily target overload is not necessary for deadlines or minimum weekly target coverage")
+            raise AIStudyWorkloadError("Daily target overload is not necessary for deadlines or minimum weekly target coverage.")
         if workload is not None and workload.minimum_total == 0 and required_loads:
             # The normal budget could not contain the mandatory work. Check
             # what can still fit once the AI has assigned that deadline work.
@@ -977,11 +1091,11 @@ def place_detailed(output, candidates, days, targets, slots, completed, *, fixed
         if outcome is None:
             if row.break_before_minutes:
                 raise AIStudyBreakError(
-                    "The selected study duration plus break cannot fit the available slot. "
+                    f"Candidate {candidate.id} on {row.day}: the selected study duration plus break cannot fit the available slot. "
                     "Choose another day/order or reduce optional workload while retaining recovery."
                 )
             raise AIPlacementInvalidError(
-                "selected day/order cannot fit the available slots"
+                f"Candidate {candidate.id} on {row.day}: selected day/order cannot fit the available slots"
             )
         placed = replace(
             outcome.placement,
