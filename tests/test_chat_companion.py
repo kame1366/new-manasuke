@@ -2317,25 +2317,69 @@ def test_group_theme_after_achievement_or_archiving_does_not_require_minutes(tmp
     assert StudyResultRepository(db).sum_theme_actual_minutes_by_target(participant_id=_USER)[target_id] == 35
 
 
-def test_settings_continuation_checkbox_only_for_theme_with_active_time_goal(tmp_path, monkeypatch):
-    db, _, _ = _seed(tmp_path)
+@pytest.mark.parametrize("continuation", [False, True])
+def test_create_and_edit_theme_continuation_without_time_goal(tmp_path, monkeypatch, continuation):
+    db, _, material = _seed(tmp_path)
+    target_repo = StudyTargetRepository(db)
+    app = _app(db, monkeypatch)
+    app.switch_page("pages/01_learning_settings.py").run()
+    prefix = f"study_target_create_{_USER}_0"
+    assert not any(widget.key == f"{prefix}_continue_after_time_goal" for widget in app.checkbox)
+
+    app.radio(key=f"{prefix}_kind").set_value(StudyTargetKind.THEME).run()
+    app.text_input(key=f"{prefix}_title").set_value("英単語の復習")
+    checkbox = app.checkbox(key=f"{prefix}_continue_after_time_goal")
+    assert checkbox.label == "継続的に学習する" and not checkbox.value
+    checkbox.set_value(continuation)
+    version = ParticipantRepository(db).get_planning_data_version(_USER)
+    app.button(key=f"{prefix}_submit").click().run()
+    assert not app.exception and not app.error
+    theme = next(t for t in target_repo.list_active_by_participant(_USER) if t.title == "英単語の復習")
+    assert theme.continue_after_time_goal is continuation
+    assert ParticipantRepository(db).get_planning_data_version(_USER) == version + 1
+    assert not GoalRepository(db).list_active_by_participant(_USER)
+
+    selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
+    selector.set_value(theme.id).run()
+    checkbox = next(widget for widget in app.checkbox if widget.label == "継続的に学習する")
+    assert checkbox.value is continuation
+    checkbox.set_value(not continuation)
+    next(button for button in app.button if button.label == "変更を保存").click().run()
+    assert not app.exception and not app.error
+    assert target_repo.get_by_id(_USER, theme.id).continue_after_time_goal is not continuation
+    assert ParticipantRepository(db).get_planning_data_version(_USER) == version + 2
+
+    selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
+    selector.set_value(material).run()
+    assert not any(widget.label == "継続的に学習する" for widget in app.checkbox)
+
+
+def test_settings_continuation_for_theme_with_active_time_goal(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
     target_repo = StudyTargetRepository(db)
     theme = next(t for t in target_repo.list_active_by_participant(_USER) if t.kind == StudyTargetKind.THEME)
     other = target_repo.create(StudyTarget(0, _USER, StudyTargetKind.THEME, "通常のテーマ"))
     goal = GoalRepository(db).create(Goal(0, _USER, theme.id, GoalType.TEST, "時間目標",
                                          _NOW + timedelta(days=3), Importance.MEDIUM, target_minutes=30))
+    item = next(item for item in _items(db, plan_id) if item.study_target_id == theme.id)
+    result = StudyResultService(db_path=db).record(
+        participant_id=_USER, plan_item_id=item.id, status=StudyResultStatus.COMPLETED,
+        actual_minutes=30, now=_NOW,
+    )
     app = _app(db, monkeypatch)
     app.switch_page("pages/01_learning_settings.py").run()
     selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
     selector.set_value(other).run()
-    assert not any(widget.label == "時間目標の達成後も続ける" for widget in app.checkbox)
+    assert not next(widget for widget in app.checkbox if widget.label == "継続的に学習する").value
     selector = next(widget for widget in app.selectbox if widget.label == "編集する学習タスク")
     selector.set_value(theme.id).run()
-    checkbox = next(widget for widget in app.checkbox if widget.label == "時間目標の達成後も続ける")
+    checkbox = next(widget for widget in app.checkbox if widget.label == "継続的に学習する")
     assert not checkbox.value
+    assert any(caption.value == "学習時間：30分／目標 30分" for caption in app.caption)
     checkbox.set_value(True)
     next(button for button in app.button if button.label == "変更を保存").click().run()
     assert not app.exception and not app.error
     assert target_repo.get_by_id(_USER, theme.id).continue_after_time_goal is True
     assert [g.id for g in GoalRepository(db).list_active_by_participant(_USER)] == [goal]
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=_USER, plan_item_id=item.id) == result
     assert target_repo.get_by_id(_USER, other).continue_after_time_goal is False

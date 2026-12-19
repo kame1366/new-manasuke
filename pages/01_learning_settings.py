@@ -57,6 +57,13 @@ from ui.readiness import DAILY_TARGET_LABEL, SAVE_TIME_MODE_LABEL, TIME_MODE_LAB
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
+CONTINUOUS_STUDY_LABEL = "継続的に学習する"
+CONTINUOUS_STUDY_HELP = (
+    "予習や英単語など、繰り返し取り組む学習に使います。"
+    "時間目標を達成しても、次の計画で学習を続けます。"
+    "時間目標がないテーマは、チェックしなくても完了後の計画に含まれます。"
+)
+
 st.set_page_config(
     page_title="学習設定 | Manasuke",
     page_icon=APP_ICON_PATH,
@@ -562,6 +569,14 @@ with tab_targets:
             key=f"{prefix}_priority",
         )
 
+        continuation = False
+        if kind == StudyTargetKind.THEME:
+            continuation = st.checkbox(
+                CONTINUOUS_STUDY_LABEL,
+                key=f"{prefix}_continue_after_time_goal",
+                help=CONTINUOUS_STUDY_HELP,
+            )
+
         has_deadline = st.checkbox(
             "達成期限を設定する",
             key=f"{prefix}_has_deadline",
@@ -605,6 +620,7 @@ with tab_targets:
                     ),
                     deadline_date=deadline_date,
                     ranges=validated_ranges,
+                    continue_after_time_goal=continuation,
                 )
 
                 policy = LearningPolicy(
@@ -690,16 +706,16 @@ with tab_targets:
                 st.caption("テーマ")
                 time_goal = theme_time_goal_minutes(target, active_goals)
                 if time_goal is None:
-                    st.caption("継続学習。完了記録は予定1件の結果です。")
+                    st.caption("継続学習")
                 else:
                     completed = theme_completed.get(target.id, 0)
-                    st.caption(f"時間目標：実績 {completed}分／{time_goal}分")
+                    st.caption(f"学習時間：{completed}分／目標 {time_goal}分")
                     if target.continue_after_time_goal:
-                        st.caption("時間目標の達成後も継続します。")
+                        st.caption("目標達成後も学習を続けます。")
                     elif completed >= time_goal:
-                        st.caption("時間目標を達成済みのため、次の計画への自動配分は終了しています。編集から継続を選べます。")
+                        st.caption("時間目標を達成しました。学習を続ける場合は、編集から「継続的に学習する」を選んでください。")
                     else:
-                        st.caption("時間目標を達成すると自動配分を終了します。")
+                        st.caption("時間目標を達成すると、このテーマの追加予定はなくなります。")
 
             if target.note:
                 st.caption(target.note)
@@ -865,19 +881,19 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
                 if selected_target.kind == StudyTargetKind.THEME:
                     time_goal = theme_time_goal_minutes(selected_target, active_goals)
                     if time_goal is not None:
-                        st.caption(f"時間目標：実績 {theme_completed.get(selected_target.id, 0)}分／{time_goal}分")
-                        new_continuation = st.checkbox(
-                            "時間目標の達成後も続ける",
-                            value=selected_target.continue_after_time_goal,
-                            key=f"{form_prefix}_continue_after_time_goal",
-                            help="達成前は残りの時間と目標の期限を使います。実績で時間目標を満たしたあとも、継続テーマとして新しい予定を作ります。",
-                        )
+                        st.caption(f"学習時間：{theme_completed.get(selected_target.id, 0)}分／目標 {time_goal}分")
+                    new_continuation = st.checkbox(
+                        CONTINUOUS_STUDY_LABEL,
+                        value=selected_target.continue_after_time_goal,
+                        key=f"{form_prefix}_continue_after_time_goal",
+                        help=CONTINUOUS_STUDY_HELP,
+                    )
 
                 new_has_deadline = st.checkbox(
                     "達成期限を設定する",
                     value=selected_target.deadline_date is not None,
                     key=f"{form_prefix}_has_deadline",
-                    help="計画の配分に使う期限です。テーマの予定1件の完了記録とは別に扱います。"
+                    help="いつまでに取り組みたいかを設定します。計画を立てる際の目安になります。"
                     if selected_target.kind == StudyTargetKind.THEME else None,
                 )
                 new_deadline_date = None

@@ -1794,13 +1794,21 @@ def test_long_deadline_and_fixed_item_coverage_survive_replan(tmp_path, monkeypa
     assert len(calls) == 2
 
 
-def _theme_only_database(tmp_path, mode, *, daily_target=30, deadline_date=None):
+def _theme_only_database(tmp_path, mode, *, daily_target=30, deadline_date=None, continuation=False):
+    from domain.models import LearningPolicy
+    from services.study_target_settings_service import StudyTargetSettingsService
+
     db, material = setup(tmp_path, mode, deadline=False, units=1, target_minutes=daily_target)
     with transaction(db) as conn:
         conn.execute("UPDATE study_targets SET next_position=2 WHERE id=?", (material,))
-    theme = StudyTargetRepository(db).create(StudyTarget(
+    target = StudyTarget(
         0, PID, StudyTargetKind.THEME, "英語予習", deadline_date=deadline_date,
-    ))
+        continue_after_time_goal=continuation,
+    )
+    theme = StudyTargetSettingsService(db).create_with_policy(
+        target=target, policy=LearningPolicy.default_for_target(target),
+        expected_version=ParticipantRepository(db).get_planning_data_version(PID),
+    )
     return db, theme
 
 
@@ -1808,12 +1816,14 @@ def _theme_only_database(tmp_path, mode, *, daily_target=30, deadline_date=None)
 @pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
 @pytest.mark.parametrize("actual_minutes", [None, 30])
 @pytest.mark.parametrize("dated", [False, True])
-def test_recurring_theme_remains_after_record_and_later_week(tmp_path, monkeypatch, mode, operation, actual_minutes, dated):
+@pytest.mark.parametrize("continuation", [False, True])
+def test_recurring_theme_remains_after_record_and_later_week(tmp_path, monkeypatch, mode, operation, actual_minutes, dated, continuation):
     from domain.enums import StudyResultStatus
     from repositories.study_result_repository import StudyResultRepository
     from services.study_result_service import StudyResultService
 
-    db, theme = _theme_only_database(tmp_path, mode, deadline_date=NOW.date()+timedelta(days=3) if dated else None)
+    db, theme = _theme_only_database(tmp_path, mode, deadline_date=NOW.date()+timedelta(days=3) if dated else None, continuation=continuation)
+    assert StudyTargetRepository(db).get_by_id(PID, theme).continue_after_time_goal is continuation
     service = PlanGenerationApplicationService(db_path=db)
     def decide(payload):
         assert set(payload["required_target_ids"]) == {theme}
@@ -1947,21 +1957,13 @@ def test_theme_result_change_during_generation_preserves_prior_plan(tmp_path, mo
 @pytest.mark.parametrize("mode", list(PlanningTimeMode))
 def test_continued_goal_with_new_finite_goal_and_ai_omission(tmp_path, monkeypatch, mode):
     from domain.enums import StudyResultStatus
-    from domain.models import LearningPolicy
-    from repositories.participant_repository import ParticipantRepository
     from services.study_result_service import StudyResultService
-    from services.study_target_settings_service import StudyTargetSettingsService
 
-    db, theme = _theme_only_database(tmp_path, mode, daily_target=60)
+    db, theme = _theme_only_database(tmp_path, mode, daily_target=60, continuation=True)
+    assert StudyTargetRepository(db).get_by_id(PID, theme).continue_after_time_goal is True
     goal_repo = GoalRepository(db)
     first_goal = goal_repo.create(Goal(0, PID, theme, GoalType.TEST, "30分の目標",
                                       NOW+timedelta(days=2), Importance.MEDIUM, target_minutes=30))
-    target = StudyTargetRepository(db).get_by_id(PID, theme)
-    StudyTargetSettingsService(db).update_settings(
-        participant_id=PID, study_target_id=theme, title=target.title, note=None,
-        deadline_date=None, estimated_minutes_per_unit=None, policy=LearningPolicy.default_for_target(target),
-        expected_version=ParticipantRepository(db).get_planning_data_version(PID), continue_after_time_goal=True,
-    )
     mock_sdk(monkeypatch, lambda p: {"allocations": p["reference_allocations"]})
     initial = generate(db).plan
     item = items(db, initial)[0]

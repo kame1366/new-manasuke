@@ -254,15 +254,7 @@ class StudyTargetSettingsService:
             continuation = bool(row["continue_after_time_goal"])
             if continue_after_time_goal is not None:
                 if continue_after_time_goal and kind != StudyTargetKind.THEME:
-                    raise ValueError("時間目標の達成後の継続はテーマだけに設定できます。")
-                if continue_after_time_goal and not continuation:
-                    active_goal = connection.execute(
-                        """SELECT 1 FROM goals WHERE participant_id = ? AND study_target_id = ?
-                           AND archived_at IS NULL AND target_minutes IS NOT NULL LIMIT 1""",
-                        (participant_id, study_target_id),
-                    ).fetchone()
-                    if active_goal is None:
-                        raise ValueError("有効な時間目標があるテーマに設定してください。")
+                    raise ValueError("「継続的に学習する」はテーマに設定できます。")
                 continuation = continue_after_time_goal
 
             if kind == StudyTargetKind.MATERIAL:
