@@ -755,70 +755,70 @@ for day_offset in range((end_date - start_date).days + 1):
         if target is None:
             continue
 
-        with st.container(border=True):
-            if plan.time_mode == PlanningTimeMode.DETAILED:
-                col_time, col_work = st.columns([1, 4])
-                with col_time:
-                    st.write(
-                        f"**{format_time(item.start_at)}〜"
-                        f"{format_time(last_item.end_at)}**"
-                    )
-            else:
-                col_work = st.container()
+        selectable = can_select_chat_task and not item.is_cancelled
+        with st.container(border=True, gap="xsmall"):
+            with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+                with st.container(gap="xxsmall"):
+                    if plan.time_mode == PlanningTimeMode.DETAILED:
+                        with st.container(horizontal=True, gap="small"):
+                            st.markdown(
+                                f"**{format_time(item.start_at)}〜"
+                                f"{format_time(last_item.end_at)}**",
+                                width=140,
+                            )
+                            work = st.container(gap="xxsmall")
+                    else:
+                        work = st.container(gap="xxsmall")
 
-            with col_work:
-                st.write(
-                    format_plan_items_work(
-                        items=group,
-                        target=target,
-                    )
-                )
-                if plan.time_mode == PlanningTimeMode.DETAILED:
-                    st.caption(
-                        f"{sum(entry.planned_minutes for entry in group)}分"
-                    )
-                recorded = sum(entry.id in plan_results for entry in group) if plan_results is not None else 0
-                if recorded:
-                    st.caption("この予定は記録済み" if len(group) == 1 else f"記録済み {recorded}/{len(group)}件")
-                if can_select_chat_task and not item.is_cancelled:
+                    with work:
+                        st.write(format_plan_items_work(items=group, target=target))
+                        if plan.time_mode == PlanningTimeMode.DETAILED:
+                            st.caption(f"{sum(entry.planned_minutes for entry in group)}分")
+                        recorded = sum(entry.id in plan_results for entry in group) if plan_results is not None else 0
+                        if recorded:
+                            st.caption("この予定は記録済み" if len(group) == 1 else f"記録済み {recorded}/{len(group)}件")
+
+                        if item.is_cancelled:
+                            st.warning("キャンセル済み")
+                        else:
+                            origins = {entry.origin for entry in group}
+                            if PlanItemOrigin.USER_MODIFIED in origins:
+                                st.caption("自分で変更した予定")
+                            if PlanItemOrigin.USER_CREATED in origins:
+                                st.caption("自分で追加した予定")
+
+                if selectable:
                     if len(group) == 1:
                         st.button(
                             SELECT_TASK_LABEL, key=f"plan-item-chat-{item.id}",
                             on_click=select_chat_task, args=(participant_id, item.id),
+                            width="content",
                         )
-                    else:
-                        if plan == version_status.active_plan and target.archived_at is None:
-                            st.button(
-                                SELECT_GROUP_LABEL, key=f"plan-group-chat-{item.id}",
-                                on_click=select_chat_group, args=(participant_id, group),
-                            )
-                        with st.expander(
-                            "個別の予定を選ぶ", key=f"plan-group-select-{item.id}",
-                            on_change="rerun",
-                        ):
-                            for entry in group:
-                                prefix = (
-                                    f"{format_time(entry.start_at)}〜{format_time(entry.end_at)}｜"
-                                    if entry.start_at is not None
-                                    else f"{entry.sequence_in_day + 1}番目｜"
-                                )
-                                st.caption(prefix + format_plan_item_work(item=entry, target=target))
-                                st.button(
-                                    SELECT_TASK_LABEL, key=f"plan-item-chat-{entry.id}",
-                                    on_click=select_chat_task, args=(participant_id, entry.id),
-                                )
+                    elif plan == version_status.active_plan and target.archived_at is None:
+                        st.button(
+                            SELECT_GROUP_LABEL, key=f"plan-group-chat-{item.id}",
+                            on_click=select_chat_group, args=(participant_id, group),
+                            width="content",
+                        )
 
-                if item.is_cancelled:
-                    st.warning("キャンセル済み")
-                else:
-                    origins = {
-                        entry.origin
-                        for entry in group
-                    }
-                    if PlanItemOrigin.USER_MODIFIED in origins:
-                        st.caption("自分で変更した予定")
-                    if PlanItemOrigin.USER_CREATED in origins:
-                        st.caption("自分で追加した予定")
+            if selectable and len(group) > 1:
+                with st.expander(
+                    "個別の予定を選ぶ", key=f"plan-group-select-{item.id}",
+                    on_change="rerun",
+                ):
+                    for entry in group:
+                        prefix = (
+                            f"{format_time(entry.start_at)}〜{format_time(entry.end_at)}｜"
+                            if entry.start_at is not None
+                            else f"{entry.sequence_in_day + 1}番目｜"
+                        )
+                        with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="xsmall"):
+                            st.caption(prefix + format_plan_item_work(item=entry, target=target))
+                            st.button(
+                                SELECT_TASK_LABEL, key=f"plan-item-chat-{entry.id}",
+                                on_click=select_chat_task, args=(participant_id, entry.id),
+                                width="content",
+                            )
 
 
 if not plan_items:
