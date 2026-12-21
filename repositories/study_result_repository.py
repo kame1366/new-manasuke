@@ -77,6 +77,31 @@ class StudyResultRepository:
         finally:
             connection.close()
 
+    def list_recorded_items(self, *, participant_id: str) -> list[tuple[PlanItem, StudyResult]]:
+        connection = connect(self._db_path)
+        try:
+            rows = connection.execute(
+                """
+                SELECT pi.*, sr.id AS result_id, sr.participant_id, sr.plan_item_id,
+                       sr.status, sr.actual_end_position, sr.actual_minutes,
+                       sr.time_feeling, sr.memo
+                FROM study_results sr
+                JOIN plan_items pi ON pi.id = sr.plan_item_id AND pi.study_target_id = sr.study_target_id
+                JOIN plans p ON p.id = pi.plan_id
+                JOIN study_targets st ON st.id = pi.study_target_id
+                WHERE sr.participant_id = ? AND p.participant_id = ? AND st.participant_id = ?
+                ORDER BY p.version_no, COALESCE(pi.study_date, pi.start_at),
+                         COALESCE(pi.sequence_in_day, 0), pi.id
+                """,
+                (participant_id, participant_id, participant_id),
+            ).fetchall()
+            return [
+                (self._row_to_plan_item(row), self._row_to_result(row, result_id=row["result_id"]))
+                for row in rows
+            ]
+        finally:
+            connection.close()
+
     def list_day_results(self, *, participant_id: str, day: date) -> list[StudyResult]:
         start = datetime.combine(day, time.min, JST)
         connection = connect(self._db_path)
@@ -427,6 +452,7 @@ class StudyResultRepository:
                 WHERE pi.plan_id = ?
                   AND st.participant_id = ?
                   AND st.kind = 'MATERIAL'
+                  AND st.archived_at IS NULL
                   AND pi.is_cancelled = 0
                                     AND sr.id IS NULL
                                     AND (
@@ -813,10 +839,12 @@ class StudyResultRepository:
             ...,
         ],
         now: datetime,
+        expected_snapshot: str | None = None,
     ) -> StudyResult:
         with transaction(
             self._db_path
         ) as connection:
+            assert_plan_snapshot(connection, participant_id, expected_snapshot)
             self._assert_material_write_state(
                 connection,
                 participant_id=(

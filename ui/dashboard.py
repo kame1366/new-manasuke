@@ -27,6 +27,7 @@ from ui.formatters import (
     group_adjacent_plan_items,
 )
 from ui.navigation import PAGE_TARGETS, open_settings
+from ui.plan_coverage import visible_plan_items
 from ui.readiness import has_available_time, visible_attempt, visible_today_items
 
 logger = logging.getLogger(__name__)
@@ -202,10 +203,21 @@ def render_dashboard(
             f"{format_datetime(status.next_plan.effective_from)}から利用できます。"
         )
 
-    if status.active_has_changes or status.next_has_changes:
-        st.warning(
-            "学習設定が変更されています。現在の条件が計画に反映されているか確認し、必要に応じて再計画してください。"
+    try:
+        conflicts = PlanVersionStatusService(db_path).list_time_conflicts(
+            participant_id=participant_id, now=now, status=status,
         )
+    except Exception:
+        logger.exception("Failed to inspect current time settings")
+        conflicts = {}
+        st.warning("現在の時間設定と計画を照合できませんでした。")
+    if conflicts:
+        st.warning(f"現在の時間設定では実行できない予定が{sum(map(len, conflicts.values()))}件あります。")
+        st.button("学習計画を確認する", key="dashboard-time-conflicts",
+                  on_click=_navigate_to_page, args=(PAGE_TARGETS["学習計画"],))
+    elif any(p.source_planning_data_version != status.current_version
+             for p in (status.active_plan, *status.future_plans) if p is not None):
+        st.warning("学習設定が変更されています。必要に応じて再計画してください。")
 
     active_plan = status.active_plan
     today_items: list[PlanItem] = []
@@ -215,14 +227,11 @@ def render_dashboard(
                 participant_id=participant_id,
                 plan_id=active_plan.id,
             )
-            today_items = visible_today_items(plan_items, targets, now=now)
-            today_results = {
-                item.id: results_repository.get_by_plan_item(
-                    participant_id=participant_id,
-                    plan_item_id=item.id,
-                )
-                for item in today_items
-            }
+            today_items = visible_today_items(visible_plan_items(active_plan, plan_items), targets, now=now)
+            plan_results = results_repository.list_plan_results(
+                participant_id=participant_id, plan_id=active_plan.id
+            )
+            today_results = {item.id: plan_results.get(item.id) for item in today_items}
         except Exception:
             logger.exception("Failed to load today's plan items")
             st.error("今日の学習予定を読み込めませんでした。")

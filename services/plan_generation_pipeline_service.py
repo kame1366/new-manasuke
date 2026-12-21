@@ -2782,11 +2782,25 @@ class PlanGenerationPipelineService:
             )
         )
 
+        # 今後の計画に含めるStudyTargetのID
+        active_target_ids = {
+            target.id
+            for target in source.study_targets
+        }
+
+        # アーカイブ済みStudyTargetの予定は引き継がない
+        moved_sources = scheduled_remainder_sources(plan_items)
+        active_plan_items = [
+            item
+            for item in plan_items
+            if item.study_target_id in active_target_ids and item.id not in moved_sources
+        ]
+
         if source_plan.time_mode != PlanningTimeMode.DETAILED:
             effective_date = to_jst(effective_from).date()
             uncarryable_items = [
                 item
-                for item in plan_items
+                for item in active_plan_items
                 if item.origin == PlanItemOrigin.USER_MODIFIED
                 and not item.is_cancelled
                 and item.study_date is not None
@@ -2802,20 +2816,6 @@ class PlanGenerationPipelineService:
                     "日別計画の手動調整済み未完了項目をこの形式では安全に引き継げません。"
                     "元の計画は保持されています。手動調整を戻してから再計画してください。"
                 )
-
-        # 今後の計画に含めるStudyTargetのID
-        active_target_ids = {
-            target.id
-            for target in source.study_targets
-        }
-
-        # アーカイブ済みStudyTargetの予定は引き継がない
-        moved_sources = scheduled_remainder_sources(plan_items)
-        active_plan_items = [
-            item
-            for item in plan_items
-            if item.study_target_id in active_target_ids and item.id not in moved_sources
-        ]
 
         return (
             self

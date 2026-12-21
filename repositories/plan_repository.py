@@ -916,6 +916,28 @@ class PlanRepository:
         finally:
             connection.close()
 
+    def uses_reference_allocation(self, *, participant_id: str, plan_id: int) -> bool:
+        connection = connect(self._db_path)
+        try:
+            row = connection.execute(
+                """
+                SELECT ai.error_type
+                FROM plans p
+                JOIN plan_generation_attempts a ON a.resulting_plan_id = p.id
+                JOIN ai_interactions ai ON ai.attempt_id = a.id
+                WHERE p.id = ? AND p.participant_id = ? AND a.participant_id = ?
+                  AND ai.participant_id = ? AND a.status = 'SUCCEEDED'
+                  AND ai.operation_type = 'PLANNING_GENERATION'
+                  AND ai.prompt_version LIKE 'planning-days-%'
+                  AND ai.status IN ('SUCCEEDED', 'SKIPPED')
+                ORDER BY ai.id DESC LIMIT 1
+                """,
+                (plan_id, participant_id, participant_id, participant_id),
+            ).fetchone()
+            return row is not None and row["error_type"] == "VALIDATED_REFERENCE_FALLBACK"
+        finally:
+            connection.close()
+
     def list_item_reasons(self, *, participant_id: str, plan_id: int) -> dict[int, str]:
         connection = connect(self._db_path)
         try:

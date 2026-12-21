@@ -648,6 +648,7 @@ def test_empty_work_is_audited_as_skipped_without_calling_api(tmp_path, monkeypa
     calls = mock_sdk(monkeypatch, lambda p: pytest.fail("completed work must skip API"))
     result = generate(db)
     assert result.succeeded and not items(db, result.plan)
+    assert not PlanRepository(db).uses_reference_allocation(participant_id=PID, plan_id=result.plan.id)
     assert not calls
     with connect(db) as conn:
         assert tuple(
@@ -674,6 +675,8 @@ def test_failure_preserves_both_current_and_future_then_retry_recovers(
     assert len(calls) == 2
     status = PlanVersionStatusService(db).get_status(participant_id=PID, now=NOW)
     assert status.active_plan.id == current.id and status.next_plan.id == future.id
+    assert not PlanRepository(db).uses_reference_allocation(participant_id=PID, plan_id=current.id)
+    assert not PlanRepository(db).uses_reference_allocation(participant_id=PID, plan_id=future.id)
     mock_sdk(monkeypatch, lambda p: {"allocations": [row(p, p["candidates"][0], 1)]})
     replacement = generate(db, PlanOperationType.REPLAN_TOMORROW).plan
     assert replacement.version_no == future.version_no + 1
@@ -994,7 +997,22 @@ def test_detailed_reference_can_flex_for_minimum_coverage_within_free_time(tmp_p
                                 for i, c in enumerate(candidates)]}
 
     calls = mock_sdk(monkeypatch, decide)
-    planned = items(db, generate(db).plan)
+    plan = generate(db).plan
+    planned = items(db, plan)
+    assert PlanRepository(db).uses_reference_allocation(participant_id=PID, plan_id=plan.id) is omit_one
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    from ui.session import SESSION_AUTHENTICATED, SESSION_PARTICIPANT_ID
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: NOW)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages/02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = PID
+    app.run()
+    assert not app.exception
+    assert any("AIの提案を検証できなかった" in info.value for info in app.info) is omit_one
     assert {item.study_target_id for item in planned} == target_ids
     assert sum(item.planned_minutes for item in planned) == 180
     assert planned[-1].end_at == NOW.replace(hour=21, minute=10)
@@ -1745,6 +1763,7 @@ def test_reference_fallback_checkpoint_revalidates_all_targets_on_resume(tmp_pat
     else:
         result = service.resume_scheduling(participant_id=PID, attempt_id=attempt.id, now=NOW)
         assert {i.study_target_id for i in items(db, result.plan)} == {material, theme}
+        assert PlanRepository(db).uses_reference_allocation(participant_id=PID, plan_id=result.plan.id)
     assert len(calls) == 2
 
 
@@ -2002,3 +2021,42 @@ def test_continued_goal_with_new_finite_goal_and_ai_omission(tmp_path, monkeypat
     new_plan = service.generate(participant_id=PID, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now).plan
     assert len(calls) == 1 and {i.study_target_id for i in items(db, new_plan)} == {theme}
     assert {g.id for g in goal_repo.list_active_by_participant(PID)} == {first_goal, new_goal}
+
+
+@pytest.mark.parametrize("mode", [PlanningTimeMode.DETAILED, PlanningTimeMode.DAILY_TARGET])
+@pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
+def test_archived_started_material_does_not_block_replan(tmp_path, monkeypatch, mode, operation):
+    from domain.enums import StudyResultStatus
+    from planning.study_result_errors import MaterialUnrecordedBlockError
+    from repositories.study_result_repository import StudyResultRepository
+    from services.study_result_service import StudyResultService
+    from services.study_target_archive_service import StudyTargetArchiveService
+
+    db, material = setup(tmp_path, mode, deadline=False, units=2)
+    theme = StudyTargetRepository(db).create(StudyTarget(0, PID, StudyTargetKind.THEME, "英作文"))
+    mock_sdk(monkeypatch, lambda payload: {"allocations": payload["reference_allocations"]})
+    initial = generate(db).plan
+    material_item = next(item for item in items(db, initial) if item.study_target_id == material)
+    theme_item = next(item for item in items(db, initial) if item.study_target_id == theme)
+    now = material_item.start_at or datetime.combine(material_item.study_date, NOW.time(), JST)
+    service = StudyResultService(db_path=db)
+    service.record(participant_id=PID, plan_item_id=theme_item.id, status=StudyResultStatus.COMPLETED, now=now)
+    generator = PlanGenerationApplicationService(db_path=db)
+    with pytest.raises(MaterialUnrecordedBlockError):
+        generator.generate(participant_id=PID, operation_type=operation, now=now)
+    archive = StudyTargetArchiveService(db)
+    participants = ParticipantRepository(db)
+    archive.archive_study_target(participant_id=PID, study_target_id=material,
+                                 expected_version=participants.get_planning_data_version(PID))
+    # A daily user-modified row of the removed target must not block carry-forward either.
+    if mode == PlanningTimeMode.DAILY_TARGET:
+        with transaction(db) as conn:
+            conn.execute("UPDATE plan_items SET origin='USER_MODIFIED' WHERE id=?", (material_item.id,))
+    plan = generator.generate(participant_id=PID, operation_type=operation, now=now).plan
+    assert {item.study_target_id for item in items(db, plan)} == {theme}
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=PID, plan_item_id=theme_item.id).status == StudyResultStatus.COMPLETED
+    service.correct(participant_id=PID, plan_item_id=theme_item.id, status=StudyResultStatus.NOT_DONE, now=now)
+    archive.restore_study_target(participant_id=PID, study_target_id=material,
+                                 expected_version=participants.get_planning_data_version(PID))
+    restored = generator.generate(participant_id=PID, operation_type=PlanOperationType.INITIAL, now=now).plan
+    assert material in {item.study_target_id for item in items(db, restored)}

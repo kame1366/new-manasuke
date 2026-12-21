@@ -559,12 +559,35 @@ def test_study_target_creation_uses_latest_planning_version(
 
     edit_prefix = f"study_target_edit_{participant_id}_0_{target.id}"
     app.text_input(key=f"{edit_prefix}_title").set_value("編集後の学習タスク")
+    deadline = now_jst().date() + timedelta(days=20)
+    app.checkbox(key=f"{edit_prefix}_has_deadline").check()
+    app.date_input(key=f"{edit_prefix}_deadline_date").set_value(deadline)
     editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
     next(button for button in editor.button if button.label == "変更を保存").click().run()
     assert not app.error
     assert [message.value for message in app.toast] == ["学習タスクと学習方針を更新しました。"]
+    assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date == deadline
     app.run()
     assert not app.toast
+    for revision, selected_deadline in ((1, deadline + timedelta(days=3)), (2, None)):
+        edit_prefix = f"study_target_edit_{participant_id}_{revision}_{target.id}"
+        if selected_deadline is None:
+            app.checkbox(key=f"{edit_prefix}_has_deadline").uncheck()
+        else:
+            app.date_input(key=f"{edit_prefix}_deadline_date").set_value(selected_deadline)
+        editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
+        next(button for button in editor.button if button.label == "変更を保存").click().run()
+        assert not app.error
+        assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date == selected_deadline
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("UPDATE participants SET planning_data_version=planning_data_version+1 WHERE id=?", (participant_id,))
+    edit_prefix = f"study_target_edit_{participant_id}_3_{target.id}"
+    app.checkbox(key=f"{edit_prefix}_has_deadline").check()
+    app.date_input(key=f"{edit_prefix}_deadline_date").set_value(deadline)
+    editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
+    next(button for button in editor.button if button.label == "変更を保存").click().run()
+    assert app.error
+    assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date is None
 
 
 def test_archive_settings_only_manages_study_targets(
@@ -933,7 +956,7 @@ def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mod
     assert not app.toast
 
 
-def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path, theme_target):
+def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path, theme_target, monkeypatch):
     db = tmp_path / "completion.db"
     run_migrations(db)
     now = datetime(2026, 12, 15, 12, tzinfo=JST)
@@ -977,15 +1000,33 @@ def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path,
         "now=datetime(2026,12,15,12,tzinfo=JST))"
     ).run()
     assert not app.exception
-    assert {m.label: m.value for m in app.metric} == {"予定": "5件", "今日の達成率": "40%"}
-    assert app.get("progress")[0].proto.value == 40
-    assert app.get("progress")[0].proto.text == "完了 2/5件 · 途中まで 1件 · 未着手 1件 · 未記録 1件"
+    assert {m.label: m.value for m in app.metric} == {"予定": "4件", "今日の達成率": "50%"}
+    assert app.get("progress")[0].proto.value == 50
+    assert app.get("progress")[0].proto.text == "完了 2/4件 · 途中まで 0件 · 未着手 1件 · 未記録 1件"
     assert len(app.expander) == 1
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    plan_app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages/02_plan.py")
+    plan_app.session_state[SESSION_AUTHENTICATED] = True
+    plan_app.session_state[SESSION_PARTICIPANT_ID] = pid
+    plan_app.run()
+    next(radio for radio in plan_app.radio if radio.label == "表示する計画").set_value("現在の学習計画").run()
+    assert not plan_app.exception
+    assert any(caption.value == "予定：4件" for caption in plan_app.caption)
+    assert any(metric.label == "予定" and metric.value == "4件" for metric in plan_app.metric)
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE study_results SET status='COMPLETED' WHERE plan_item_id=4")
     app.run()
-    assert app.metric[-1].value == "60%"
+    assert app.metric[-1].value == "75%"
     with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE plan_items SET study_date=? WHERE id=5", ((now.date() + timedelta(days=1)).isoformat(),))
+    app.run()
+    assert {m.label: m.value for m in app.metric} == {"予定": "3件", "今日の達成率": "100%"}
+    plan_app.run()
+    assert any(caption.value == "予定：3件" for caption in plan_app.caption)
+    assert any(caption.value == "予定：1件" for caption in plan_app.caption)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE plan_items SET study_date=? WHERE id=5", (now.date().isoformat(),))
         conn.execute("UPDATE plan_items SET is_cancelled=1, cancelled_at=? WHERE id IN (3, 4)", (to_db_utc(now),))
     app.run()
     assert app.metric[-1].value == "67%"

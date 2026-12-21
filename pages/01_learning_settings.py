@@ -215,33 +215,12 @@ except Exception:
     )
 
 else:
-    needs_review = False
-
-    if plan_status.active_has_changes:
-        needs_review = True
-
-        st.warning(
-            "学習設定が変更されています。\n\n"
-            "現在の学習計画は変更前の設定から"
-            "作成されています。"
-            "新しい条件で実行可能かどうかは"
-            "まだ確認できていません。"
-        )
-
-    if plan_status.next_has_changes:
-        needs_review = True
-
-        st.warning(
-            "これから適用される学習計画も、"
-            "以前の設定から作成されています。"
-        )
-
-
-    if needs_review:
-        st.info(
-            "変更した設定は次回の計画作成・再計画で反映されます。"
-            "必要に応じて学習計画ページで再計画してください。"
-        )
+    if any(
+        plan.source_planning_data_version != plan_status.current_version
+        for plan in (plan_status.active_plan, *plan_status.future_plans)
+        if plan is not None
+    ):
+        st.info("学習設定が変更されています。変更は次回の計画作成・再計画で反映されます。")
 
 try:
     render_chat(participant_id=participant_id, db_path=db_path, current_page=SETTINGS_PAGE)
@@ -901,16 +880,15 @@ with tab_targets, st.expander("✏️ 登録済みの学習タスクを編集", 
                     help="いつまでに取り組みたいかを設定します。計画を立てる際の目安になります。"
                     if selected_target.kind == StudyTargetKind.THEME else None,
                 )
-                new_deadline_date = None
-                if new_has_deadline:
-                    new_deadline_date = st.date_input(
-                        "達成期限",
-                        value=(
-                            selected_target.deadline_date
-                            or now_jst().date() + timedelta(days=7)
-                        ),
-                        key=f"{form_prefix}_deadline_date",
-                    )
+                deadline_date = st.date_input(
+                    "達成期限（チェック時に保存）",
+                    value=(
+                        selected_target.deadline_date
+                        or now_jst().date() + timedelta(days=7)
+                    ),
+                    key=f"{form_prefix}_deadline_date",
+                )
+                new_deadline_date = deadline_date if new_has_deadline else None
 
                 submitted = st.form_submit_button(
                     "変更を保存",

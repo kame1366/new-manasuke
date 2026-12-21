@@ -11,6 +11,7 @@ from domain.models import (
     PlanItem,
     StudyTarget,
 )
+from domain.plan_item_grouping import scheduled_remainder_sources
 from domain.time_rules import to_jst
 from services.remaining_study_service import study_date
 
@@ -50,10 +51,13 @@ def visible_today_items(
 ) -> list[PlanItem]:
     active_ids = {target.id for target in targets if target.archived_at is None}
     today = to_jst(now).date()
+    items = list(items)
+    moved_sources = scheduled_remainder_sources(items)
     return [
         item
         for item in items
         if not item.is_cancelled
+        and item.id not in moved_sources
         and item.study_target_id in active_ids
         and study_date(item) == today
     ]

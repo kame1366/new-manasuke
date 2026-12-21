@@ -120,10 +120,21 @@ class StudyResultService:
             str | None
         ) = None,
         memo: str | None = None,
+        expected_plan_item: PlanItem | None = None,
     ) -> StudyResult:
         ensure_aware(
             now
         )
+
+        report_snapshot = None
+        report_version = None
+        if expected_plan_item is not None:
+            report_snapshot, report_version = self._theme_result_context(participant_id)
+            active = PlanVersionStatusService(self._db_path).get_status(
+                participant_id=participant_id, now=now
+            ).active_plan
+            if active is None or expected_plan_item.plan_id != active.id:
+                raise DomainValidationError("The selected plan has changed")
 
         plan_item = (
             self._require_plan_item(
@@ -131,6 +142,9 @@ class StudyResultService:
                 plan_item_id,
             )
         )
+
+        if expected_plan_item is not None and plan_item != expected_plan_item:
+            raise DomainValidationError("The selected plan item has changed")
 
         if plan_item.is_cancelled:
             raise DomainValidationError(
@@ -194,9 +208,7 @@ class StudyResultService:
             )
 
             current_version = (
-                self._require_version(
-                    participant_id
-                )
+                report_version if report_version is not None else self._require_version(participant_id)
             )
 
             candidates = (
@@ -261,6 +273,7 @@ class StudyResultService:
                         decisions
                     ),
                     now=now,
+                    expected_snapshot=report_snapshot,
                 )
             )
 
@@ -274,7 +287,10 @@ class StudyResultService:
                     "actual_end_position"
                 )
 
-            snapshot, version = self._theme_result_context(participant_id)
+            snapshot, version = (
+                (report_snapshot, report_version) if report_snapshot is not None
+                else self._theme_result_context(participant_id)
+            )
             requires_actual_minutes = (
                 self
                 .theme_requires_actual_minutes(

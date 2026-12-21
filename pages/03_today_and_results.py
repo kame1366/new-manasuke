@@ -4,13 +4,11 @@ import logging
 
 import streamlit as st
 
-from domain.enums import PlanningTimeMode, StudyResultStatus
-from domain.time_rules import now_jst, to_jst
-from repositories.plan_repository import PlanRepository
+from domain.enums import StudyResultStatus
+from domain.time_rules import to_jst
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
-from services.plan_version_status_service import PlanVersionStatusService
-from ui.chat import render_chat, select_chat_task
+from ui.chat import render_chat
 from ui.formatters import format_datetime, format_plan_item_work
 from ui.navigation import RECORDS_PAGE, render_navigation
 from ui.runtime import APP_ICON_PATH, get_db_path
@@ -28,9 +26,7 @@ st.set_page_config(
 participant_id = require_participant()
 render_navigation("過去の記録")
 db_path = get_db_path()
-now = now_jst()
 render_chat(participant_id=participant_id, db_path=db_path, current_page=RECORDS_PAGE)
-plan_repository = PlanRepository(db_path)
 result_repository = StudyResultRepository(db_path)
 target_repository = StudyTargetRepository(db_path)
 
@@ -41,31 +37,7 @@ try:
         target.id: target
         for target in target_repository.list_by_participant(participant_id)
     }
-    plan_status = PlanVersionStatusService(db_path).get_status(
-        participant_id=participant_id,
-        now=now,
-    )
-    active_plan = plan_status.active_plan
-    today_items = (
-        plan_repository.list_items(
-            participant_id=participant_id,
-            plan_id=active_plan.id,
-        )
-        if active_plan is not None
-        else []
-    )
-    recorded_items = []
-    for plan in plan_repository.list_by_participant(participant_id):
-        for item in plan_repository.list_items(
-            participant_id=participant_id,
-            plan_id=plan.id,
-        ):
-            result = result_repository.get_by_plan_item(
-                participant_id=participant_id,
-                plan_item_id=item.id,
-            )
-            if result is not None:
-                recorded_items.append((item, result))
+    recorded_items = result_repository.list_recorded_items(participant_id=participant_id)
 except Exception:
     logger.exception("Failed to load study result history")
     st.error("過去の記録を読み込めませんでした。")

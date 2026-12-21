@@ -605,6 +605,15 @@ def test_explicit_preferred_time_is_used_with_existing_availability(
     _click(app, "反映する")
     task = _items(db, plan_id)[-1]
     assert task.start_at.astimezone(JST) == datetime(2026, 12, 17, 18, 0, tzinfo=JST)
+    app.switch_page("app.py").run()
+    assert {metric.label: metric.value for metric in app.metric} == {
+        "予定": "1件", "予定時間": "15分", "今日の達成率": "0%",
+    }
+    app.switch_page("pages/02_plan.py").run()
+    assert any(caption.value == "予定：1件・15分" for caption in app.caption)
+    assert any(caption.value == "予定：1件・10分" for caption in app.caption)
+    assert any(metric.label == "予定時間の合計" and metric.value == "25分" for metric in app.metric)
+
 
 
 def test_daily_move_preserves_material_order_and_does_not_go_past_deadline(tmp_path):
@@ -1263,19 +1272,126 @@ def test_chat_limits_survive_new_session_and_local_actions(tmp_path, monkeypatch
     assert _usage(db) == [("succeeded", 21, 8)]
 
 
-def test_chat_length_limits_precede_classification_and_reservation(tmp_path, monkeypatch, chat_api):
-    client, api = chat_api
+def test_chat_input_widget_sets_character_limit(tmp_path, monkeypatch):
     db, _, _ = _seed(tmp_path)
-    monkeypatch.setattr(chat, "get_chat_limits", lambda: ChatLimits(input_chars=36, body_bytes=600))
+    monkeypatch.setattr(chat, "get_chat_limits", lambda: ChatLimits(input_chars=36))
     app = _app(db, monkeypatch)
     assert app.sidebar.chat_input[0].proto.max_chars == 36
-    _send(app, " " * 36 + "この英文を和訳して")
-    assert "36文字以内" in _messages(app)[-1]
+
+
+def test_chat_raw_length_limits_precede_classification_and_reservation(tmp_path, monkeypatch, chat_api):
+    client, api = chat_api
+    db, plan_id, _ = _seed(tmp_path)
+    monkeypatch.setattr(chat, "get_chat_limits", lambda: ChatLimits(input_chars=36, body_bytes=600))
+    app = _app(db, monkeypatch)
+    # Inject the original submission at the application's callback boundary,
+    # independent of any widget truncation or whitespace handling.
+    original_matcher = chat.matches_for_text
+    monkeypatch.setattr(chat, "matches_for_text", lambda *a: pytest.fail("classified rejected input"))
+    for token, raw in (("oversize", " " * 36 + "この英文を和訳して"), ("blank", " " * 36)):
+        app.session_state[f"manasuke_chat_{_USER}_submission"] = (token, raw)
+        app.run()
+        assert not app.exception
+        assert "36文字以内" in _messages(app)[-1]
+    monkeypatch.setattr(chat, "matches_for_text", original_matcher)
+    app.session_state[f"manasuke_chat_{_USER}_submission"] = ("exact", "こんにちは" + " " * 31)
+    app.run()
+    assert "こんにちは！" in _messages(app)[-1]
     _send(app, "今日の予定の数学ワーク、疲れて全部できそうにない")
     assert "もう少し短く" in _messages(app)[-1]
     client.assert_not_called()
     api.assert_not_called()
     assert _usage(db) == []
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+
+
+@pytest.mark.parametrize("report", [
+    "昨日の数学ワークが終わった",
+    "/完了 12/14 数学ワーク",
+    "/完了 2026/12/32 数学ワーク",
+    "/途中まで 数学ワーク 13ページまで 昨日",
+    "数学ワークは未完了",
+    "数学ワークは完了していない",
+    "数学ワークは途中まで、英作文は完了",
+    "/完了 数学ワーク 未完了",
+])
+def test_report_never_writes_for_wrong_day_or_uncertain_status(tmp_path, monkeypatch, chat_api, report):
+    db, plan_id, math_id = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    _send(app, report)
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert StudyTargetRepository(db).get_by_id(_USER, math_id).next_position == 12
+    assert _stamp_count(app) == 0
+    assert not _usage(db)
+    if "昨日" in report or "12/14" in report:
+        assert "見つからなかった" in _messages(app)[-1]
+        assert "記録を保存" not in _buttons(app)
+
+
+def test_ambiguous_report_requires_status_and_does_not_use_changed_item(tmp_path, monkeypatch):
+    db, plan_id, math_id = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    _send(app, "数学ワークは未完了")
+    assert app.sidebar.selectbox[0].value is None
+    app.sidebar.selectbox[0].select(StudyResultStatus.PARTIAL).run()
+    original = _items(db, plan_id)[0]
+    app.sidebar.selectbox[1].select(original.id).run()
+    assert "記録を保存" in _buttons(app)
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET range_end=16 WHERE id=?", (original.id,))
+    app.run()
+    assert not app.exception
+    assert "記録を保存" not in _buttons(app)
+    assert any("予定の内容が変わりました" in warning.value for warning in app.sidebar.warning)
+    assert StudyTargetRepository(db).get_by_id(_USER, math_id).next_position == 12
+
+
+def test_report_date_and_clock_filter_duplicate_titles(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path, PlanningTimeMode.DETAILED)
+    _, theme = _items(db, plan_id)
+    with transaction(db) as conn:
+        for start in (theme.start_at - timedelta(days=1), theme.start_at + timedelta(hours=1)):
+            conn.execute(
+                """INSERT INTO plan_items (plan_id, study_target_id, start_at, end_at,
+                   origin, planned_minutes, created_at) VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 15, ?)""",
+                (plan_id, theme.study_target_id, to_db_utc(start),
+                 to_db_utc(start + timedelta(minutes=15)), to_db_utc(_NOW)),
+            )
+    app = _app(db, monkeypatch)
+    _send(app, "/完了 今日の英作文")
+    assert len(app.sidebar.selectbox[0].options) == 2
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    _send(app, "/完了 今日の13時の英作文")
+    assert set(StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)) == {theme.id}
+    _send(app, "/未着手 昨日の英作文")
+    results = StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    assert len(results) == 2
+    assert _stamp_count(app) == 1
+
+
+def test_selected_day_conflict_and_midnight_replay(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
+    _, theme = _items(db, plan_id)
+    with transaction(db) as conn:
+        conn.execute(
+            """INSERT INTO plan_items (plan_id, study_target_id, study_date, sequence_in_day,
+                origin, planned_minutes, created_at) VALUES (?, ?, ?, 0, 'SYSTEM_GENERATED', 15, ?)""",
+            (plan_id, theme.study_target_id, (_NOW.date() + timedelta(days=1)).isoformat(), to_db_utc(_NOW)),
+        )
+    now = _NOW
+    app = _app(db, monkeypatch, clock=lambda: now)
+    app.session_state[chat._key(_USER, "selected_item_id")] = theme.id
+    _send(app, "/完了 明日の英作文")
+    assert "日付が違う" in _messages(app)[-1]
+    assert not StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)
+    del app.session_state[chat._key(_USER, "selected_item_id")]
+    submission = ("repeat-across-midnight", "/完了 今日の英作文")
+    app.session_state[chat._key(_USER, "submission")] = submission
+    app.run()
+    now += timedelta(days=1)
+    app.session_state[chat._key(_USER, "submission")] = submission
+    app.run()
+    assert set(StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)) == {theme.id}
 
 
 def test_chat_timeout_rerun_and_submission_replay_do_not_resend(tmp_path, monkeypatch, chat_api):
@@ -2406,3 +2522,138 @@ def test_settings_continuation_for_theme_with_active_time_goal(tmp_path, monkeyp
     assert [g.id for g in GoalRepository(db).list_active_by_participant(_USER)] == [goal]
     assert StudyResultRepository(db).get_by_plan_item(participant_id=_USER, plan_item_id=item.id) == result
     assert target_repo.get_by_id(_USER, other).continue_after_time_goal is False
+
+
+def test_time_conflicts_follow_current_settings_and_applicable_plan(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path, PlanningTimeMode.DETAILED)
+    math, theme = _items(db, plan_id)
+    # Move both rows into future slots; one is already recorded.
+    with transaction(db) as conn:
+        for item, hour in ((math, 18), (theme, 19)):
+            start = _NOW.replace(hour=hour)
+            conn.execute("UPDATE plan_items SET start_at=?, end_at=? WHERE id=?",
+                         (to_db_utc(start), to_db_utc(start + timedelta(minutes=item.planned_minutes)), item.id))
+    StudyResultService(db_path=db).record(participant_id=_USER, plan_item_id=theme.id,
+                                         status=StudyResultStatus.COMPLETED, now=_NOW)
+    saved = _items(db, plan_id)
+    availability = AvailabilityRepository(db)
+    availability.add_busy_event(_USER, BusyEvent(_NOW.replace(hour=18, minute=20), _NOW.replace(hour=20)))
+    app = _app(db, monkeypatch)
+    assert not any("実行できない予定" in warning.value for warning in app.warning)
+    assert any("学習設定が変更" in warning.value for warning in app.warning)
+    availability.add_busy_event(_USER, BusyEvent(_NOW.replace(hour=18, minute=5), _NOW.replace(hour=18, minute=10)))
+    app.run()
+    assert any("実行できない予定が1件" in warning.value for warning in app.warning)
+    app.switch_page("pages/02_plan.py").run()
+    assert any("実行できない予定" in warning.value for warning in app.warning)
+    assert any("18:00" in caption.value and "数学ワーク" in caption.value for caption in app.caption)
+    assert _items(db, plan_id) == saved
+    assert set(StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id)) == {theme.id}
+    from services.plan_version_status_service import PlanVersionStatusService
+    service = PlanVersionStatusService(db)
+    status = service.get_status(participant_id=_USER, now=_NOW)
+    assert [item.id for item in service.list_time_conflicts(participant_id=_USER, now=_NOW, status=status)[plan_id]] == [math.id]
+    later = _NOW.replace(hour=20)
+    assert not service.list_time_conflicts(participant_id=_USER, now=later,
+                                           status=service.get_status(participant_id=_USER, now=later))
+    tomorrow = _NOW.replace(hour=0) + timedelta(days=1)
+    start = tomorrow.replace(hour=18)
+    with transaction(db) as conn:
+        future_plan = conn.execute(
+            """INSERT INTO plans (participant_id, version_no, created_at, effective_from, horizon_end,
+                source_planning_data_version, planning_time_mode)
+                VALUES (?, 2, ?, ?, ?, ?, 'DETAILED')""",
+            (_USER, to_db_utc(_NOW), to_db_utc(tomorrow), to_db_utc(tomorrow + timedelta(days=7)),
+             ParticipantRepository(db).get_planning_data_version(_USER)),
+        ).lastrowid
+        for pid in (plan_id, future_plan):
+            conn.execute(
+                """INSERT INTO plan_items (plan_id, study_target_id, start_at, end_at, origin, planned_minutes,
+                    range_start, range_end, created_at) VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 20, 12, 15, ?)""",
+                (pid, math.study_target_id, to_db_utc(start), to_db_utc(start + timedelta(minutes=20)), to_db_utc(_NOW)),
+            )
+    availability.add_busy_event(_USER, BusyEvent(start, start + timedelta(minutes=30)))
+    status = service.get_status(participant_id=_USER, now=later)
+    assert set(service.list_time_conflicts(participant_id=_USER, now=later, status=status)) == {future_plan}
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET is_cancelled=1, cancelled_at=? WHERE plan_id=?",
+                     (to_db_utc(_NOW), future_plan))
+    assert not service.list_time_conflicts(participant_id=_USER, now=later, status=status)
+    ParticipantRepository(db).save_time_settings(participant_id=_USER, mode=PlanningTimeMode.DAILY_TARGET,
+                                                 daily_target_minutes=60)
+    assert not service.list_time_conflicts(participant_id=_USER, now=_NOW, status=status)
+
+
+def test_recorded_history_and_correction_include_cleared_archived_items(tmp_path, monkeypatch):
+    db, plan_id, math_id = _seed(tmp_path)
+    app = _app(db, monkeypatch)
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    original = _items(db, plan_id)[0]
+    from services.study_target_archive_service import StudyTargetArchiveService
+    archive = StudyTargetArchiveService(db)
+    archive.archive_study_target(participant_id=_USER, study_target_id=math_id,
+                                  expected_version=ParticipantRepository(db).get_planning_data_version(_USER))
+    with transaction(db) as conn:
+        conn.execute("UPDATE plans SET cleared_at=? WHERE id=?", (to_db_utc(_NOW), plan_id))
+    # Mix a cleared daily plan with detailed data and an independently
+    # recorded result owned by another participant.
+    ParticipantRepository(db).create("other", _NOW)
+    other_target = StudyTargetRepository(db).create(
+        StudyTarget(0, "other", StudyTargetKind.THEME, "別の参加者の記録")
+    )
+    own_theme = _items(db, plan_id)[1].study_target_id
+    new_items = []
+    for participant, target, version in ((_USER, own_theme, 2), ("other", other_target, 1)):
+        with transaction(db) as conn:
+            detailed_plan = conn.execute(
+                """INSERT INTO plans (participant_id, version_no, created_at, effective_from,
+                    horizon_end, source_planning_data_version, planning_time_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, 'DETAILED')""",
+                (participant, version, to_db_utc(_NOW), to_db_utc(_NOW - timedelta(hours=2)),
+                 to_db_utc(_NOW + timedelta(days=6)), ParticipantRepository(db).get_planning_data_version(participant)),
+            ).lastrowid
+            item_id = conn.execute(
+                """INSERT INTO plan_items (plan_id, study_target_id, start_at, end_at,
+                    origin, planned_minutes, created_at) VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 15, ?)""",
+                (detailed_plan, target, to_db_utc(_NOW - timedelta(hours=1)),
+                 to_db_utc(_NOW - timedelta(minutes=45)), to_db_utc(_NOW)),
+            ).lastrowid
+        StudyResultService(db_path=db).record(
+            participant_id=participant, plan_item_id=item_id,
+            status=StudyResultStatus.COMPLETED, now=_NOW,
+        )
+        new_items.append(item_id)
+    recorded = StudyResultRepository(db).list_recorded_items(participant_id=_USER)
+    assert [(item.id, result.status) for item, result in recorded] == [
+        (original.id, StudyResultStatus.PARTIAL), (new_items[0], StudyResultStatus.COMPLETED),
+    ]
+    assert [item.id for item, _ in StudyResultRepository(db).list_recorded_items(participant_id="other")] == [new_items[1]]
+    sql = []
+    def traced_connect(path):
+        connection = connect(path)
+        connection.set_trace_callback(sql.append)
+        return connection
+    with monkeypatch.context() as trace:
+        trace.setattr("repositories.study_result_repository.connect", traced_connect)
+        assert len(StudyResultRepository(db).list_recorded_items(participant_id=_USER)) == 2
+        before = len(sql)
+        with transaction(db) as conn:
+            for sequence in range(2, 22):
+                conn.execute(
+                    """INSERT INTO plan_items (plan_id, study_target_id, study_date, sequence_in_day,
+                        origin, planned_minutes, range_start, range_end, created_at)
+                        VALUES (?, ?, ?, ?, 'SYSTEM_GENERATED', 20, 12, 15, ?)""",
+                    (plan_id, math_id, _NOW.date().isoformat(), sequence, to_db_utc(_NOW)),
+                )
+        sql.clear()
+        assert len(StudyResultRepository(db).list_recorded_items(participant_id=_USER)) == 2
+        assert len(sql) == before == 1
+    app.switch_page("pages/03_today_and_results.py").run()
+    assert not app.exception
+    assert any("途中まで" in caption.value for caption in app.caption)
+    _send(app, "/記録の訂正")
+    app.sidebar.selectbox[0].select(original.id).run()
+    app.sidebar.selectbox[1].select(StudyResultStatus.NOT_DONE).run()
+    app.sidebar.checkbox[0].check().run()
+    _click(app, "訂正を保存")
+    assert StudyResultRepository(db).get_by_plan_item(participant_id=_USER, plan_item_id=original.id).status == StudyResultStatus.NOT_DONE

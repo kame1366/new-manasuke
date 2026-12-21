@@ -403,12 +403,6 @@ if version_status.next_plan is not None:
         "次の学習計画は"
         f"{format_datetime(version_status.next_plan.effective_from)}から適用されます。"
     )
-    if version_status.next_has_changes:
-        st.warning(
-            "適用予定の計画は古い設定で"
-            "作成されています。"
-            "再計画をおすすめします。"
-        )
 
 if plan is None:
     st.subheader("学習計画を作成")
@@ -504,11 +498,6 @@ if plan == version_status.active_plan:
     st.subheader("現在の学習計画")
 else:
     st.subheader("適用予定の学習計画")
-    if (
-        plan != version_status.next_plan
-        and plan.source_planning_data_version != version_status.current_version
-    ):
-        st.warning("適用予定の計画は古い設定で作成されています。再計画をおすすめします。")
 
 with st.container(horizontal=True):
     with st.popover(
@@ -526,22 +515,6 @@ with st.container(horizontal=True):
         if st.button("再計画を実行", type="primary", disabled=blocked):
             request_plan_generation(operation)
     render_clear_plan()
-
-
-if (
-    plan == version_status.active_plan
-    and plan.source_planning_data_version
-    != version_status.current_version
-):
-    st.warning(
-        "学習設定が変更されています。\n\n"
-        "この計画は以前の設定をもとに"
-        "作成されています。"
-        "現在の条件で有効かどうかは"
-        "まだ検証されていません。"
-        "保存済みの新設定は、次の明示的な計画更新から適用されます。"
-        "この画面では保存済み計画の形式を維持しています。"
-    )
 
 
 try:
@@ -585,6 +558,26 @@ targets_by_id = {
 }
 
 
+try:
+    conflicts = PlanVersionStatusService(db_path).list_time_conflicts(
+        participant_id=participant_id, now=now, status=version_status,
+    ).get(plan.id, [])
+    if conflicts:
+        st.warning("現在の時間設定では実行できない予定があります。")
+        for item in conflicts:
+            st.caption(
+                f"{format_datetime(item.start_at)}〜{format_time(item.end_at)}｜"
+                f"{format_plan_item_work(item=item, target=targets_by_id[item.study_target_id])}"
+            )
+    elif plan.source_planning_data_version != version_status.current_version:
+        st.warning("学習設定が変更されています。必要に応じて再計画してください。")
+    if plan_repository.uses_reference_allocation(participant_id=participant_id, plan_id=plan.id):
+        st.info("AIの提案を検証できなかったため、条件を満たす計画を作成しました。")
+except Exception:
+    logger.exception("Failed to inspect saved plan")
+    st.warning("現在の時間設定と計画の配分情報を確認できませんでした。")
+
+
 items_by_date: dict[
     date,
     list,
@@ -613,14 +606,10 @@ st.subheader("7日間の予定")
 WEEKDAY_LABELS = ("月", "火", "水", "木", "金", "土", "日")
 start_date = to_jst(plan.effective_from).date()
 end_date = to_jst(plan.horizon_end - timedelta(microseconds=1)).date()
-summary_groups = [
-    group
-    for day_items in items_by_date.values()
-    for group in group_adjacent_plan_items(
-        day_items
-    )
-    if not group[0].is_cancelled
-    and group[0].study_target_id in targets_by_id
+active_target_ids = {target.id for target in study_targets if target.archived_at is None}
+active_plan_items = [
+    item for item in visible_items
+    if not item.is_cancelled and item.study_target_id in active_target_ids
 ]
 with st.container(border=True):
     st.caption(f"計画の版：{plan.version_no} ｜ 設定版：{plan.source_planning_data_version}（現在 {version_status.current_version}）")
@@ -630,11 +619,11 @@ with st.container(border=True):
         f"{format_datetime(plan.horizon_end)}"
     )
     overview = st.columns(2)
-    overview[0].metric("予定カード", f"{len(summary_groups)}件")
+    overview[0].metric("予定", f"{len(active_plan_items)}件")
     if plan.time_mode == PlanningTimeMode.DETAILED:
         overview[1].metric(
             "予定時間の合計",
-            f"{sum(item.planned_minutes for group in summary_groups for item in group)}分",
+            f"{sum(item.planned_minutes for item in active_plan_items)}分",
         )
     else:
         overview[1].metric("時間設定", "日別の学習量")
@@ -725,19 +714,14 @@ for day_offset in range((end_date - start_date).days + 1):
     active_items = [
         item for item in day_items
         if not item.is_cancelled
-        and item.study_target_id in targets_by_id
-    ]
-    active_groups = [
-        group
-        for group in group_adjacent_plan_items(
-            day_items
-        )
-        if not group[0].is_cancelled
-        and group[0].study_target_id in targets_by_id
+        and item.study_target_id in active_target_ids
     ]
     total_minutes = sum(item.planned_minutes for item in active_items)
     target_minutes = plan.target_minutes_for_date(study_date)
-    st.caption(f"予定カード：{len(active_groups)}件")
+    count_label = f"予定：{len(active_items)}件"
+    if plan.time_mode == PlanningTimeMode.DETAILED:
+        count_label += f"・{total_minutes}分"
+    st.caption(count_label)
     if (
         plan.time_mode == PlanningTimeMode.DAILY_TARGET
         and target_minutes is not None
@@ -773,12 +757,17 @@ for day_offset in range((end_date - start_date).days + 1):
 
                     with work:
                         st.write(format_plan_items_work(items=group, target=target))
+                        details = [f"{len(group)}件"] if len(group) > 1 else []
                         if plan.time_mode == PlanningTimeMode.DETAILED:
-                            st.caption(f"{sum(entry.planned_minutes for entry in group)}分")
+                            details.append(f"{sum(entry.planned_minutes for entry in group)}分")
+                        if details:
+                            st.caption("・".join(details))
                         recorded = sum(entry.id in plan_results for entry in group) if plan_results is not None else 0
                         if recorded:
                             st.caption("この予定は記録済み" if len(group) == 1 else f"記録済み {recorded}/{len(group)}件")
 
+                        if target.archived_at is not None:
+                            st.caption("アーカイブ済み")
                         if item.is_cancelled:
                             st.warning("キャンセル済み")
                         else:
@@ -825,16 +814,4 @@ for day_offset in range((end_date - start_date).days + 1):
 if not plan_items:
     st.info(
         "この計画には予定がありません。"
-    )
-
-
-st.divider()
-
-if (
-    plan.source_planning_data_version
-    == version_status.current_version
-):
-    st.caption(
-        "計画作成時の設定バージョンと"
-        "現在の設定バージョンは一致しています。"
     )

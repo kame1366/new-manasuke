@@ -5,12 +5,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from domain.models import Plan
+from domain.enums import PlanningTimeMode
+from domain.models import Plan, PlanItem
+from domain.plan_item_grouping import scheduled_remainder_sources
 from domain.time_rules import ensure_aware
+from planning.free_slot_builder import FreeSlotBuilder
+from repositories.availability_repository import AvailabilityRepository
 from repositories.participant_repository import (
     ParticipantRepository,
 )
 from repositories.plan_repository import PlanRepository
+from repositories.study_result_repository import StudyResultRepository
+from repositories.study_target_repository import StudyTargetRepository
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,7 @@ class PlanVersionStatus:
 
 class PlanVersionStatusService:
     def __init__(self, db_path: str | Path) -> None:
+        self._db_path = db_path
         self._participants = ParticipantRepository(db_path)
         self._plans = PlanRepository(db_path)
 
@@ -124,3 +131,49 @@ class PlanVersionStatusService:
             next_plan=future_plans[0] if future_plans else None,
             future_plans=tuple(future_plans),
         )
+
+    def list_time_conflicts(
+        self, *, participant_id: str, now: datetime, status: PlanVersionStatus
+    ) -> dict[int, list[PlanItem]]:
+        """Find future, applicable schedules outside the current detailed time settings."""
+        settings = self._participants.get_time_settings(participant_id)
+        if settings is None or settings.mode != PlanningTimeMode.DETAILED:
+            return {}
+        availability = AvailabilityRepository(self._db_path)
+        targets = StudyTargetRepository(self._db_path).list_active_by_participant(participant_id)
+        active_ids = {target.id for target in targets}
+        weekly = availability.list_available_times(participant_id)
+        extra = availability.list_extra_available_times(participant_id)
+        busy = availability.list_busy_events(participant_id)
+        results = StudyResultRepository(self._db_path)
+        plans = [plan for plan in (status.active_plan, *status.future_plans) if plan is not None]
+        conflicts = {}
+        for index, plan in enumerate(plans):
+            if plan.time_mode != PlanningTimeMode.DETAILED:
+                continue
+            cutoff = plans[index + 1].effective_from if index + 1 < len(plans) else plan.horizon_end
+            items = self._plans.list_items(participant_id=participant_id, plan_id=plan.id)
+            recorded = results.list_plan_results(participant_id=participant_id, plan_id=plan.id)
+            moved = scheduled_remainder_sources(items)
+            future = [
+                item for item in items
+                if not item.is_cancelled and item.id not in recorded and item.id not in moved
+                and item.study_target_id in active_ids and item.start_at is not None
+                and max(now, plan.effective_from) <= item.start_at < cutoff
+                and item.end_at <= plan.horizon_end
+            ]
+            if not future:
+                continue
+            slots = FreeSlotBuilder().build(
+                window_start=plan.effective_from,
+                window_end=plan.horizon_end,
+                weekly_available_times=weekly, extra_available_times=extra,
+                busy_events=busy, fixed_plan_items=[],
+            )
+            blocked = [
+                item for item in future
+                if not any(slot.start_at <= item.start_at and item.end_at <= slot.end_at for slot in slots)
+            ]
+            if blocked:
+                conflicts[plan.id] = blocked
+        return conflicts

@@ -5,7 +5,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from random import choice
@@ -56,14 +56,18 @@ from ui.chat_guide import (
     is_onboarding_request,
 )
 from ui.chat_schedule import (
+    _CLOCK_RANGE,
+    _TIME,
     ScheduleRequest,
     _requested_day,
+    _requested_time,
     has_bare_schedule_reference,
     parse_schedule_request,
     schedule_candidates,
     wants_schedule_change,
 )
 from ui.chat_scope import (
+    _REPORT_DAY,
     CLARIFY,
     ONE_TOPIC,
     OUTSIDE,
@@ -82,6 +86,7 @@ from ui.chat_scope import (
     other_request,
     referenced_day,
     refers_back,
+    report_day,
     reports_difficulty,
     resolve_advice,
     unscheduled_study_method,
@@ -142,12 +147,14 @@ _POSITION_PATTERN = re.compile(r"(?<![\d/年月日-])(\d+)\s*(?:ページ|問|�
 
 @dataclass(frozen=True)
 class PendingReport:
-    status: StudyResultStatus
+    status: StudyResultStatus | None
     candidate_ids: tuple[int, ...] = ()
     preferred_id: int | None = None
     end_position: int | None = None
     text: str = ""
     group: tuple[PlanItem, ...] = ()
+    candidate_items: tuple[PlanItem, ...] = ()
+    token: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass(frozen=True)
@@ -460,23 +467,12 @@ def _list_correction_options(
     participant_id: str,
     targets: dict[int, StudyTarget],
 ) -> dict[int, str]:
-    options = {}
-    result_repository = StudyResultRepository(db_path)
-    plan_repository = PlanRepository(db_path)
-    for plan in plan_repository.list_by_participant(participant_id):
-        for item in plan_repository.list_items(
-            participant_id=participant_id,
-            plan_id=plan.id,
-        ):
-            result = result_repository.get_by_plan_item(
-                participant_id=participant_id,
-                plan_item_id=item.id,
-            )
-            if result is not None:
-                options[item.id] = (
-                    f"{_task_label(item, targets)}｜{_STATUS_LABELS[result.status]}"
-                )
-    return options
+    return {
+        item.id: f"{_task_label(item, targets)}｜{_STATUS_LABELS[result.status]}"
+        for item, result in StudyResultRepository(db_path).list_recorded_items(
+            participant_id=participant_id
+        )
+    }
 
 
 def _record_and_reply(
@@ -499,6 +495,7 @@ def _record_and_reply(
             actual_end_position=actual_end_position,
             actual_minutes=actual_minutes,
             now=now,
+            expected_plan_item=item,
         )
     except StudyResultAlreadyExistsError:
         _reply_already_recorded(participant_id)
@@ -667,7 +664,7 @@ def _keep_form_widgets(participant_id: str) -> None:
     if st.session_state.get(_key(participant_id, "correcting")):
         prefix = _key(participant_id, "correction_")
     elif pending is not None:
-        prefix = _key(participant_id, f"record_{pending.status.value}_")
+        prefix = _key(participant_id, "record_")
     else:
         return
     for key in list(st.session_state):
@@ -716,6 +713,12 @@ def _handle_text(
     message = text.strip()
     if not message:
         return
+    if submission_id is not None:
+        handled_key = _key(participant_id, "handled_submissions")
+        handled = st.session_state.get(handled_key, [])
+        if submission_id in handled:
+            return
+        st.session_state[handled_key] = [*handled[-99:], submission_id]
     history = st.session_state.get(_key(participant_id, "history"), [])
     confirming = is_current_confirmation(participant_id, history[-1].get("choices") if history else None)
     _append_message(participant_id, "user", message)
@@ -767,27 +770,75 @@ def _handle_text(
     if is_command:
         message = command + (f" {arguments[0]}" if arguments else "")
     report = (arguments[0] if arguments else "") if is_command else message
-    candidates = matches_for_text(report, items, targets)
+    now = now_jst()
+    moved_sources = scheduled_remainder_sources(items)
+    available = [
+        item for item in items
+        if item.id not in moved_sources and not item.is_cancelled
+    ]
+    report = normalize(report).rstrip("。!? ")
+    candidates = matches_for_text(report, available, targets)
+    report_details = report
+    mentioned_titles = []
+    for title in sorted({normalize(t.title) for t in targets.values()}, key=len, reverse=True):
+        if title and re.search(re.escape(title), report_details, flags=re.IGNORECASE):
+            mentioned_titles.append(title)
+            report_details = re.sub(re.escape(title), "", report_details, flags=re.IGNORECASE)
+    # Date/time after a partial progress position may describe a destination
+    # for the remaining work. The existing adjustment flow consumes that tail.
+    source_details = report_details
+    if is_command and command == "/途中まで" and (position_hint := _POSITION_PATTERN.search(source_details)):
+        tail = source_details[position_hint.end():]
+        if re.search(r"なら(?:できる|できそう|取り組める)|残り(?:は|を)", tail):
+            try:
+                destination = report_day(tail, to_jst(now).date())
+            except ValueError:
+                destination = None
+            if destination is not None and destination > to_jst(now).date():
+                source_details = source_details[:position_hint.end()]
+
+    # Remove exact work labels before checking whether a report is a simple
+    # assertion. Unknown range descriptions still need explicit confirmation.
+    assertion = report
+    for item in candidates:
+        label = normalize(format_plan_item_work(item=item, target=targets[item.study_target_id]))
+        if label and label != normalize(targets[item.study_target_id].title):
+            assertion = re.sub(re.escape(label), "", assertion, flags=re.IGNORECASE)
+    for title in mentioned_titles:
+        assertion = re.sub(re.escape(title), "", assertion, flags=re.IGNORECASE)
+    assertion = _TIME.sub("", _REPORT_DAY.sub("", assertion))
+    assertion = re.sub(r"^[のはがを、,\s]*", "", assertion).strip()
+    ambiguous = len(mentioned_titles) > 1
     if is_command:
         action = _REPORT_COMMANDS.get(command)
+        if action == StudyResultStatus.PARTIAL:
+            assertion = _POSITION_PATTERN.sub("", assertion, count=1)
+            if source_details != report_details:
+                assertion = _POSITION_PATTERN.sub(
+                    "", _TIME.sub("", _REPORT_DAY.sub("", source_details)), count=1
+                )
+        if action is not None and mentioned_titles and assertion.strip(" のはがを、,"):
+            ambiguous = True
     else:
-        report = report.rstrip("。！! ")
-        action = (
-            next(
-                (
-                    status
-                    for status, pattern in _REPORT_PATTERNS.items()
-                    if pattern.search(report)
-                ),
-                None,
-            )
-            if candidates
-            else None
+        action = next(
+            (status for status, pattern in _REPORT_PATTERNS.items() if pattern.search(report_details)),
+            None,
         )
+        if action == StudyResultStatus.PARTIAL:
+            assertion = _POSITION_PATTERN.sub("まで", assertion, count=1)
+        if action is not None:
+            ambiguous |= not bool(_REPORT_PATTERNS[action].fullmatch(assertion))
+        elif mentioned_titles and not is_advice(report_details):
+            ambiguous |= bool(re.search(
+                r"未完了|完了|終わ|終え|途中まで|未着手|やらなかった|できなかった",
+                report_details,
+            ))
+        if not mentioned_titles:
+            action = None
+            ambiguous = False
 
     companion = _companion(db_path, participant_id)
     scoped_message = message
-    now = now_jst()
     followup = st.session_state.get(followup_key)
     if followup is not None:
         question, clarification = followup
@@ -813,7 +864,7 @@ def _handle_text(
     move = not (is_command or correction_request) and wants_schedule_change(normalized)
     operation = wants_operation(normalized)
     scope_text = normalized
-    if action is not None:
+    if action is not None or ambiguous:
         for item in candidates:
             # A report may mention a literal title such as "英訳ドリル".
             title = normalize(targets[item.study_target_id].title)
@@ -894,7 +945,7 @@ def _handle_text(
             message,
             previous=previous_guide,
             pending=pending_topic,
-            would_report=action is not None,
+            would_report=action is not None or ambiguous,
             would_adjust=companion.may_read_destination(
                 message, now=now, report=action is not None
             ),
@@ -958,7 +1009,7 @@ def _handle_text(
         return
 
     if companion.handle_text(
-        message, now=now, report=action is not None, read_destination=not (advice or move),
+        message, now=now, report=action is not None or ambiguous, read_destination=not (advice or move),
         read_reflection=not move,
         accept_confirmation=confirming,
     ):
@@ -979,7 +1030,7 @@ def _handle_text(
         )
         return
 
-    if action is None:
+    if action is None and not ambiguous:
         reference = None
         if refers_back(normalized) or (
             reports_difficulty(normalized) and not has_app_context(normalized) and not candidates
@@ -1012,13 +1063,50 @@ def _handle_text(
     st.session_state.pop(pending_key, None)
     st.session_state.pop(correction_key, None)
     position_match = (
-        _POSITION_PATTERN.search(message)
+        _POSITION_PATTERN.search(source_details)
         if action == StudyResultStatus.PARTIAL
         else None
     )
     position = int(position_match.group(1)) if position_match else None
 
+    try:
+        day = report_day(source_details, to_jst(now).date())
+        clock = _requested_time(source_details)
+        clock_range = _CLOCK_RANGE.search(source_details)
+        end_clock = _requested_time(clock_range[1]) if clock_range else None
+        if len(list(_TIME.finditer(source_details))) > (2 if clock_range else 1):
+            raise ValueError("Conflicting report times")
+    except ValueError:
+        _append_message(participant_id, "assistant", "予定の日付と時刻を確認してね。")
+        return
+
+    selected_id = st.session_state.get(_key(participant_id, "selected_item_id"))
     selected_group = st.session_state.get(_key(participant_id, "selected_group"))
+    selected_items = [item for item in available if item.id == selected_id] or list(selected_group or ())
+    if day is not None and selected_id is not None and not selected_items:
+        _append_message(participant_id, "assistant", "選んだ予定の内容が変わったよ。学習計画から選び直してね。")
+        return
+    if day is not None and selected_items and any(study_date(item) != day for item in selected_items):
+        _append_message(participant_id, "assistant", "選んだ予定と報告の日付が違うよ。学習計画から選び直してね。")
+        return
+
+    scoped_items = [
+        item for item in available
+        if (day is None or study_date(item) == day)
+        and (clock is None or (item.start_at is not None and to_jst(item.start_at).time() == clock.start))
+        and (end_clock is None or (item.end_at is not None and to_jst(item.end_at).time() == end_clock.start))
+    ]
+    if report:
+        if ambiguous and len(mentioned_titles) > 1:
+            candidates = [item for item in scoped_items if normalize(targets[item.study_target_id].title) in mentioned_titles]
+        candidates = [item for item in candidates if item in scoped_items]
+        if not candidates:
+            _append_message(participant_id, "assistant",
+                            f"{day:%m/%d}に該当する予定が見つからなかったよ。" if day else "該当する予定が見つからなかったよ。")
+            return
+        if selected_items and not any(item in selected_items for item in candidates):
+            ambiguous = True
+
     if selected_group is not None and is_command and not arguments:
         if selected_group not in _recording_groups(items):
             _append_message(participant_id, "assistant", "選んだ予定の内容が変わったよ。学習計画から選び直してね。")
@@ -1037,21 +1125,26 @@ def _handle_text(
         _append_message(participant_id, "assistant", "まとめて記録する内容を確認して、保存してね。")
         return
 
-    if len(candidates) != 1:
+    if not candidates and not scoped_items:
+        _append_message(participant_id, "assistant", "記録できる予定が見つからなかったよ。")
+        return
+
+    if len(candidates) != 1 or ambiguous:
         preferred_id = (
             st.session_state.pop(_key(participant_id, "selected_item_id"), None)
             if is_command and not arguments
             else None
         )
         st.session_state[pending_key] = PendingReport(
-            status=action,
-            candidate_ids=tuple(item.id for item in candidates),
+            status=None if ambiguous else action,
+            candidate_ids=tuple(item.id for item in (candidates or scoped_items)),
+            candidate_items=tuple(candidates or scoped_items),
             preferred_id=preferred_id,
             end_position=position,
             text=message,
         )
         _append_message(
-            participant_id, "assistant", "どのタスクを記録する？下の一覧から選んでね。"
+            participant_id, "assistant", "予定と記録する状態を確認してね。" if ambiguous else "どのタスクを記録する？下の一覧から選んでね。"
         )
         return
 
@@ -1074,6 +1167,7 @@ def _handle_text(
             item.id,
             position,
             message,
+            candidate_items=(item,),
         )
         _append_message(
             participant_id,
@@ -1265,12 +1359,19 @@ def _render_pending_form(
         result_repository.list_plan_results(participant_id=participant_id, plan_id=items[0].plan_id)
         if items else {}
     )
+    moved_sources = scheduled_remainder_sources(items)
+    if pending.candidate_items and any(
+        item not in items or item.id in moved_sources for item in pending.candidate_items
+    ):
+        st.warning("予定の内容が変わりました。選び直してください。")
+        return
     candidates = {
         item.id: item
         for item in items
         if not item.is_cancelled
+        and item.id not in moved_sources
         and item.study_target_id in targets
-        and (not pending.candidate_ids or item.id in pending.candidate_ids)
+        and item.id in pending.candidate_ids
         and item.id not in existing_results
     }
     if pending.group:
@@ -1287,14 +1388,24 @@ def _render_pending_form(
         _render_group_record(
             db_path=db_path, participant_id=participant_id, group=pending.group,
             unrecorded=unrecorded, target=target, pending=pending,
-            key=_key(participant_id, f"record_{pending.status.value}_group_{pending.group[0].id}"),
+            key=_key(participant_id, f"record_{pending.status.value}_{pending.token}_group_{pending.group[0].id}"),
         )
         return
     if not candidates:
         st.info("記録できる学習タスクがありません。")
         return
 
-    key = _key(participant_id, f"record_{pending.status.value}")
+    if pending.status is None:
+        status = st.selectbox(
+            "記録する状態", list(_STATUS_LABELS), format_func=_STATUS_LABELS.__getitem__,
+            index=None, key=_key(participant_id, f"record_{pending.token}_status"),
+        )
+        if status is None:
+            st.caption(" / ".join(_task_label(item, targets) for item in candidates.values()))
+            return
+        pending = replace(pending, status=status)
+
+    key = _key(participant_id, f"record_{pending.status.value}_{pending.token}")
     options = {item.id: _task_label(item, targets) for item in candidates.values()}
     groups = {}
     for group in _recording_groups(items):

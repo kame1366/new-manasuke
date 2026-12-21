@@ -115,7 +115,11 @@ _MOVE_DAY = re.compile(
 )
 _DAY = re.compile(
     r"(?<!\d)(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)"
-    r"|(?P<relative>今日|本日|今朝|昨日|きのう|明日|あした)(?=$|の|に|は|中|[、,）])"
+    r"|(?P<relative>今日|本日|今朝|昨日|きのう|明日|あした)(?=$|の|に|は|中|[、,）\s])"
+)
+_REPORT_DAY = re.compile(
+    r"(?<!\d)(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)"
+    r"|(?P<relative>一昨日|おととい|明後日|あさって|今日|本日|今朝|昨日|きのう|明日|あした)"
 )
 _SPECIFIC_TASK = re.compile(
     r"予定に(?:ある|入|載)|予定の(?:中の|うちの)|"
@@ -231,7 +235,23 @@ def referenced_day(text: str, today: date) -> date | None:
     match = _DAY.search(text)
     if match is None:
         return None
+    return _matched_day(match, today)
+
+
+def report_day(text: str, today: date) -> date | None:
+    """Reject invalid or inconsistent date references in a report."""
+    days = {_matched_day(match, today) for match in _REPORT_DAY.finditer(text)}
+    if None in days or len(days) > 1:
+        raise ValueError("Invalid or conflicting report date")
+    return next(iter(days), None)
+
+
+def _matched_day(match: re.Match, today: date) -> date | None:
     relative = match["relative"]
+    if relative in {"一昨日", "おととい"}:
+        return today - timedelta(days=2)
+    if relative in {"明後日", "あさって"}:
+        return today + timedelta(days=2)
     if relative in {"昨日", "きのう"}:
         return today - timedelta(days=1)
     if relative in {"明日", "あした"}:
