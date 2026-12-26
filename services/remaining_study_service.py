@@ -16,6 +16,7 @@ from domain.models import (
     StudyResult,
     StudyTarget,
 )
+from domain.plan_item_grouping import plan_item_study_date as study_date
 from domain.time_rules import JST, ceil_to_5_minutes, floor_to_5_minutes, to_jst
 from planning.free_slot_builder import FreeSlot, FreeSlotBuilder
 from repositories.availability_repository import AvailabilityRepository
@@ -31,13 +32,6 @@ from services.plan_version_status_service import PlanVersionStatusService
 
 class RemainingStudyError(ValueError):
     """The recorded remainder cannot safely be placed in the selected plan."""
-
-
-def study_date(item: PlanItem) -> date:
-    if item.study_date is not None:
-        return item.study_date
-    assert item.start_at is not None
-    return to_jst(item.start_at).date()
 
 
 def remaining_work(

@@ -19,6 +19,7 @@ from domain.models import (
 )
 from domain.plan_item_grouping import (
     group_adjacent_plan_items,
+    plan_item_study_date,
     scheduled_remainder_sources,
 )
 from domain.theme_work import theme_requires_actual_minutes
@@ -490,6 +491,7 @@ class StudyResultService:
         return self._result_repository.insert_group_results_atomic(
             participant_id=participant_id, results=tuple(results), expected_snapshot=snapshot,
             expected_planning_data_version=version, now=now,
+            record_day=plan_item_study_date(items[0]),
             new_next_position=next_position, sync_decisions=decisions,
         )
 

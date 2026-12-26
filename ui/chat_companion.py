@@ -26,6 +26,7 @@ from services.remaining_study_service import (
     remaining_work,
     study_date,
 )
+from ui.chat_motivation import START_TOPIC
 from ui.chat_schedule import (
     _BARE_DAY,
     _ISO_DATE,
@@ -103,6 +104,8 @@ class _Adjustment:
     proposal: RemainingPlanChange | ScheduledPlanChange | None = None
     scheduled: bool = False
     minutes: int | None = None
+    date_only: bool = False
+    suggest_minutes: bool = False
 
 
 def _can_read_destination(state: _Adjustment, text: str, *, report: bool) -> bool:
@@ -146,12 +149,15 @@ class ChatCompanion:
         *,
         now: datetime,
         text: str,
+        adjust: bool = False,
     ) -> None:
         if result.status == StudyResultStatus.COMPLETED:
             self._offer_reflection(now=now, item_id=item.id)
             return
         pending = st.session_state.get(self._prefix + "adjustment")
         if pending is not None and pending.proposal is not None:
+            if adjust:
+                self._reply("確認待ちの案があるよ。先に「反映する」か「キャンセル」を選んでね。", None)
             return
         work = remaining_work(item, target, result)
         today = to_jst(now).date()
@@ -175,16 +181,19 @@ class ChatCompanion:
             requested_time = _requested_time(text)
         except ValueError:
             requested_time = None
-        self._set_adjustment(
-            _Adjustment(
-                item_id=item.id,
-                can_split=work.range_start is not None
-                and work.range_end is not None
-                and work.range_start < work.range_end,
-                requested_day=requested_day,
-                requested_time=requested_time,
-            )
+        state = _Adjustment(
+            item_id=item.id,
+            can_split=work.range_start is not None
+            and work.range_end is not None
+            and work.range_start < work.range_end,
+            requested_day=requested_day,
+            requested_time=requested_time,
+            date_only=item.start_at is None,
         )
+        if adjust:
+            self._choose(state, "残りをどう進める？")
+            return
+        self._set_adjustment(state)
         self._offer(
             "adjustment",
             "残りの進め方を決めたくなったら、ここから選べるよ。",
@@ -193,6 +202,16 @@ class ChatCompanion:
 
     def has_adjustment(self) -> bool:
         return st.session_state.get(self._prefix + "adjustment_choices") is not None
+
+    def offer_start(self, text: str, *labels: str) -> None:
+        self._offer(START_TOPIC, text, *labels)
+
+    def clear_start(self) -> None:
+        self._clear_choices(START_TOPIC)
+
+    def is_start_action(self, label: str) -> bool:
+        choices = st.session_state.get(self._prefix + START_TOPIC + "_choices")
+        return choices is not None and label in choices.labels
 
     def adjustment_item_id(self) -> int | None:
         state = st.session_state.get(self._prefix + "adjustment")
@@ -209,7 +228,8 @@ class ChatCompanion:
         self._clear_choices("schedule_target")
 
     def offer_move(
-        self, item: PlanItem, target: StudyTarget, request: ScheduleRequest, *, now: datetime
+        self, item: PlanItem, target: StudyTarget, request: ScheduleRequest, *,
+        now: datetime, suggest_minutes: bool = False,
     ) -> None:
         state = st.session_state.get(self._prefix + "adjustment")
         if state is not None and state.proposal is not None:
@@ -232,7 +252,8 @@ class ChatCompanion:
                 return
             adjustment = _Adjustment(
                 item.id, False, request.destination, request.clock,
-                scheduled=True, minutes=request.minutes,
+                scheduled=True, minutes=request.minutes, date_only=item.start_at is None,
+                suggest_minutes=suggest_minutes,
             )
             if request.needs_date:
                 self._ask_destination(adjustment)
@@ -259,6 +280,7 @@ class ChatCompanion:
             and work.range_start < work.range_end,
             requested_day=request.destination,
             requested_time=request.clock,
+            date_only=item.start_at is None,
         )
         if request.minutes is not None:
             self._reply("実績がある予定は、残りを移す日付や時刻を指定してね。", None)
@@ -431,11 +453,11 @@ class ChatCompanion:
         self._set_adjustment(replace(
             state, phase="date", proposal=None, requested_day=None, requested_time=None
         ))
-        self._offer(
-            "adjustment",
-            "希望の日付や時刻を教えてね。「12/18の18時」のように送れるよ。",
-            _CANCEL,
-        )
+        prompt = ("希望の日付を教えてね。" if state.date_only
+                  else "希望の日付や時刻を教えてね。「12/18の18時」のように送れるよ。")
+        if state.suggest_minutes:
+            prompt += "予定時間を変えるときは「15分」のように送れるよ。"
+        self._offer("adjustment", prompt, _CANCEL)
 
     def _handle_adjustment(
         self, text: str, state: _Adjustment | None, now: datetime
@@ -575,6 +597,8 @@ class ChatCompanion:
                 f"変更前 {self._when(change.original)}",
                 f"変更後 {self._when(change.replacement)}",
             ]
+            if change.original.planned_minutes != change.replacement.planned_minutes:
+                lines.append(f"予定時間 {change.original.planned_minutes}分 → {change.replacement.planned_minutes}分")
             if change.additional_moves:
                 lines.append("教材の順番を守るため、次の予定も一緒に調整するよ。")
                 for previous, updated in change.additional_moves:

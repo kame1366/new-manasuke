@@ -31,6 +31,7 @@ EXPECTED_TABLES = {
     "participant_credentials",
     "account_sessions",
     "chat_ai_usage",
+    "mana_reactions",
 }
 
 
@@ -43,7 +44,7 @@ def test_initial_migration_creates_all_tables(
         db_path
     )
 
-    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert applied == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     connection = connect(
         db_path
@@ -96,7 +97,7 @@ def test_migrations_are_idempotent(
         db_path
     )
 
-    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert first == [1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert second == []
 
     connection = connect(
@@ -133,7 +134,7 @@ def test_chat_usage_migration_preserves_a_version_11_database(tmp_path):
             """
         )
 
-    assert run_migrations(db_path) == [12, 13, 14, 15, 16]
+    assert run_migrations(db_path) == [12, 13, 14, 15, 16, 17]
     assert run_migrations(db_path) == []
     with connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM chat_ai_usage").fetchone()[0] == 0
@@ -185,7 +186,7 @@ def test_account_migration_preserves_existing_participant_data(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert run_migrations(db_path) == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 
     connection = connect(db_path)
 
@@ -292,7 +293,7 @@ def test_daily_item_migration_preserves_plan_items_and_result_history(
     finally:
         connection.close()
 
-    assert run_migrations(db_path) == [9, 10, 11, 12, 13, 14, 15, 16]
+    assert run_migrations(db_path) == [9, 10, 11, 12, 13, 14, 15, 16, 17]
     connection = connect(db_path)
     try:
         item = connection.execute(
@@ -481,14 +482,16 @@ def test_theme_continuation_migration_preserves_existing_targets_goals_and_resul
         item = conn.execute("INSERT INTO plan_items(plan_id, study_target_id, start_at, end_at, origin, planned_minutes, created_at) VALUES (?,?,'2026-12-15T01:00:00Z','2026-12-15T01:30:00Z','SYSTEM_GENERATED',30,?)", (plan_id, target_id, stamp)).lastrowid
         conn.execute("INSERT INTO study_results(participant_id, plan_item_id, study_target_id, status, actual_minutes, created_at, updated_at) VALUES ('p',?,?,'COMPLETED',30,?,?)", (item, target_id, stamp, stamp))
         before = {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")] for table in ('participants','study_targets','goals','plans','plan_items','study_results','study_result_revisions')}
-    assert run_migrations(db) == [15, 16]
+    assert run_migrations(db) == [15, 16, 17]
     assert run_migrations(db) == []
     with connect(db) as conn:
         for table, rows in before.items():
             actual = [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
             if table == 'study_targets':
                 assert actual == [(*r, 0) for r in rows]
-            elif table in ('participants', 'plans'):
+            elif table == 'participants':
+                assert actual == [(*r, None, None) for r in rows]
+            elif table == 'plans':
                 assert actual == [(*r, None) for r in rows]
             else:
                 assert actual == rows
@@ -514,7 +517,7 @@ def test_weekend_target_migration_preserves_existing_daily_targets(tmp_path):
                 VALUES ('p', 1, ?, ?, '2026-12-22T00:00:00Z', 0, 'DAILY_TARGET', 60)""",
             (stamp, stamp),
         )
-    assert run_migrations(db) == [16]
+    assert run_migrations(db) == [16, 17]
     assert run_migrations(db) == []
     with connect(db) as conn:
         assert tuple(conn.execute("SELECT daily_target_minutes, weekend_target_minutes FROM participants").fetchone()) == (75, 75)

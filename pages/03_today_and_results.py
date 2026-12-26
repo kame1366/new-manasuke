@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 
 import streamlit as st
 
 from domain.enums import StudyResultStatus
-from domain.time_rules import to_jst
+from domain.time_rules import now_jst, to_jst
+from repositories.mana_motivation_repository import ManaMotivationRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
 from ui.chat import render_chat
+from ui.chat_motivation import render_reaction
 from ui.formatters import format_datetime, format_plan_item_work
 from ui.navigation import RECORDS_PAGE, render_navigation
 from ui.runtime import APP_ICON_PATH, get_db_path
@@ -60,6 +63,16 @@ def _item_sort_key(item):
         return (local_date, 1, item.sequence_in_day, item.id)
     return (local_date, 0, item.start_at, item.id)
 
+
+try:
+    unlocked = ManaMotivationRepository(db_path).reactions(participant_id, now_jst().date())
+except (sqlite3.Error, ValueError):
+    logger.exception("Could not load Mana stamps")
+else:
+    if unlocked:
+        with st.expander("解除した実績"):
+            for reaction in unlocked:
+                render_reaction(reaction)
 
 st.divider()
 if not recorded_items:

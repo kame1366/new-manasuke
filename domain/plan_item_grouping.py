@@ -1,6 +1,7 @@
 """Group adjacent individual study schedules for display and batch recording."""
 
 from collections.abc import Sequence
+from datetime import date
 
 from domain.enums import PlanItemOrigin
 from domain.models import PlanItem
@@ -39,8 +40,8 @@ def group_adjacent_plan_items(
                 and item.plan_id == previous.plan_id
                 and item.study_target_id
                 == previous.study_target_id
-                and _plan_item_study_date(item)
-                == _plan_item_study_date(previous)
+                and plan_item_study_date(item)
+                == plan_item_study_date(previous)
                 and (
                     (
                         item.start_at is not None
@@ -67,7 +68,7 @@ def group_adjacent_plan_items(
     ]
 
 
-def _plan_item_study_date(item: PlanItem):
+def plan_item_study_date(item: PlanItem) -> date:
     if item.study_date is not None:
         return item.study_date
     assert item.start_at is not None

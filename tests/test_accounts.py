@@ -250,6 +250,8 @@ def test_login_ui_restores_on_each_page_and_rejects_revoked_cookie(monkeypatch, 
     next(button for button in app.button if button.label == "アカウントを作成してログイン").click().run()
     assert not app.exception
     assert "ホーム" in {heading.value for heading in app.title}
+    (home_header,) = [block for block in app.main.get("flex_container") if block.title]
+    assert home_header.button[0].key == "home-logout"
 
     token = app.session_state["manasuke_session_token"]
     assert any(token in element.proto.body for element in app.get("html"))
@@ -276,7 +278,7 @@ def test_login_ui_restores_on_each_page_and_rejects_revoked_cookie(monkeypatch, 
         assert reopened.session_state[session.SESSION_PARTICIPANT_ID] == "browser-user"
     cookies[session.SESSION_COOKIE] = token
 
-    next(button for button in app.button if button.label == "ログアウト").click().run()
+    app.button(key="home-logout").click().run()
     assert not app.exception
     assert "Manasuke" in {heading.value for heading in app.title}
     assert any('"maxAge": 0' in element.proto.body for element in app.get("html"))

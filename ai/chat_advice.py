@@ -26,6 +26,7 @@ _INSTRUCTIONS = (
     "無関係な依頼は実行せず、短く謝ってManasukeで手伝える範囲を伝えてください。"
     "挨拶を添えられたら、短く挨拶を返してください。アプリの操作は推測せず、予定や記録を変更したと"
     "伝えないでください。断定や叱責を避け、本人が選べるようにしてください。"
+    "過去の会話を覚えているかのように話したり、罪悪感を利用したりしないでください。"
 )
 _DENIED_REPLIES = {
     ReservationDenied.DAILY: "今日のAI相談は上限に達したよ。あしたまた相談できるよ。",
@@ -42,14 +43,16 @@ def request_advice(
     question: str,
     facts: dict[str, str | int],
     limits: ChatLimits | None,
+    tone: str = "",
 ) -> str | None:
     if limits is None:
         return UNAVAILABLE
     if len(question) > limits.input_chars:
         return f"相談を{limits.input_chars:,}文字以内に短くしてね。"
+    instructions = _INSTRUCTIONS + tone
     body = json.dumps({"相談": question, "確認済みの事実": facts}, ensure_ascii=False)
     if (
-        len(_INSTRUCTIONS.encode("utf-8")) + len(body.encode("utf-8"))
+        len(instructions.encode("utf-8")) + len(body.encode("utf-8"))
         > limits.body_bytes
     ):
         return "相談したいことを一つに絞って、もう少し短く書いてね。"
@@ -79,7 +82,7 @@ def request_advice(
             try:
                 response = client.responses.create(
                     model=settings.model,
-                    instructions=_INSTRUCTIONS,
+                    instructions=instructions,
                     input=body,
                     store=False,
                     max_output_tokens=limits.output_tokens,

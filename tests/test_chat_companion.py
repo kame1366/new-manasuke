@@ -42,6 +42,7 @@ from planning.study_result_errors import (
 )
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
+from repositories.mana_motivation_repository import ManaMotivationRepository
 from repositories.participant_repository import ParticipantRepository
 from repositories.plan_generation_attempt_repository import (
     PlanGenerationAttemptRepository,
@@ -196,6 +197,185 @@ def _items(db, plan_id):
     return PlanRepository(db).list_items(participant_id=_USER, plan_id=plan_id)
 
 
+@pytest.mark.parametrize("mode", list(PlanningTimeMode))
+def test_mana_start_from_home_uses_today_and_never_records(tmp_path, monkeypatch, mode):
+    db, plan_id, _ = _seed(tmp_path, mode)
+    monkeypatch.setattr(chat, "request_advice", lambda **_: pytest.fail("start support called AI"))
+    app = _app(db, monkeypatch)
+
+    app.button(key="dashboard-mana-support").click().run()
+    assert not app.exception
+    assert "数学ワーク ページ12" in _messages(app)[-1]
+    assert {"やってみる", "別の勉強にする"} <= set(_buttons(app))
+    assert "今は休む" not in _buttons(app)
+    assert not any("質問例" in caption.value for caption in app.sidebar.caption)
+    _click(app, "別の勉強にする")
+    assert "英作文" in _messages(app)[-1]
+    assert "別の勉強にする" not in _buttons(app)
+    _click(app, "やってみる")
+    assert "/途中まで" in _messages(app)[-1]
+    assert any("選択中の予定" in entry.value and "英作文" in entry.value for entry in app.sidebar.caption)
+    assert StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id) == {}
+
+    _send(app, "やる気が出ない")
+    assert "数学ワーク" in _messages(app)[-1]
+    assert "今は休む" not in _buttons(app)
+    assert StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id) == {}
+
+
+def test_mana_start_distinguishes_no_plan_no_tasks_and_completed(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path, empty=True)
+    app = _app(db, monkeypatch)
+    _send(app, "勉強を始められない")
+    assert "今日は学習予定がない" in _messages(app)[-1]
+
+    with transaction(db) as conn:
+        target_id = conn.execute("SELECT id FROM study_targets WHERE kind = 'THEME'").fetchone()[0]
+        item_id = conn.execute(
+            """INSERT INTO plan_items(plan_id, study_target_id, study_date, sequence_in_day, origin,
+                                      planned_minutes, created_at)
+               VALUES (?, ?, ?, 0, 'SYSTEM_GENERATED', 15, ?) RETURNING id""",
+            (plan_id, target_id, _NOW.date().isoformat(), to_db_utc(_NOW)),
+        ).fetchone()[0]
+    StudyResultService(db_path=db).record(participant_id=_USER, plan_item_id=item_id,
+                                         status=StudyResultStatus.COMPLETED, now=_NOW)
+    _send(app, "勉強を始められない")
+    assert "すべて完了" in _messages(app)[-1]
+
+    with transaction(db) as conn:
+        conn.execute("UPDATE plans SET cleared_at = ?", (to_db_utc(_NOW),))
+    _send(app, "勉強を始められない")
+    assert "有効な学習計画がない" in _messages(app)[-1]
+    assert "やってみる" not in _buttons(app)
+
+
+def test_mana_plan_burden_hands_off_to_existing_confirmed_move(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path, PlanningTimeMode.UNSPECIFIED)
+    before = _items(db, plan_id)[0]
+    app = _app(db, monkeypatch)
+    _send(app, "今日の計画が負担に感じる")
+    _click(app, "この予定を見直す")
+    assert _messages(app)[-1] == "希望の日付を教えてね。"
+    assert not app.sidebar.number_input
+    _send(app, "明日")
+    assert "変更前" in _messages(app)[-1] and "変更後" in _messages(app)[-1]
+    assert _items(db, plan_id)[0] == before
+    _click(app, "反映する")
+    after = next(item for item in _items(db, plan_id) if item.id == before.id)
+    assert after.study_date == _NOW.date() + timedelta(days=1)
+    assert StudyResultRepository(db).list_plan_results(participant_id=_USER, plan_id=plan_id) == {}
+
+
+def test_mana_plan_burden_offers_splitting_a_recorded_remainder(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path, PlanningTimeMode.UNSPECIFIED)
+    app = _app(db, monkeypatch)
+    _send(app, "/途中まで 数学ワーク 12ページまで")
+    _send(app, "学習量を減らしたい")
+    assert "数学ワーク ページ13" in _messages(app)[-1]
+    _click(app, "この予定を見直す")
+    assert "今日と別の日に分ける" in _buttons(app)
+    assert len(_items(db, plan_id)) == 2
+
+
+def test_mana_plan_burden_shows_amount_before_confirming(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
+    before = _items(db, plan_id)[0]
+    app = _app(db, monkeypatch)
+    _send(app, "今日の計画がきつい")
+    _click(app, "この予定を見直す")
+    assert "予定時間を変えるときは" in _messages(app)[-1]
+    _send(app, "15分")
+    assert "予定時間 20分 → 15分" in _messages(app)[-1]
+    assert _items(db, plan_id)[0] == before
+    _click(app, "反映する")
+    assert _items(db, plan_id)[0].planned_minutes == 15
+
+
+def test_mana_uses_unlocked_tone_in_the_existing_advice_call(tmp_path, monkeypatch, chat_api):
+    _, api = chat_api
+    db, _, _ = _seed(tmp_path)
+    with transaction(db) as conn:
+        conn.execute("INSERT INTO mana_reactions (participant_id, reaction_id) VALUES (?, 'study_days_30')", (_USER,))
+    app = _app(db, monkeypatch)
+    _send(app, "今日の英作文を進めるコツを教えて")
+    assert api.call_count == 1
+    assert "親しみのある学習パートナー" in api.call_args.kwargs["instructions"]
+    assert api.call_args.kwargs["store"] is False
+
+
+def test_mana_weekly_report_stays_once_and_recomputes_after_correction(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
+    theme = _items(db, plan_id)[1]
+    last_sunday = _NOW.date() - timedelta(days=2)
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET study_date = ? WHERE id = ?", (last_sunday.isoformat(), theme.id))
+    service = StudyResultService(db_path=db)
+    service.record(participant_id=_USER, plan_item_id=theme.id,
+                   status=StudyResultStatus.COMPLETED, now=_NOW)
+    monkeypatch.setattr(chat, "request_advice", lambda **_: pytest.fail("report called AI"))
+    app = _app(db, monkeypatch)
+    app.button(key="dashboard-mana-report").click().run()
+    assert not app.exception
+    assert any("学習日数 1日\n完了記録件数 1件" in element.value for element in app.sidebar.text)
+    assert "dashboard-mana-report" not in [button.key for button in app.button]
+    assert sum("週間レポート" in msg for msg in _messages(app)) == 1
+    app.run()
+    assert sum("週間レポート" in msg for msg in _messages(app)) == 1
+
+    service.correct(participant_id=_USER, plan_item_id=theme.id,
+                    status=StudyResultStatus.NOT_DONE, now=_NOW)
+    app.run()
+    assert any("学習日数 0日\n完了記録件数 0件" in element.value for element in app.sidebar.text)
+    _send(app, "週間レポートを見たい")
+    assert _messages(app).count("**週間レポート**") == 1
+    assert "この週の学習記録はなかったよ。" in _messages(app)
+
+
+def test_mana_weekly_report_can_be_dismissed_and_opened_after_login(tmp_path, monkeypatch):
+    db, plan_id, _ = _seed(tmp_path)
+    theme = _items(db, plan_id)[1]
+    with transaction(db) as conn:
+        conn.execute("UPDATE plan_items SET study_date = ? WHERE id = ?",
+                     ((_NOW.date() - timedelta(days=2)).isoformat(), theme.id))
+    StudyResultService(db_path=db).record(participant_id=_USER, plan_item_id=theme.id,
+                                         status=StudyResultStatus.PARTIAL, now=_NOW)
+    app = _app(db, monkeypatch)
+    app.button(key="dashboard-dismiss-mana-report").click().run()
+    assert not app.exception
+    app = _app(db, monkeypatch)
+    assert "dashboard-mana-report" not in [button.key for button in app.button]
+    _send(app, "週間レポートを見たい")
+    assert any("学習日数 1日\n完了記録件数 0件" in element.value for element in app.sidebar.text)
+
+
+@pytest.mark.parametrize("image_available", [True, False])
+def test_mana_stamps_in_study_records_only_show_unlocked(tmp_path, monkeypatch, image_available):
+    db, _, _ = _seed(tmp_path)
+    if not image_available:
+        monkeypatch.setattr("ui.chat_motivation._STATIC", tmp_path)
+    app = _app(db, monkeypatch)
+    app.switch_page("pages/03_today_and_results.py").run()
+    assert not app.exception
+    assert not app.main.expander
+
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    _send(app, "/途中まで 数学ワーク 13ページまで")
+    assert sum(entry.value == "最初の学習記録ができたね！" for entry in app.sidebar.caption) == 1
+    assert "すでに記録" in _messages(app)[-1]
+    assert {"マナとの思い出", "解除した実績"}.isdisjoint(_buttons(app))
+    assert ManaMotivationRepository(db).study_days(_USER, _NOW.date()) == 1
+
+    app = _app(db, monkeypatch)
+    app.switch_page("pages/03_today_and_results.py").run()
+    assert not app.exception
+    (stamps,) = app.main.expander
+    assert stamps.label == "解除した実績"
+    assert not stamps.proto.expanded
+    assert [entry.value for entry in stamps.text] == ["はじめの一歩"]
+    assert bool(stamps.get("html")) is image_available
+    assert not app.sidebar.text
+
+
 @pytest.mark.parametrize("filename", (
     "mana-complete.png", "マナ-3.png", "マナ-4.png", "マナ-5.png", "マナ-6.png",
 ))
@@ -258,6 +438,16 @@ def test_each_completion_is_saved_and_only_the_last_offers_reflection(
     assert len(results.list_plan_results(participant_id=_USER, plan_id=plan_id)) == 1
     assert "振り返る" not in _buttons(app)
     assert _stamp_count(app) == 1
+    assert [entry.value for entry in app.main.markdown if "-badge[" in entry.value] == [
+        ":green-badge[:material/check: 完了]",
+    ]
+    app.switch_page("pages/02_plan.py").run()
+    assert not app.exception
+    assert [entry.value for entry in app.main.markdown if "-badge[" in entry.value] == [
+        ":green-badge[:material/check: 完了]",
+    ]
+    assert not any("この予定は記録済み" in entry.value for entry in app.main.caption)
+    app.switch_page("app.py").run()
 
     clock[0] += timedelta(hours=5)
     _send(app, "/完了 英作文")
@@ -2307,6 +2497,17 @@ def test_group_card_completion_records_all_individual_items(tmp_path, monkeypatc
     assert StudyTargetRepository(db).get_by_id(_USER, target_id).next_position == 21
     app.switch_page("app.py").run()
     assert any(metric.label == "今日の達成率" and metric.value == "100%" for metric in app.metric)
+    assert ":green-badge[:material/check: 完了]" in [entry.value for entry in app.main.markdown]
+    StudyResultService(db_path=db).correct(
+        participant_id=_USER, plan_item_id=group[-1].id,
+        status=StudyResultStatus.PARTIAL, actual_end_position=19, now=_NOW,
+    )
+    app.run()
+    expected = {":green-badge[:material/check: 完了 2件]", ":blue-badge[途中まで 1件]"}
+    assert expected <= {entry.value for entry in app.main.markdown}
+    app.switch_page("pages/02_plan.py").run()
+    assert not app.exception
+    assert expected <= {entry.value for entry in app.main.markdown}
 
 
 def test_group_material_partial_is_atomic_and_can_correct_progress_frontier(tmp_path):
@@ -2540,10 +2741,12 @@ def test_time_conflicts_follow_current_settings_and_applicable_plan(tmp_path, mo
     availability.add_busy_event(_USER, BusyEvent(_NOW.replace(hour=18, minute=20), _NOW.replace(hour=20)))
     app = _app(db, monkeypatch)
     assert not any("実行できない予定" in warning.value for warning in app.warning)
-    assert any("学習設定が変更" in warning.value for warning in app.warning)
+    assert any("学習設定が変更" in caption.value for caption in app.main.caption)
+    assert not app.main.warning
     availability.add_busy_event(_USER, BusyEvent(_NOW.replace(hour=18, minute=5), _NOW.replace(hour=18, minute=10)))
     app.run()
     assert any("実行できない予定が1件" in warning.value for warning in app.warning)
+    assert not any("学習設定が変更" in caption.value for caption in app.main.caption)
     app.switch_page("pages/02_plan.py").run()
     assert any("実行できない予定" in warning.value for warning in app.warning)
     assert any("18:00" in caption.value and "数学ワーク" in caption.value for caption in app.caption)

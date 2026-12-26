@@ -88,6 +88,8 @@ def test_first_use_home_shows_two_setup_cards_in_one_row(
         ["**STEP 1｜学習タスク**"],
         ["**STEP 2｜学習計画**"],
     ]
+    assert not app.main.info
+    assert not any("最初の一歩" in caption.value for caption in app.main.caption)
 
     app.button(key="dashboard-setup-plan").click().run()
     assert not app.exception
@@ -151,7 +153,14 @@ def test_home_returns_to_setup_after_the_last_target_is_archived(
     if clear_plan:
         assert plans.clear_plans(participant_id=participant_id, now=now_jst())
         app.run()
-        assert any(button.key == "dashboard-no-plan" for button in app.button)
+        assert {heading.value for heading in app.subheader} == {"学習を始める準備"}
+        (row,) = [block for block in app.main.get("flex_container") if block.get("column")]
+        assert [col.button[0].label for col in row.get("column")] == [
+            "学習タスクを確認する",
+            "学習計画を作成する",
+        ]
+        assert not app.main.info
+        assert not app.main.metric
 
     settings_version = participants.get_planning_data_version(participant_id)
     assert settings_version is not None
@@ -1002,7 +1011,7 @@ def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path,
     assert not app.exception
     assert {m.label: m.value for m in app.metric} == {"予定": "4件", "今日の達成率": "50%"}
     assert app.get("progress")[0].proto.value == 50
-    assert app.get("progress")[0].proto.text == "完了 2/4件 · 途中まで 0件 · 未着手 1件 · 未記録 1件"
+    assert app.get("progress")[0].proto.text == "完了 2/4件 · 未着手 1件 · 未記録 1件"
     assert len(app.expander) == 1
     monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
     monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
@@ -1034,5 +1043,7 @@ def test_today_completion_counts_individual_items_across_grouped_cards(tmp_path,
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE plan_items SET is_cancelled=1, cancelled_at=?", (to_db_utc(now),))
     app.run()
-    assert app.metric[-1].value == "—"
-    assert any("今日の学習予定はありません" in info.value for info in app.info)
+    assert not app.metric
+    assert not app.info
+    assert not app.get("progress")
+    assert any("今日の学習予定はありません" in caption.value for caption in app.caption)

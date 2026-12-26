@@ -33,21 +33,22 @@ if is_authenticated():
         db_path=get_db_path(),
         current_page=HOME_PAGE,
     )
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="small"):
+        st.title(HOME_PAGE, width="content")
+        signing_out = st.button("ログアウト", key="home-logout", type="tertiary", icon=":material/logout:")
+    if signing_out:
+        try:
+            logout()
+        except sqlite3.Error:
+            logging.getLogger(__name__).exception("Account logout failed")
+            st.error("ログアウトに失敗しました。時間をおいて再度お試しください。")
+        else:
+            st.rerun()
     render_dashboard(
         participant_id=participant_id,
         db_path=get_db_path(),
         now=now_jst(),
     )
-    with st.expander("アカウント"):
-        st.caption("アカウントの管理")
-        if st.button("ログアウト"):
-            try:
-                logout()
-            except sqlite3.Error:
-                logging.getLogger(__name__).exception("Account logout failed")
-                st.error("ログアウトに失敗しました。時間をおいて再度お試しください。")
-            else:
-                st.rerun()
 
 else:
     st.title("Manasuke")

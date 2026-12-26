@@ -56,6 +56,7 @@ from ui.plan_coverage import (
 from ui.readiness import has_available_time, missing_plan_setup, visible_attempt
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
+from ui.study_status import render_study_statuses
 
 logger = logging.getLogger(
     __name__
@@ -740,6 +741,10 @@ for day_offset in range((end_date - start_date).days + 1):
         if target is None:
             continue
 
+        statuses = [
+            result.status if plan_results is not None and (result := plan_results.get(entry.id)) is not None else None
+            for entry in group
+        ]
         selectable = can_select_chat_task and not item.is_cancelled
         with st.container(border=True, gap="xsmall"):
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
@@ -756,16 +761,14 @@ for day_offset in range((end_date - start_date).days + 1):
                         work = st.container(gap="xxsmall")
 
                     with work:
-                        st.write(format_plan_items_work(items=group, target=target))
+                        with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                            st.markdown(format_plan_items_work(items=group, target=target), width="content")
+                            render_study_statuses(statuses)
                         details = [f"{len(group)}件"] if len(group) > 1 else []
                         if plan.time_mode == PlanningTimeMode.DETAILED:
                             details.append(f"{sum(entry.planned_minutes for entry in group)}分")
                         if details:
                             st.caption("・".join(details))
-                        recorded = sum(entry.id in plan_results for entry in group) if plan_results is not None else 0
-                        if recorded:
-                            st.caption("この予定は記録済み" if len(group) == 1 else f"記録済み {recorded}/{len(group)}件")
-
                         if target.archived_at is not None:
                             st.caption("アーカイブ済み")
                         if item.is_cancelled:
@@ -796,14 +799,16 @@ for day_offset in range((end_date - start_date).days + 1):
                     "個別の予定を選ぶ", key=f"plan-group-select-{item.id}",
                     on_change="rerun",
                 ):
-                    for entry in group:
+                    for entry, result_status in zip(group, statuses, strict=True):
                         prefix = (
                             f"{format_time(entry.start_at)}〜{format_time(entry.end_at)}｜"
                             if entry.start_at is not None
                             else f"{entry.sequence_in_day + 1}番目｜"
                         )
                         with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="xsmall"):
-                            st.caption(prefix + format_plan_item_work(item=entry, target=target))
+                            with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+                                st.caption(prefix + format_plan_item_work(item=entry, target=target), width="content")
+                                render_study_statuses((result_status,))
                             st.button(
                                 SELECT_TASK_LABEL, key=f"plan-item-chat-{entry.id}",
                                 on_click=select_chat_task, args=(participant_id, entry.id),

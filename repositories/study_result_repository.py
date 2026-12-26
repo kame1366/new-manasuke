@@ -26,6 +26,7 @@ from domain.models import (
     PlanItem,
     StudyResult,
 )
+from domain.plan_item_grouping import plan_item_study_date
 from domain.time_rules import (
     JST,
     from_db_utc,
@@ -41,6 +42,7 @@ from planning.study_result_errors import (
     StudyResultCorrectionLockedError,
     StudyResultNotFoundError,
 )
+from repositories.mana_motivation_repository import study_result_transaction
 from repositories.plan_generation_snapshot import assert_plan_snapshot
 
 ADJUSTMENT_PROGRESS_SYNC = (
@@ -652,11 +654,13 @@ class StudyResultRepository:
         expected_snapshot: str,
         expected_planning_data_version: int,
         now: datetime,
+        record_day: date,
         new_next_position: int | None = None,
         sync_decisions: tuple[ProgressSyncDecision, ...] = (),
     ) -> tuple[StudyResult, ...]:
         """Save every individual outcome and material progress in one transaction."""
-        with transaction(self._db_path, immediate=True) as connection:
+        with study_result_transaction(self._db_path, participant_id, now, record_day=record_day) as connection:
+            self._assert_unrecorded(connection, participant_id, tuple(result.plan_item_id for result in results))
             assert_plan_snapshot(connection, participant_id, expected_snapshot)
             participant = connection.execute(
                 "SELECT planning_data_version FROM participants WHERE id = ?",
@@ -712,7 +716,10 @@ class StudyResultRepository:
         expected_snapshot: str | None = None,
         expected_planning_data_version: int | None = None,
     ) -> StudyResult:
-        with transaction(self._db_path, immediate=True) as connection:
+        with study_result_transaction(
+            self._db_path, participant_id, now, record_day=plan_item_study_date(plan_item),
+        ) as connection:
+            self._assert_unrecorded(connection, participant_id, (plan_item.id,))
             assert_plan_snapshot(connection, participant_id, expected_snapshot)
             if expected_planning_data_version is not None:
                 participant = connection.execute(
@@ -729,26 +736,6 @@ class StudyResultRepository:
                     plan_item.id
                 ),
             )
-
-            existing = connection.execute(
-                """
-                SELECT id
-                FROM study_results
-                WHERE participant_id = ?
-                  AND plan_item_id = ?
-                """,
-                (
-                    participant_id,
-                    plan_item.id,
-                ),
-            ).fetchone()
-
-            if existing is not None:
-                raise (
-                    StudyResultAlreadyExistsError(
-                        "StudyResult already exists"
-                    )
-                )
 
             cursor = connection.execute(
                 """
@@ -841,9 +828,10 @@ class StudyResultRepository:
         now: datetime,
         expected_snapshot: str | None = None,
     ) -> StudyResult:
-        with transaction(
-            self._db_path
+        with study_result_transaction(
+            self._db_path, participant_id, now, record_day=plan_item_study_date(plan_item),
         ) as connection:
+            self._assert_unrecorded(connection, participant_id, (plan_item.id,))
             assert_plan_snapshot(connection, participant_id, expected_snapshot)
             self._assert_material_write_state(
                 connection,
@@ -858,26 +846,6 @@ class StudyResultRepository:
                     expected_planning_data_version
                 ),
             )
-
-            existing = connection.execute(
-                """
-                SELECT id
-                FROM study_results
-                WHERE participant_id = ?
-                  AND plan_item_id = ?
-                """,
-                (
-                    participant_id,
-                    plan_item.id,
-                ),
-            ).fetchone()
-
-            if existing is not None:
-                raise (
-                    StudyResultAlreadyExistsError(
-                        "StudyResult already exists"
-                    )
-                )
 
             cursor = connection.execute(
                 """
@@ -1025,7 +993,7 @@ class StudyResultRepository:
             memo=memo,
         )
 
-        with transaction(self._db_path, immediate=True) as connection:
+        with study_result_transaction(self._db_path, participant_id, now) as connection:
             assert_plan_snapshot(connection, participant_id, expected_snapshot)
             if expected_planning_data_version is not None:
                 participant = connection.execute(
@@ -1111,9 +1079,7 @@ class StudyResultRepository:
             memo=None,
         )
 
-        with transaction(
-            self._db_path
-        ) as connection:
+        with study_result_transaction(self._db_path, participant_id, now) as connection:
             self._assert_material_write_state(
                 connection,
                 participant_id=(
@@ -1214,6 +1180,19 @@ class StudyResultRepository:
     # =====================================================
     # Transaction helpers
     # =====================================================
+
+    @staticmethod
+    def _assert_unrecorded(
+        connection: sqlite3.Connection, participant_id: str, item_ids: tuple[int, ...],
+    ) -> None:
+        placeholders = ", ".join("?" for _ in item_ids)
+        existing = connection.execute(
+            f"""SELECT 1 FROM study_results
+                WHERE participant_id = ? AND plan_item_id IN ({placeholders}) LIMIT 1""",
+            (participant_id, *item_ids),
+        ).fetchone()
+        if existing is not None:
+            raise StudyResultAlreadyExistsError("StudyResult already exists")
 
     @staticmethod
     def _cancel_remaining_after_correction(

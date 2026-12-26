@@ -6,7 +6,7 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from random import choice
 from urllib.parse import quote
@@ -16,8 +16,15 @@ import streamlit as st
 
 from ai.chat_advice import UNAVAILABLE, request_advice
 from config import ChatLimits, ConfigurationError, get_chat_limits
-from domain.enums import StudyResultStatus, StudyTargetKind
+from domain.enums import PlanningTimeMode, StudyResultStatus, StudyTargetKind
 from domain.errors import DomainValidationError
+from domain.mana_motivation import (
+    Reaction,
+    advice_tone,
+    has_study,
+    last_finished_week,
+    partial_encouragement,
+)
 from domain.models import PlanItem, StudyResult, StudyTarget
 from domain.time_rules import now_jst, to_jst
 from planning.study_result_errors import (
@@ -25,6 +32,7 @@ from planning.study_result_errors import (
     StudyResultCorrectionLockedError,
     StudyResultCorrectionOrderError,
 )
+from repositories.mana_motivation_repository import ManaMotivationRepository
 from repositories.plan_repository import PlanRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
@@ -54,6 +62,20 @@ from ui.chat_guide import (
     guide_topic,
     help_command_topic,
     is_onboarding_request,
+)
+from ui.chat_motivation import (
+    ADJUST_START,
+    OTHER_TASK,
+    START,
+    START_TOPIC,
+    needs_adjustment,
+    render_reaction,
+    render_weekly_report,
+    small_step,
+    today_plan_items,
+    today_work,
+    wants_start_support,
+    wants_weekly_report,
 )
 from ui.chat_schedule import (
     _CLOCK_RANGE,
@@ -100,13 +122,20 @@ from ui.formatters import (
     group_adjacent_plan_items,
     scheduled_remainder_sources,
 )
-from ui.navigation import PAGE_TARGETS, SETTINGS_PAGE, SETTINGS_TABS, open_settings
+from ui.navigation import (
+    PAGE_TARGETS,
+    PLAN_PAGE,
+    SETTINGS_PAGE,
+    SETTINGS_TABS,
+    open_settings,
+)
 from ui.notifications import show_toast
 from ui.session import current_participant_id, is_authenticated
 
 logger = logging.getLogger(__name__)
 
 CHAT_STATE_PREFIX = "manasuke_chat_"
+_WELCOME = "こんにちは！マナだよ。"
 
 _COMPLETION_STAMPS = (
     "mana-complete.png",
@@ -177,17 +206,37 @@ class GuideDraft:
     command: str
 
 
+@dataclass(frozen=True)
+class StartSupport:
+    item_id: int | None = None
+    skipped: frozenset[int] = frozenset()
+    adjust: bool = False
+
+
 def _key(participant_id: str, suffix: str) -> str:
     return f"{CHAT_STATE_PREFIX}{participant_id}_{suffix}"
 
 
-def select_chat_task(participant_id: str, item_id: int) -> None:
+def open_chat_support(participant_id: str) -> None:
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+    st.session_state[_key(participant_id, "start_from_home")] = True
+
+
+def open_chat_report(participant_id: str, week: date) -> None:
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+    st.session_state[_key(participant_id, "report_from_home")] = week
+
+
+def _set_chat_task(participant_id: str, item_id: int) -> None:
     st.session_state.pop(_key(participant_id, "selected_group"), None)
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
+    for suffix in ("advice_context", "guide_choices", "guide_topic"):
+        st.session_state.pop(_key(participant_id, suffix), None)
+
+
+def select_chat_task(participant_id: str, item_id: int) -> None:
+    _set_chat_task(participant_id, item_id)
     st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
-    st.session_state.pop(_key(participant_id, "advice_context"), None)
-    st.session_state.pop(_key(participant_id, "guide_choices"), None)
-    st.session_state.pop(_key(participant_id, "guide_topic"), None)
     show_toast(
         "**この予定を選びました。** "
         "マナに「/完了」で記録、「この予定を別の日に移して」で変更。",
@@ -217,6 +266,9 @@ def _append_message(
     *,
     completion_stamp: bool = False,
     guide_choices: GuideChoices | None = None,
+    reactions: tuple[Reaction, ...] = (),
+    report_week: date | None = None,
+    plan_link: bool = False,
 ) -> None:
     if role == "assistant" and guide_choices is None:
         st.session_state.pop(_key(participant_id, "guide_choices"), None)
@@ -228,6 +280,9 @@ def _append_message(
             "choices": choices,
             "guide_choices": guide_choices,
             "completion_stamp": choice(_COMPLETION_STAMPS) if completion_stamp else None,
+            "reactions": reactions,
+            "report_week": report_week,
+            "plan_link": plan_link,
         }
     )
     # Keep a pending proposal and its buttons available through longer conversations.
@@ -475,6 +530,117 @@ def _list_correction_options(
     }
 
 
+def _growth_feedback(
+    db_path: Path, participant_id: str, day: date, now: datetime,
+) -> tuple[str, tuple[Reaction, ...]]:
+    repository = ManaMotivationRepository(db_path)
+    today = to_jst(now).date()
+    unlocked: tuple[Reaction, ...] = ()
+    celebrated: tuple[Reaction, ...] = ()
+    try:
+        unlocked = repository.reactions(participant_id, today)
+        if day == today:
+            celebrated = repository.claim_reactions(participant_id, today)
+    except Exception:
+        logger.exception("The study result was saved but Mana feedback could not be shown")
+    return partial_encouragement(unlocked), celebrated
+
+
+def _show_weekly_report(
+    db_path: Path, participant_id: str, week: date, today: date,
+) -> None:
+    if week == last_finished_week(today):
+        try:
+            ManaMotivationRepository(db_path).acknowledge_week(participant_id, week)
+        except sqlite3.Error:
+            logger.exception("Could not acknowledge the weekly report")
+    history = st.session_state.setdefault(
+        _key(participant_id, "history"),
+        [{"role": "assistant", "content": _WELCOME}],
+    )
+    history[:] = [entry for entry in history if entry.get("report_week") != week]
+    _append_message(participant_id, "assistant", "", report_week=week)
+
+
+def _handle_start_support(
+    db_path: Path, participant_id: str, status: PlanVersionStatus | None,
+    items: list[PlanItem], targets: dict[int, StudyTarget], *,
+    now: datetime, action: str | None = None, adjust: bool = False,
+) -> None:
+    key = _key(participant_id, "start_support")
+    companion = _companion(db_path, participant_id)
+    previous: StartSupport = st.session_state.pop(key, StartSupport())
+    companion.clear_start()
+    if status is None:
+        _append_message(participant_id, "assistant", "予定を読み込めなかったよ。もう一度試してね。")
+        return
+    if status.active_plan is None:
+        _append_message(participant_id, "assistant", "有効な学習計画がないよ。", plan_link=True)
+        return
+    try:
+        results = StudyResultRepository(db_path).list_plan_results(
+            participant_id=participant_id, plan_id=status.active_plan.id,
+        )
+    except sqlite3.Error:
+        logger.exception("Could not look up remaining work for start support")
+        _append_message(participant_id, "assistant", "残りの予定を確認できなかったよ。時間をおいて試してね。")
+        return
+    today_items = today_plan_items(status, items, targets, now=now)
+    work = today_work(today_items, targets, results)
+    if action in {START, ADJUST_START}:
+        chosen = next((entry for entry in work if entry[0].id == previous.item_id), None)
+        if chosen is None:
+            _append_message(participant_id, "assistant", "予定が変わったよ。", plan_link=True)
+            return
+        item, _, target = chosen
+        result = results.get(item.id)
+        if action == START:
+            if result is None:
+                _set_chat_task(participant_id, item.id)
+                reply = "取り組んだら、ここで「/完了」か「/途中まで」と送ってね。"
+            else:
+                reply = "進んだ分は「/記録の訂正」で更新できるよ。"
+            st.session_state[_key(participant_id, "advice_context")] = AdviceContext(study_date(item), item.id)
+            _append_message(participant_id, "assistant", reply)
+        elif result is not None:
+            companion.after_record(item, target, result, now=now, text="", adjust=True)
+        elif item.start_at is not None and item.start_at <= now:
+            _append_message(participant_id, "assistant",
+                            "開始時刻を過ぎた予定だよ。実際の進み具合を記録すると、残りの分け方や日程を相談できるよ。",
+                            plan_link=True)
+        else:
+            companion.offer_move(
+                item, target, ScheduleRequest("", needs_date=True), now=now,
+                suggest_minutes=status.active_plan.time_mode != PlanningTimeMode.UNSPECIFIED,
+            )
+        return
+
+    skipped = previous.skipped
+    if action == OTHER_TASK and previous.item_id is not None:
+        skipped = skipped | {previous.item_id}
+    if not action:
+        skipped = frozenset()
+    adjust = adjust or (action is not None and previous.adjust)
+    choices = [entry for entry in work if entry[0].id not in skipped]
+    if not choices:
+        if not today_items:
+            _append_message(participant_id, "assistant", "今日は学習予定がないよ。", plan_link=True)
+        elif all(item.id in results and results[item.id].status == StudyResultStatus.COMPLETED for item in today_items):
+            _append_message(participant_id, "assistant", "今日の予定はすべて完了しているよ。")
+        else:
+            _append_message(participant_id, "assistant", "今から取りかかれる予定が見つからなかったよ。", plan_link=True)
+        return
+
+    item, remaining, target = choices[0]
+    st.session_state[key] = StartSupport(item.id, skipped, adjust)
+    labels = [START]
+    if len(choices) > 1:
+        labels.append(OTHER_TASK)
+    if adjust:
+        labels.append(ADJUST_START)
+    companion.offer_start(small_step(remaining, target), *labels)
+
+
 def _record_and_reply(
     *,
     db_path: Path,
@@ -509,11 +675,15 @@ def _record_and_reply(
         )
         return False
 
+    encouragement, reactions = ("", ())
+    if has_study(result.status, result.actual_minutes):
+        encouragement, reactions = _growth_feedback(db_path, participant_id, study_date(item), now)
     _append_message(
         participant_id,
         "assistant",
-        _recorded_text(item, target, result),
+        _recorded_text(item, target, result, encouragement=encouragement),
         completion_stamp=result.status == StudyResultStatus.COMPLETED,
+        reactions=reactions,
     )
     st.session_state[_key(participant_id, "advice_context")] = AdviceContext(
         study_date(item), item.id
@@ -537,8 +707,12 @@ def _reply_already_recorded(participant_id: str) -> None:
     )
 
 
-def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> str:
+def _recorded_text(
+    item: PlanItem, target: StudyTarget, result: StudyResult, *, encouragement: str,
+) -> str:
     work = format_plan_item_work(item=item, target=target)
+    if result.status != StudyResultStatus.NOT_DONE and not has_study(result.status, result.actual_minutes):
+        return f"{work}を{_STATUS_LABELS[result.status]}（実績0分）で保存したよ。教えてくれてありがとう。"
     if result.status == StudyResultStatus.COMPLETED:
         if target.kind == StudyTargetKind.THEME:
             return f"{work}の予定を完了として記録したよ。おつかれさま！"
@@ -560,13 +734,13 @@ def _recorded_text(item: PlanItem, target: StudyTarget, result: StudyResult) -> 
             return (
                 f"{target.title}{unit}{item.range_start}〜"
                 f"{actual_end_position}を記録したよ。残りは"
-                f"{unit}{actual_end_position + 1}〜{item.range_end}だね。"
+                f"{unit}{actual_end_position + 1}〜{item.range_end}だね。{encouragement}"
             )
         remainder = remaining_work(item, target, result)
         if remainder is not None:
-            return f"{work}を途中までとして記録したよ。残りは{format_plan_item_work(item=remainder, target=target)}だね。"
-        return f"{work}を途中までとして記録したよ。"
-    return f"{work}を未着手として記録したよ。残りは{work}だね。"
+            return f"{work}を途中までとして記録したよ。残りは{format_plan_item_work(item=remainder, target=target)}だね。{encouragement}"
+        return f"{work}を途中までとして記録したよ。{encouragement}"
+    return f"{work}を未着手として記録したよ。教えてくれてありがとう。"
 
 
 def _reply_to_advice(
@@ -603,6 +777,11 @@ def _reply_to_advice(
         return decision
     context, facts = decision
     st.session_state[_key(participant_id, "advice_context")] = context
+    try:
+        tone = advice_tone(ManaMotivationRepository(db_path).reactions(participant_id, to_jst(now).date()))
+    except (sqlite3.Error, ValueError):
+        logger.exception("Could not verify Mana's conversation tone")
+        tone = advice_tone(())
     return request_advice(
         db_path=db_path,
         participant_id=participant_id,
@@ -610,6 +789,7 @@ def _reply_to_advice(
         question=question,
         facts=facts,
         limits=limits,
+        tone=tone,
     )
 
 
@@ -733,6 +913,27 @@ def _handle_text(
             outside=is_outside(normalize(message)),
         )
         return
+    motivation_text = normalize(message)
+    if not is_outside(motivation_text):
+        now = now_jst()
+        today = to_jst(now).date()
+        if wants_weekly_report(motivation_text):
+            week = last_finished_week(today)
+            if motivation_text.removeprefix("/").startswith("先々週"):
+                week -= timedelta(days=7)
+            _show_weekly_report(db_path, participant_id, week, today)
+            return
+        companion = _companion(db_path, participant_id)
+        label = motivation_text.rstrip("。!? ")
+        if choice_topic == START_TOPIC or (choice_topic is None and companion.is_start_action(label)):
+            if companion.is_start_action(label):
+                _handle_start_support(db_path, participant_id, plan_status, items, targets, now=now, action=label)
+            return
+        if (choice_topic is None and wants_start_support(motivation_text)
+                and not wants_schedule_change(motivation_text) and not has_separate_request(motivation_text)):
+            _handle_start_support(db_path, participant_id, plan_status, items, targets, now=now,
+                                  adjust=needs_adjustment(motivation_text))
+            return
     if plan_status is None:
         if is_outside(normalize(message)):
             _append_message(participant_id, "assistant", OUTSIDE)
@@ -1312,12 +1513,13 @@ def _render_group_record(
 
     if not st.button("まとめて記録を保存", type="primary", disabled=not valid, key=f"{key}_save"):
         return
+    now = now_jst()
     try:
         results = StudyResultService(db_path=db_path).record_group(
             participant_id=participant_id, group=group,
             unrecorded_ids=tuple(item.id for item in unrecorded), status=status,
             last_item_id=last_item_id, actual_end_position=position,
-            last_item_completed=last_completed, actual_minutes=minutes, now=now_jst(),
+            last_item_completed=last_completed, actual_minutes=minutes, now=now,
         )
     except StudyResultAlreadyExistsError:
         _reply_already_recorded(participant_id)
@@ -1329,9 +1531,17 @@ def _render_group_record(
 
     counts = Counter(result.status for result in results)
     summary = "、".join(f"{_STATUS_LABELS[status]} {count}件" for status, count in counts.items())
+    encouragement, reactions = ("", ())
+    if any(has_study(result.status, result.actual_minutes) for result in results):
+        encouragement, reactions = _growth_feedback(db_path, participant_id, study_date(group[0]), now)
+    if status == StudyResultStatus.NOT_DONE:
+        encouragement = "教えてくれてありがとう。"
+    elif status == StudyResultStatus.COMPLETED:
+        encouragement = "おつかれさま！"
     _append_message(
-        participant_id, "assistant", f"{target.title}の{len(results)}件をまとめて記録したよ。{summary}。",
+        participant_id, "assistant", f"{target.title}の{len(results)}件をまとめて記録したよ。{summary}。{encouragement}",
         completion_stamp=all(result.status == StudyResultStatus.COMPLETED for result in results),
+        reactions=reactions,
     )
     st.session_state.pop(_key(participant_id, "pending_report"), None)
     # Keep the ordinary reflection/remaining-work flow. For unfinished batches
@@ -1392,7 +1602,7 @@ def _render_pending_form(
         )
         return
     if not candidates:
-        st.info("記録できる学習タスクがありません。")
+        st.caption("記録できる予定がありません。")
         return
 
     if pending.status is None:
@@ -1468,7 +1678,7 @@ def _render_correction(
     key = _key(participant_id, "correction")
     options = _list_correction_options(db_path, participant_id, targets)
     if not options:
-        st.info("訂正できる保存済みの記録がありません。")
+        st.caption("訂正できる記録がありません。")
         return
     item_id = _select_task("訂正する記録", options, key=f"{key}_task")
     if item_id is None:
@@ -2040,15 +2250,27 @@ def render_chat(
                 "使い方を見る", key=_key(participant_id, "open_help"),
                 icon=":material/help_outline:",
             )
-        with st.container(key="manasuke-chat-example", gap="xxsmall"):
-            st.caption(f"質問例「{QUESTION_EXAMPLE}」")
         chosen_action = None
         chosen_guide = None
         input_chars = (limits or ChatLimits()).input_chars
         history = st.session_state.setdefault(
             _key(participant_id, "history"),
-            [{"role": "assistant", "content": "こんにちは！マナだよ。勉強を記録したり、予定を変更したり、Manasukeの使い方を案内したりできるよ。"}],
+            [{"role": "assistant", "content": _WELCOME}],
         )
+        now = now_jst()
+        today = to_jst(now).date()
+        initialized_key = _key(participant_id, "motivation_initialized")
+        if not st.session_state.get(initialized_key):
+            try:
+                ManaMotivationRepository(database_path).reactions(participant_id, today)
+            except (sqlite3.Error, ValueError):
+                logger.exception("Could not initialize Mana reactions")
+            else:
+                st.session_state[initialized_key] = True
+        if week := st.session_state.pop(_key(participant_id, "report_from_home"), None):
+            _show_weekly_report(database_path, participant_id, week, today)
+        if st.session_state.pop(_key(participant_id, "start_from_home"), False):
+            _handle_start_support(database_path, participant_id, plan_status, items, targets, now=now)
         if open_help:
             _append_message(participant_id, "user", TOPIC_LABELS[GuideTopic.INDEX])
             _show_guide(
@@ -2058,11 +2280,16 @@ def render_chat(
             )
             _keep_form_widgets(participant_id)
             st.rerun()
+        if len(history) == 1 and history[0]["content"] == _WELCOME:
+            with st.container(key="manasuke-chat-example", gap="xxsmall"):
+                st.caption(f"質問例「{QUESTION_EXAMPLE}」")
         # Native autoscroll is useful for chat, but a tall help menu must
         # open at its first choice on a short viewport.
         guide_open = st.session_state.get(_key(participant_id, "guide_choices")) is not None
+        report_open = bool(history and history[-1].get("report_week"))
         with st.container(
-            key="manasuke-chat-history", height=240, autoscroll=not guide_open, border=False
+            key="manasuke-chat-history", height=320 if report_open else 240,
+            autoscroll=not guide_open, border=False,
         ):
             for message in history:
                 is_mana = message["role"] == "assistant"
@@ -2070,7 +2297,18 @@ def render_chat(
                     "マナ" if is_mana else message["role"],
                     avatar="/app/static/mana-avatar.png" if is_mana else None,
                 ):
-                    st.write(message["content"])
+                    if week := message.get("report_week"):
+                        try:
+                            report = ManaMotivationRepository(database_path).report(participant_id, week)
+                        except (sqlite3.Error, ValueError):
+                            logger.exception("Could not load the weekly report")
+                            st.write("週間レポートを読み込めなかったよ。")
+                        else:
+                            render_weekly_report(report)
+                    else:
+                        st.write(message["content"])
+                    if message.get("plan_link") and current_page != PLAN_PAGE:
+                        st.page_link(PAGE_TARGETS[PLAN_PAGE], label="学習計画を開く", icon=":material/event_note:")
                     stamp = message.get("completion_stamp")
                     if stamp is True:
                         # Older chat histories stored a flag for the original stamp.
@@ -2081,14 +2319,17 @@ def render_chat(
                             'alt="マナの完了スタンプ" width="144" '
                             'style="max-width: 100%; height: auto;">'
                         )
+                    for reaction in message.get("reactions", ()):
+                        render_reaction(reaction, celebrate=True)
                     choices = message.get("choices")
                     if choices is not None and is_current_choice(participant_id, choices):
-                        with st.container(horizontal=True, gap="xxsmall"):
+                        starting = choices.topic == START_TOPIC
+                        with st.container(horizontal=True, gap="small" if starting else "xxsmall"):
                             for label in choices.labels:
                                 if st.button(
                                     label,
                                     key=f"chat-choice-{choices.token}-{label}",
-                                    type="tertiary",
+                                    type=("primary" if label == START else "secondary") if starting else "tertiary",
                                 ):
                                     chosen_action = (choices.topic, label)
 
