@@ -14,7 +14,8 @@ from uuid import uuid4
 
 import streamlit as st
 
-from ai.chat_advice import UNAVAILABLE, request_advice
+from ai.chat_advice import UNAVAILABLE, ContentChoices, request_advice
+from ai.errors import PlanningDataChangedError
 from config import ChatLimits, ConfigurationError, get_chat_limits
 from domain.enums import PlanningTimeMode, StudyResultStatus, StudyTargetKind
 from domain.errors import DomainValidationError
@@ -26,6 +27,7 @@ from domain.mana_motivation import (
     partial_encouragement,
 )
 from domain.models import PlanItem, StudyResult, StudyTarget
+from domain.study_cadence import StudyPattern
 from domain.time_rules import now_jst, to_jst
 from planning.study_result_errors import (
     StudyResultAlreadyExistsError,
@@ -34,17 +36,31 @@ from planning.study_result_errors import (
 )
 from repositories.mana_motivation_repository import ManaMotivationRepository
 from repositories.plan_repository import PlanRepository
+from repositories.reflection_repository import ReflectionRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
 from services.plan_version_status_service import (
     PlanVersionStatus,
     PlanVersionStatusService,
 )
-from services.remaining_study_service import remaining_work, study_date
+from services.reflection_facts import Fact, collect_facts
+from services.reflection_memory import ReflectionMemory, confirm_proposal
+from services.remaining_study_service import (
+    RemainingStudyError,
+    RemainingStudyService,
+    remaining_work,
+    study_date,
+)
 from services.study_result_service import StudyResultService
+from services.study_target_settings_service import (
+    StudyTargetSettingsConflictError,
+    StudyTargetSettingsService,
+)
+from ui import chat_reflection
 from ui.chat_companion import (
     ChatChoices,
     ChatCompanion,
+    _state_prefix,
     is_current_choice,
     is_current_confirmation,
 )
@@ -61,6 +77,7 @@ from ui.chat_guide import (
     guide_reply,
     guide_topic,
     help_command_topic,
+    is_guide_reference,
     is_onboarding_request,
 )
 from ui.chat_motivation import (
@@ -114,7 +131,14 @@ from ui.chat_scope import (
     unscheduled_study_method,
     wants_operation,
 )
+from ui.content_drafts import (
+    OPEN_ADD_CONTENT,
+    ContentDraft,
+    addition_instructions,
+    addition_request,
+)
 from ui.formatters import (
+    format_plan_item_label,
     format_plan_item_work,
     format_plan_items_work,
     format_time,
@@ -123,13 +147,16 @@ from ui.formatters import (
     scheduled_remainder_sources,
 )
 from ui.navigation import (
+    CONTENTS_PAGE,
+    LEGACY_SETTINGS_PAGE,
     PAGE_TARGETS,
     PLAN_PAGE,
-    SETTINGS_PAGE,
-    SETTINGS_TABS,
+    SECTION_PAGES,
+    open_plan,
     open_settings,
 )
 from ui.notifications import show_toast
+from ui.reflection_memory import offer_consent, render_management, requested_management
 from ui.session import current_participant_id, is_authenticated
 
 logger = logging.getLogger(__name__)
@@ -151,13 +178,11 @@ _STATUS_LABELS = {
     StudyResultStatus.NOT_DONE: "未着手",
 }
 _REPORT_COMMANDS = {f"/{label}": status for status, label in _STATUS_LABELS.items()}
-_CORRECTION_COMMAND = "/記録の訂正"
+_CORRECTION_COMMAND = "/記録の修正"
 _COMMAND_DETAILS = {
-    HELP_COMMAND: "使い方・学習の始め方を案内",
-    "/完了": "予定を完了として記録",
-    "/途中まで": "途中までの進捗を記録",
-    "/未着手": "取り組めなかった予定を記録",
-    _CORRECTION_COMMAND: "過去の勉強記録を訂正",
+    HELP_COMMAND: "使い方を見る",
+    "/完了": "どこまで勉強したかを記録する",
+    _CORRECTION_COMMAND: "前の記録を直す",
 }
 _AUTOCOMPLETE_SCRIPT = Path(__file__).with_name("chat_autocomplete.js")
 _REPORT_PATTERNS = {
@@ -222,12 +247,22 @@ def open_chat_support(participant_id: str) -> None:
     st.session_state[_key(participant_id, "start_from_home")] = True
 
 
+def open_chat_reflection(participant_id: str) -> None:
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+    st.session_state[_key(participant_id, "reflection_entry")] = "home"
+
+
+def open_contents_consultation(participant_id: str) -> None:
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+    st.session_state[_key(participant_id, "consult_contents_start")] = True
+
+
 def open_chat_report(participant_id: str, week: date) -> None:
     st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
     st.session_state[_key(participant_id, "report_from_home")] = week
 
 
-def _set_chat_task(participant_id: str, item_id: int) -> None:
+def _set_chat_task(participant_id: str, item_id: int | None) -> None:
     st.session_state.pop(_key(participant_id, "selected_group"), None)
     st.session_state[_key(participant_id, "selected_item_id")] = item_id
     for suffix in ("advice_context", "guide_choices", "guide_topic"):
@@ -245,6 +280,15 @@ def select_chat_task(participant_id: str, item_id: int) -> None:
     )
 
 
+def open_chat_result(participant_id: str, item: PlanItem) -> None:
+    _set_chat_task(participant_id, None)
+    st.session_state.pop(_key(participant_id, "correcting"), None)
+    st.session_state[_key(participant_id, "pending_report")] = PendingReport(
+        status=None, candidate_ids=(item.id,), preferred_id=item.id, candidate_items=(item,),
+    )
+    st.session_state[_key(participant_id, "open_sidebar")] = uuid4().hex
+
+
 def select_chat_group(participant_id: str, group: tuple[PlanItem, ...]) -> None:
     st.session_state.pop(_key(participant_id, "selected_item_id"), None)
     st.session_state[_key(participant_id, "selected_group")] = group
@@ -253,7 +297,7 @@ def select_chat_group(participant_id: str, group: tuple[PlanItem, ...]) -> None:
         st.session_state.pop(_key(participant_id, suffix), None)
     show_toast(
         f"**{len(group)}件の予定を選びました。** "
-        "マナに「/完了」「/途中まで」「/未着手」を送り、まとめて記録できます。",
+        "マナに「/完了」を送ると、まとめて記録できます。",
         kind="info", long=True,
     )
 
@@ -269,6 +313,8 @@ def _append_message(
     reactions: tuple[Reaction, ...] = (),
     report_week: date | None = None,
     plan_link: bool = False,
+    reflection: chat_reflection.ReflectionVisual | None = None,
+    memory_followup: tuple[int, int, int, date] | None = None,
 ) -> None:
     if role == "assistant" and guide_choices is None:
         st.session_state.pop(_key(participant_id, "guide_choices"), None)
@@ -283,6 +329,8 @@ def _append_message(
             "reactions": reactions,
             "report_week": report_week,
             "plan_link": plan_link,
+            "reflection": reflection,
+            "memory_followup": memory_followup,
         }
     )
     # Keep a pending proposal and its buttons available through longer conversations.
@@ -301,6 +349,22 @@ def _companion(db_path: Path, participant_id: str) -> ChatCompanion:
         reply=lambda content, choices: _append_message(
             participant_id, "assistant", content, choices
         ),
+        reflection_blocked=lambda: _reflection_blocked(participant_id),
+    )
+
+
+def _reflection_blocked(owner: str) -> bool:
+    adjustment = st.session_state.get(_state_prefix(owner) + "adjustment")
+    return bool(adjustment and adjustment.proposal is not None) or any(
+        st.session_state.get(_key(owner, key))
+        for key in ("pending_report", "correcting", "finish_target", "consult_contents")
+    )
+
+
+def _reflection(path: Path, owner: str, now: datetime, limits: ChatLimits | None):
+    return chat_reflection.ReflectionConversation(
+        path, owner, now, limits,
+        lambda content, choices, **kwargs: _append_message(owner, "assistant", content, choices, **kwargs),
     )
 
 
@@ -324,15 +388,7 @@ def _plan_data(
 
 
 def _task_label(item: PlanItem, targets: dict[int, StudyTarget]) -> str:
-    target = targets.get(item.study_target_id)
-    if target is None:
-        return f"予定 {item.id}"
-    if item.study_date is not None:
-        date_label = f"{item.study_date:%m/%d}（{item.sequence_in_day + 1}番目）"
-    else:
-        assert item.start_at is not None
-        date_label = f"{to_jst(item.start_at):%m/%d} {format_time(item.start_at)}〜{format_time(item.end_at)}"
-    return f"{date_label}｜{format_plan_item_work(item=item, target=target)}"
+    return format_plan_item_label(item, targets.get(item.study_target_id))
 
 
 def _group_label(group: tuple[PlanItem, ...], target: StudyTarget) -> str:
@@ -423,7 +479,7 @@ def _handle_schedule(
                 if bare_reference or re.search(r"にやる|のタスク|^[「『]", normalized):
                     _append_message(
                         participant_id, "assistant",
-                        "その日時や名前の予定を見つけられなかったよ。日付とタスク名をもう一度教えてね。",
+                        "その日時や名前の予定を見つけられなかったよ。日付と学習内容の名前をもう一度教えてね。",
                     )
                     return True
                 return False
@@ -461,7 +517,7 @@ def _handle_schedule(
     elif choices:
         prompt = "どの予定を変更したい？ 日付と時刻でも指定できるよ。"
     else:
-        prompt = "どの予定を変更したい？ 日付とタスク名を教えてね。"
+        prompt = "どの予定を変更したい？ 日付と学習内容の名前を教えてね。"
     companion.ask_schedule_target(prompt, (*list(choices)[:6], "やめる"))
     return True
 
@@ -500,7 +556,7 @@ def _render_command_menu(participant_id: str, input_chars: int) -> None:
         "コマンド", type="tertiary", icon=":material/help_outline:",
         key=_key(participant_id, "command_menu"), on_change="rerun",
     ):
-        st.caption("クリックすると入力欄にコマンドが入ります。")
+        st.caption("選ぶと入力欄に入ります。内容を確認して送ってください。")
         for command in commands:
             st.button(
                 f"`{command['name']}`　{command['description']}",
@@ -508,9 +564,8 @@ def _render_command_menu(participant_id: str, input_chars: int) -> None:
                 type="tertiary", on_click=_fill_command,
                 args=(participant_id, command["value"]),
             )
-        st.caption("教材名と進捗も一緒に入力できます。例 /途中まで 数学問題集 15ページまで")
-        st.caption("「今日はここまで」「振り返る」も入力できます。")
-        st.caption("予定の変更例「明日の数学予習を明後日の18時に移して」")
+        st.caption("記録の例 `/完了 数学ワーク 15ページまで`")
+        st.caption("「今日はここまで」「振り返る」もそのまま送れます。")
     script = _AUTOCOMPLETE_SCRIPT.read_text(encoding="utf-8")
     # Only fixed application commands are embedded in this trusted local script.
     st.html(f"<script>({script})({json.dumps(commands, ensure_ascii=False)});</script>",
@@ -688,6 +743,15 @@ def _record_and_reply(
     st.session_state[_key(participant_id, "advice_context")] = AdviceContext(
         study_date(item), item.id
     )
+    if (result.status == StudyResultStatus.COMPLETED and target.kind == StudyTargetKind.THEME
+            and target.cadence and target.cadence.pattern == StudyPattern.FINISH and not target.completed_at):
+        try:
+            pending = StudyTargetSettingsService(db_path).pending_completion_items(participant_id, target.id, now)
+            if not pending:
+                st.session_state[_key(participant_id, "finish_target")] = (target.id, item.id, pending)
+        except sqlite3.Error:
+            logger.warning("Could not check remaining sessions")
+    st.session_state.pop(_key(participant_id, "pending_report"), None)
     try:
         _companion(db_path, participant_id).after_record(
             item, target, result, now=now_jst(), text=text
@@ -697,6 +761,66 @@ def _record_and_reply(
             "The study result was saved but chat follow-up could not be shown"
         )
     return True
+
+
+def _render_target_finish(db_path: Path, participant_id: str, targets: dict[int, StudyTarget],
+                          current_page: str | None) -> None:
+    finish_key = _key(participant_id, "finish_target")
+    request = st.session_state.get(finish_key)
+    if not request:
+        return
+    target_id, item_id, pending = request
+    target = targets.get(target_id)
+    if target is None or target.completed_at:
+        st.session_state.pop(finish_key, None)
+        return
+    now = now_jst()
+    service = StudyTargetSettingsService(db_path)
+    remaining = RemainingStudyService(db_path)
+    choice_key = f"{finish_key}_continuing_{item_id}"
+    with st.container(border=True):
+        if not st.session_state.get(choice_key):
+            st.write(f"「{target.title}」は今日で終わった？")
+            if pending:
+                st.caption(f"未記録の予定{len(pending)}件を取り消します。")
+            if st.button("終わった", key=f"{finish_key}_yes"):
+                try:
+                    service.set_finished(participant_id, target_id, now=now, expected_pending=pending,
+                                         finished=True, result_item_id=item_id)
+                except (ValueError, StudyTargetSettingsConflictError, sqlite3.Error):
+                    st.warning("予定や記録が変わりました。学習内容から確認してください。")
+                else:
+                    st.session_state.pop(finish_key, None)
+                    _append_message(participant_id, "assistant", "学習内容の完了を記録したよ。")
+                    st.rerun()
+            if item_id is not None and st.button("まだ続きがある", key=f"{finish_key}_more"):
+                st.session_state[choice_key] = True
+                st.rerun()
+        else:
+            destination = st.date_input("別の日にする", value=None, min_value=to_jst(now).date() + timedelta(days=1),
+                                        key=f"{choice_key}_day")
+            try:
+                change = remaining.propose(participant_id=participant_id, item_id=item_id, now=now,
+                                           destination=destination, continue_target=True)
+            except (RemainingStudyError, sqlite3.Error):
+                st.caption("条件に合う日が見つからないよ。学習計画を見直せるよ。")
+                if current_page is not None and st.button("学習計画を見直す", key=f"{choice_key}_replan"):
+                    st.session_state.pop(finish_key, None)
+                    open_plan(participant_id, current_page=current_page, review=True)
+            else:
+                st.write(_task_label(change.replacements[0], targets))
+                if st.button("予定に追加する", type="primary", key=f"{choice_key}_approve"):
+                    try:
+                        remaining.approve(participant_id=participant_id, change=change, now=now_jst())
+                    except (RemainingStudyError, sqlite3.Error):
+                        st.warning("予定を追加できませんでした。日付を確認してもう一度お試しください。")
+                    else:
+                        st.session_state.pop(finish_key, None)
+                        _append_message(participant_id, "assistant", "続きの予定を追加したよ。")
+                        st.rerun()
+        if st.button("今は追加しない" if st.session_state.get(choice_key) else "あとで", key=f"{finish_key}_dismiss"):
+            st.session_state.pop(finish_key, None)
+            st.rerun()
 
 
 def _reply_already_recorded(participant_id: str) -> None:
@@ -782,7 +906,19 @@ def _reply_to_advice(
     except (sqlite3.Error, ValueError):
         logger.exception("Could not verify Mana's conversation tone")
         tone = advice_tone(())
-    return request_advice(
+    relevant = {item.study_target_id for item in items if item.id == context.item_id}
+    relevant.update(target.id for target in targets.values() if target.archived_at is None and
+                    normalize(target.title) in normalized)
+    memory_repository = ReflectionMemory(db_path, participant_id)
+    memory_revision = None
+    try:
+        memory = memory_repository.related(context.day, relevant)
+        memory_payload = memory.payload() if memory.insights or memory.summaries else None
+        if memory_payload:
+            memory_revision = memory.revision
+    except sqlite3.Error:
+        memory_payload = None
+    reply = request_advice(
         db_path=db_path,
         participant_id=participant_id,
         submission_id=submission_id,
@@ -790,7 +926,15 @@ def _reply_to_advice(
         facts=facts,
         limits=limits,
         tone=tone,
+        learning_memory=memory_payload,
     )
+    if memory_revision is not None:
+        try:
+            if memory_repository.preference() != (True, memory_revision):
+                return "保存設定や気づきが更新されたよ。もう一度相談してね。"
+        except sqlite3.Error:
+            return UNAVAILABLE
+    return reply if isinstance(reply, str) else None
 
 
 def _show_guide(
@@ -848,7 +992,7 @@ def _keep_form_widgets(participant_id: str) -> None:
     else:
         return
     for key in list(st.session_state):
-        if key.startswith(prefix) and not key.endswith("_save"):
+        if key.startswith(prefix) and not key.endswith(("_save", "_position", "_include_minutes", "_minutes")):
             st.session_state[key] = st.session_state[key]
 
 
@@ -859,19 +1003,97 @@ def guide_is_active(participant_id: str) -> bool:
 def _open_guide_link(
     participant_id: str, link: GuideLink, current_page: str | None
 ) -> None:
-    if link.page not in PAGE_TARGETS:
-        return
-    if link.section is not None and (
-        link.page != SETTINGS_PAGE or link.section not in SETTINGS_TABS
-    ):
+    if link.section is not None:
+        if link.section not in SECTION_PAGES or link.page not in (SECTION_PAGES[link.section], LEGACY_SETTINGS_PAGE):
+            return
+    elif link.page not in PAGE_TARGETS:
         return
     _keep_form_widgets(participant_id)
+    if link.content_drafts:
+        if link.page != CONTENTS_PAGE or not is_authenticated() or current_participant_id() != participant_id:
+            return
+        st.session_state[f"manasuke-content-drafts-{participant_id}"] = link.content_drafts
+        st.session_state[_key(participant_id, "close_sidebar")] = uuid4().hex
+        st.session_state.pop(_key(participant_id, "guide_choices"), None)
     if link.section is not None:
         open_settings(participant_id, link.section, current_page=current_page)
+    elif link.page == PLAN_PAGE and current_page is not None:
+        open_plan(participant_id, current_page=current_page)
     elif link.page != current_page:
         st.switch_page(PAGE_TARGETS[link.page])
     else:
         st.rerun()
+
+
+def _content_request(*, db_path: Path, participant_id: str, message: str, targets: dict[int, StudyTarget],
+                     submission_id: str | None, limits: ChatLimits | None) -> bool:
+    if is_prompt_request(message) or is_outside(message):
+        return False
+    if draft := addition_request(message):
+        reply = GuideReply(addition_instructions(draft), GuideLink(CONTENTS_PAGE, OPEN_ADD_CONTENT, "targets", (draft,)), ())
+        choices = GuideChoices(uuid4().hex, GuideTopic.TARGET, message, reply, False)
+        st.session_state[_key(participant_id, "guide_choices")] = choices
+        _append_message(participant_id, "assistant", reply.text, guide_choices=choices)
+        return True
+    key = _key(participant_id, "consult_contents")
+    state = st.session_state.get(key)
+    if state is None:
+        if re.search(r"何を(?:勉強|学習)(?:する|すれ|したら)|勉強すべきか分から", message):
+            st.session_state[key] = message
+            _append_message(participant_id, "assistant", "使えそうな教材はある？ 例：学校の問題集、授業プリント")
+            return True
+        return False
+    if (wants_schedule_change(message) or message.startswith("/") or is_advice(message)
+            or re.search(r"記録の(?:修正|訂正)|計画を作り直", message)
+            or any(pattern.search(message.rstrip("。!? ")) for pattern in _REPORT_PATTERNS.values())):
+        return False
+    if not state:
+        st.session_state[key] = message
+        _append_message(participant_id, "assistant", "使えそうな教材はある？ 例：学校の問題集、授業プリント")
+        return True
+    materials = tuple(dict.fromkeys(
+        part.strip(" 、。・「」") for part in re.split(r"[、,、\n]|と(?=\S)",
+                                                    re.sub(r"が(?:あり(?:ます)?|ある|使えます)[。! ]*$", "", message))
+        if 0 < len(part.strip()) <= 100
+    ))[:6]
+    if not materials or message in {"なし", "ない", "わからない"}:
+        _append_message(participant_id, "assistant", "手元のノートなど、使うものが決まったら教えてね。")
+        return True
+    if not is_authenticated() or current_participant_id() != participant_id:
+        return False
+    retry_key = _key(participant_id, "consult_contents_retry")
+    st.session_state[retry_key] = message
+    known = {target.title for target in targets.values() if target.archived_at is None}
+    reply = request_advice(
+        db_path=db_path, participant_id=participant_id, submission_id=submission_id or uuid4().hex,
+        question=state, facts={"関連する登録済みの学習": " / ".join(sorted(
+            title for title in known if any(material in title for material in materials)
+        )[:8])}, limits=limits, materials=materials,
+    )
+    if isinstance(reply, ContentChoices):
+        verbs = {"practice": "を解く", "review": "を復習する", "retry": "の間違えた問題を解き直す"}
+        titles = tuple(dict.fromkeys(
+            materials[choice.material] + verbs[choice.action] for choice in reply.choices
+            if choice.action != "practice" or materials[choice.material] not in known
+        ))
+        deadline = None
+        if match := re.search(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)", state):
+            try:
+                deadline = date.fromisoformat(match[1])
+            except ValueError:
+                pass
+        drafts = tuple(ContentDraft(title=title, purpose=state, deadline=deadline)
+                       for title in titles if title not in known)
+        st.session_state.pop(retry_key, None)
+        if drafts:
+            st.session_state[_key(participant_id, "suggested_contents")] = drafts
+            st.session_state.pop(key, None)
+            _append_message(participant_id, "assistant", "取り組めそうな候補を選んでね。")
+        else:
+            _append_message(participant_id, "assistant", "使う教材を見直すか、学習内容を追加してね。")
+    elif reply:
+        _append_message(participant_id, "assistant", reply)
+    return True
 
 
 def _handle_text(
@@ -901,8 +1123,22 @@ def _handle_text(
         st.session_state[handled_key] = [*handled[-99:], submission_id]
     history = st.session_state.get(_key(participant_id, "history"), [])
     confirming = is_current_confirmation(participant_id, history[-1].get("choices") if history else None)
+    if not is_authenticated() or current_participant_id() != participant_id:
+        return
     _append_message(participant_id, "user", message)
-    st.session_state.pop(_key(participant_id, "guide_choices"), None)
+    if chat_reflection.controls(message):
+        active = chat_reflection.session(participant_id)
+        entry = ("offer" if choice_topic == "reflection" and active is None else
+                 "chat" if choice_topic else "command")
+        _reflection(db_path, participant_id, now_jst(), limits).handle(
+            message, entry=entry, pending=_reflection_blocked(participant_id),
+        )
+        return
+    if requested_management(message) and not is_outside(normalize(message)):
+        st.session_state[_key(participant_id, "manage_reflection")] = True
+        _append_message(participant_id, "assistant", "保存した振り返りや工夫を確認できるよ。修正・削除する内容を選んでね。")
+        return
+    previous_choices = st.session_state.pop(_key(participant_id, "guide_choices"), None)
     if choice_topic is None and (help_topic := help_command_topic(message)) is not None:
         if is_prompt_request(normalize(message)):
             _append_message(participant_id, "assistant", OUTSIDE)
@@ -913,6 +1149,28 @@ def _handle_text(
             outside=is_outside(normalize(message)),
         )
         return
+    if choice_topic is None and _content_request(
+        db_path=db_path, participant_id=participant_id, message=normalize(message),
+        targets=targets, submission_id=submission_id, limits=limits,
+    ):
+        return
+    if choice_topic is None and (finish := re.fullmatch(
+        r"(.+?)(?:は|を)(?:全部|全体|最後まで)(?:終わった|終えた|完成した)[。!? ]*",
+        normalize(message),
+    )):
+        matching = [target for target in targets.values() if normalize(target.title) == finish[1]
+                    and target.archived_at is None and target.completed_at is None
+                    and target.kind == StudyTargetKind.THEME and target.cadence
+                    and target.cadence.pattern == StudyPattern.FINISH]
+        if len(matching) == 1:
+            target = matching[0]
+            try:
+                pending = StudyTargetSettingsService(db_path).pending_completion_items(participant_id, target.id, now_jst())
+            except sqlite3.Error:
+                _append_message(participant_id, "assistant", "予定を読み込めなかったよ。もう一度お試しください。")
+                return
+            st.session_state[_key(participant_id, "finish_target")] = (target.id, None, pending)
+            return
     motivation_text = normalize(message)
     if not is_outside(motivation_text):
         now = now_jst()
@@ -935,6 +1193,11 @@ def _handle_text(
                                   adjust=needs_adjustment(motivation_text))
             return
     if plan_status is None:
+        if chat_reflection.waiting(participant_id) and not (
+            message.startswith("/") or is_outside(normalize(message)) or wants_operation(normalize(message))
+        ):
+            _reflection(db_path, participant_id, now_jst(), limits).answer(message)
+            return
         if is_outside(normalize(message)):
             _append_message(participant_id, "assistant", OUTSIDE)
             return
@@ -1012,6 +1275,8 @@ def _handle_text(
     ambiguous = len(mentioned_titles) > 1
     if is_command:
         action = _REPORT_COMMANDS.get(command)
+        if action == StudyResultStatus.COMPLETED and _POSITION_PATTERN.search(report_details):
+            action = StudyResultStatus.PARTIAL
         if action == StudyResultStatus.PARTIAL:
             assertion = _POSITION_PATTERN.sub("", assertion, count=1)
             if source_details != report_details:
@@ -1025,6 +1290,10 @@ def _handle_text(
             (status for status, pattern in _REPORT_PATTERNS.items() if pattern.search(report_details)),
             None,
         )
+        if action == StudyResultStatus.COMPLETED and _POSITION_PATTERN.search(report_details):
+            prefix_only = _POSITION_PATTERN.sub("", assertion, count=1).strip(" のはがを、,")
+            if _REPORT_PATTERNS[StudyResultStatus.COMPLETED].fullmatch(prefix_only):
+                action, assertion = StudyResultStatus.PARTIAL, "まで"
         if action == StudyResultStatus.PARTIAL:
             assertion = _POSITION_PATTERN.sub("まで", assertion, count=1)
         if action is not None:
@@ -1035,8 +1304,22 @@ def _handle_text(
                 report_details,
             ))
         if not mentioned_titles:
-            action = None
-            ambiguous = False
+            end = _POSITION_PATTERN.search(report_details)
+            if action == StudyResultStatus.PARTIAL and end is not None and not ambiguous:
+                position = int(end[1])
+                selected = st.session_state.get(_key(participant_id, "selected_item_id"))
+                candidates = [
+                    item for item in available
+                    if item.range_start is not None and item.range_start <= position <= item.range_end
+                    and (item.id == selected if selected is not None else study_date(item) == to_jst(now).date())
+                ]
+                ambiguous = len(candidates) != 1
+                if not candidates:
+                    _append_message(participant_id, "assistant", "どの範囲を終えた？ 学習内容の名前も教えてね。")
+                    return
+            else:
+                action = None
+                ambiguous = False
 
     companion = _companion(db_path, participant_id)
     scoped_message = message
@@ -1057,7 +1340,7 @@ def _handle_text(
         ) and referenced_day(short_reply, to_jst(now).date()) is not None:
             scoped_message = f"{short_reply}の記録について、{question}"
     normalized = normalize(scoped_message)
-    correction_request = message == _CORRECTION_COMMAND or bool(re.fullmatch(
+    correction_request = message in {_CORRECTION_COMMAND, "/記録の訂正"} or bool(re.fullmatch(
         r"(?:記録|実績)(?:の(?:訂正|修正)|を(?:訂正|修正|変更|直し)たい)(?:です)?[。! ]*",
         normalize(message),
     ))
@@ -1172,8 +1455,14 @@ def _handle_text(
         _append_message(participant_id, "assistant", answer)
         return
     if topic is not None:
+        guide_message = message
+        if (
+            topic == GuideTopic.ARCHIVE and previous_choices is not None
+            and previous_choices.topic == topic and is_guide_reference(message)
+        ):
+            guide_message = previous_choices.message
         _show_guide(
-            topic=topic, message=message, db_path=db_path, participant_id=participant_id,
+            topic=topic, message=guide_message, db_path=db_path, participant_id=participant_id,
             now=now, plan_status=plan_status, items=items, targets=targets,
             outside=outside and has_separate_request(normalized),
         )
@@ -1211,9 +1500,19 @@ def _handle_text(
 
     if companion.handle_text(
         message, now=now, report=action is not None or ambiguous, read_destination=not (advice or move),
-        read_reflection=not move,
         accept_confirmation=confirming,
     ):
+        return
+
+    if chat_reflection.waiting(participant_id) and not (
+        is_command or move or outside or mixed or operation or _reflection_blocked(participant_id)
+        or (advice and re.search(r"[?？]|教えて|相談したい", message))
+    ):
+        reflection = _reflection(db_path, participant_id, now, limits)
+        if action is not None or ambiguous:
+            _append_message(participant_id, "assistant", "実績にも記録する？ 記録する場合は「/完了」から選んでね。")
+        else:
+            reflection.answer(message)
         return
 
     if move and action is None and not operation and not outside and not mixed and _handle_schedule(
@@ -1261,6 +1560,9 @@ def _handle_text(
             _append_message(participant_id, "assistant", answer)
         return
 
+    if action == StudyResultStatus.NOT_DONE and not ambiguous:
+        _append_message(participant_id, "assistant", "取り組んでいない予定は記録しなくて大丈夫だよ。")
+        return
     st.session_state.pop(pending_key, None)
     st.session_state.pop(correction_key, None)
     position_match = (
@@ -1345,7 +1647,7 @@ def _handle_text(
             text=message,
         )
         _append_message(
-            participant_id, "assistant", "予定と記録する状態を確認してね。" if ambiguous else "どのタスクを記録する？下の一覧から選んでね。"
+            participant_id, "assistant", "予定と記録する状態を確認してね。" if ambiguous else "どの予定を記録する？下の一覧から選んでね。"
         )
         return
 
@@ -1357,6 +1659,13 @@ def _handle_text(
         return
 
     target = targets[item.study_target_id]
+    if action == StudyResultStatus.PARTIAL and item.range_end is not None and position == item.range_end:
+        action, position = StudyResultStatus.COMPLETED, None
+    if action == StudyResultStatus.PARTIAL and item.range_start is not None and position is not None and not (
+        item.range_start <= position < item.range_end
+    ):
+        _append_message(participant_id, "assistant", f"この予定の範囲は{item.range_start}〜{item.range_end}だよ。終えた位置を確認してね。")
+        return
     requires_minutes = _requires_minutes(db_path, participant_id, target)
     material_partial = (
         target.kind == StudyTargetKind.MATERIAL and action == StudyResultStatus.PARTIAL
@@ -1415,7 +1724,7 @@ def _select_task(
         ),
         index=index,
         key=key,
-        placeholder="タスクを選ぶ",
+        placeholder="学習予定を選ぶ",
     )
 
 
@@ -1449,6 +1758,7 @@ def _result_fields(
             else minimum,
             step=1,
             key=f"{key}_position",
+            persist_state="session",
         )
     if target.kind == StudyTargetKind.THEME:
         required = _requires_minutes(db_path, participant_id, target, previous_minutes=proposed_minutes)
@@ -1456,6 +1766,7 @@ def _result_fields(
             "実際に取り組んだ時間も記録する",
             value=proposed_minutes is not None,
             key=f"{key}_include_minutes",
+            persist_state="session",
         ):
             minutes = st.number_input(
                 "実際に取り組んだ時間（分）",
@@ -1463,6 +1774,7 @@ def _result_fields(
                 value=proposed_minutes or 0,
                 step=5,
                 key=f"{key}_minutes",
+                persist_state="session",
             )
     return position, minutes, True
 
@@ -1592,7 +1904,7 @@ def _render_pending_form(
             return
         target = targets.get(pending.group[0].study_target_id)
         if target is None or target.archived_at is not None:
-            st.warning("この学習タスクは記録できません。")
+            st.warning("この学習内容は記録できません。")
             return
         unrecorded = tuple(item for item in pending.group if item.id in candidates)
         _render_group_record(
@@ -1607,8 +1919,10 @@ def _render_pending_form(
 
     if pending.status is None:
         status = st.selectbox(
-            "記録する状態", list(_STATUS_LABELS), format_func=_STATUS_LABELS.__getitem__,
-            index=None, key=_key(participant_id, f"record_{pending.token}_status"),
+            "完了した範囲", [StudyResultStatus.COMPLETED, StudyResultStatus.PARTIAL],
+            format_func={StudyResultStatus.COMPLETED: "予定の範囲すべて",
+                         StudyResultStatus.PARTIAL: "最後に終えた位置を指定"}.__getitem__,
+            index=None if pending.text else 0, key=_key(participant_id, f"record_{pending.token}_status"),
         )
         if status is None:
             st.caption(" / ".join(_task_label(item, targets) for item in candidates.values()))
@@ -1628,7 +1942,7 @@ def _render_pending_form(
             groups[group_key] = (group, unrecorded)
             options[group_key] = f"まとめて記録｜{_group_label(group, target)}"
     item_id = _select_task(
-        f"「{_STATUS_LABELS[pending.status]}」として記録するタスク",
+        f"「{_STATUS_LABELS[pending.status]}」として記録する学習予定",
         options, key=f"{key}_task", preferred_id=pending.preferred_id,
     )
     if item_id is None:
@@ -1692,14 +2006,16 @@ def _render_correction(
         participant_id=participant_id, plan_item_id=item_id
     )
     if previous is None or item is None or item.study_target_id not in targets:
-        st.warning("訂正対象の記録や学習タスクが見つかりません。")
+        st.warning("訂正対象の記録や学習内容が見つかりません。")
         return
     target = targets[item.study_target_id]
     statuses = list(_STATUS_LABELS)
+    correction_labels = {**_STATUS_LABELS, StudyResultStatus.NOT_DONE: "完了記録を取り消す",
+                         StudyResultStatus.PARTIAL: "完了した範囲を修正"}
     status = st.selectbox(
         "訂正後の結果",
         statuses,
-        format_func=_STATUS_LABELS.__getitem__,
+        format_func=correction_labels.__getitem__,
         index=statuses.index(previous.status),
         key=f"{key}_{item_id}_status",
     )
@@ -1734,6 +2050,24 @@ def _render_correction(
         )
     ):
         st.caption("進捗の訂正が保存されると、未記録の残り予定は取り消されます。")
+    transfer_options = result_repository.transfer_options(previous, item, now_jst())
+    if transfer_options:
+        with st.expander("記録する予定を変更"):
+            options = {entry.id: _task_label(entry, targets) for entry in transfer_options}
+            destination_id = _select_task("正しい学習予定", options, key=f"{key}_transfer")
+            if st.button("選んだ予定に記録を移す", key=f"{key}_move", disabled=destination_id is None):
+                try:
+                    result_repository.transfer_result(
+                        participant_id=participant_id, previous=previous, source=item,
+                        destination=next(entry for entry in transfer_options if entry.id == destination_id),
+                        now=now_jst(),
+                    )
+                except (sqlite3.Error, DomainValidationError, PlanningDataChangedError):
+                    st.warning("予定が変わりました。正しい予定を選び直してください。")
+                else:
+                    st.session_state.pop(_key(participant_id, "correcting"), None)
+                    _append_message(participant_id, "assistant", "選んだ予定に記録を移したよ。")
+                    st.rerun()
     confirmed = st.checkbox(
         "この内容で記録を訂正する",
         key=f"{key}_{position}_{minutes}_confirmed",
@@ -1755,6 +2089,7 @@ def _render_correction(
             time_feeling=previous.time_feeling,
             memo=previous.memo,
             now=now_jst(),
+            retract=status == StudyResultStatus.NOT_DONE,
         )
     except StudyResultCorrectionOrderError:
         st.error("教材の現在の進捗から順番に訂正してください。")
@@ -1883,6 +2218,88 @@ def _render_guide_choices(
     return selected
 
 
+def _followup_from_home(path, owner, today, items, targets) -> None:
+    relevant = {item.study_target_id for item in items if not item.is_cancelled and study_date(item) == today
+                and item.study_target_id in targets and targets[item.study_target_id].archived_at is None}
+    if not relevant:
+        return
+    try:
+        memory = ReflectionMemory(path, owner).related(today, relevant, before_today=True)
+        insight = next((entry for entry in memory.insights if entry.study_day >= (today - timedelta(days=7)).isoformat()), None)
+        if (insight and isinstance(insight.key, int) and insight.target_id is not None and
+            ReflectionRepository(path).claim_presentation(owner, "followup", f"{insight.key}:{insight.version}", today)):
+            _append_message(owner, "assistant", "", memory_followup=(insight.key, insight.version, insight.target_id, today))
+    except sqlite3.Error:
+        logger.warning("Could not load reflection follow-up")
+
+
+def _memory_followup_text(path: Path, owner: str, today: date, reference: tuple[int, int, int, date],
+                          targets: dict[int, StudyTarget]) -> str | None:
+    key, version, target_id, offered_on = reference
+    if offered_on != today or target_id not in targets:
+        return None
+    try:
+        context = ReflectionMemory(path, owner).related(today, {target_id}, before_today=True)
+    except sqlite3.Error:
+        return None
+    entry = next((entry for entry in context.insights if (entry.key, entry.version) == (key, version)), None)
+    return (f"{targets[target_id].title}の予定があるね。前に話した工夫「{entry.content}」を試してみる？"
+            if entry is not None else None)
+
+
+def _render_reflection_visual(path: Path, owner: str, now: datetime, visual: chat_reflection.ReflectionVisual,
+                              cache: dict[date, dict[str, Fact]], *, current: bool) -> None:
+    session_id, day, keys, sticker, proposal = visual.session_id, visual.day, visual.keys, visual.sticker, visual.proposal
+    if keys and day not in cache:
+        try:
+            cache[day] = {fact.fact_id: fact for fact in collect_facts(path, owner, day, now)}
+        except (sqlite3.Error, ValueError):
+            cache[day] = {}
+    awarded = False
+    for key in keys:
+        fact = cache.get(day, {}).get(key)
+        if fact is None:
+            continue
+        if fact.event_key:
+            claim_key = _key(owner, "reflection_celebration")
+            if st.session_state.get(claim_key) != (session_id, fact.event_key):
+                try:
+                    claimed = ReflectionRepository(path).claim_presentation(owner, "milestone", fact.event_key, day)
+                except sqlite3.Error:
+                    claimed = False
+                if not claimed:
+                    continue
+                st.session_state[claim_key] = (session_id, fact.event_key)
+            awarded = True
+        with st.container(border=True, gap="xxsmall"):
+            st.text(fact.display())
+    if awarded or (current and sticker == "achievement" and keys):
+        st.html('<img src="./app/static/mana-complete.png" alt="マナのお祝い" width="80" '
+                'style="max-width:100%;height:auto">')
+    elif current and sticker == "encouragement":
+        st.html('<img src="./app/static/mana-avatar.png" alt="マナの労い" width="56" '
+                'style="max-width:100%;height:auto">')
+    if proposal is not None and current:
+        try:
+            if ReflectionMemory(path, owner).preference() != (True, proposal.revision):
+                return
+        except sqlite3.Error:
+            return
+        offering = _key(owner, f"memory-{session_id}-{proposal.turn}")
+        if offering not in st.session_state:
+            st.text(proposal.text)
+            label = "この気づきに更新" if proposal.replacement else "この気づきを保存"
+            if st.button(label, key=offering + "-save"):
+                success = confirm_proposal(path, owner, proposal, now)
+                st.session_state[offering] = True
+                _append_message(owner, "assistant", "勉強の工夫を保存したよ。" if success else
+                                "保存できなかったよ。保存設定や過去の記録を確認してね。")
+                st.rerun()
+            if st.button("保存しない", key=offering + "-skip", type="tertiary"):
+                st.session_state[offering] = True
+                st.rerun()
+
+
 def render_chat(
     *,
     participant_id: str,
@@ -1944,7 +2361,8 @@ def render_chat(
             overflow-y: auto;
         }
 
-        .st-key-manasuke-chat-history code {
+        .st-key-manasuke-chat-history code,
+        .st-key-manasuke-chat-history [data-testid="stText"] {
             white-space: pre-wrap;
             overflow-wrap: anywhere;
         }
@@ -2211,7 +2629,17 @@ def render_chat(
     )
     # A callback queues one open request before the page reruns. Use the
     # native sidebar control so subsequent manual closing remains effective.
-    if request := st.session_state.pop(_key(participant_id, "open_sidebar"), None):
+    close_request = st.session_state.pop(_key(participant_id, "close_sidebar"), None)
+    open_request = st.session_state.pop(_key(participant_id, "open_sidebar"), None)
+    if close_request:
+        st.html(f"""<script>
+            (() => {{
+                if (window.manasukeCloseRequest === {json.dumps(close_request)}) return;
+                window.manasukeCloseRequest = {json.dumps(close_request)};
+                document.querySelector('[data-testid="stSidebar"][aria-expanded="true"] [data-testid="stSidebarCollapseButton"] button')?.click();
+            }})();
+            </script>""", unsafe_allow_javascript=True)
+    elif request := open_request:
         st.html(
             f"""<script>
             (() => {{
@@ -2269,8 +2697,40 @@ def render_chat(
                 st.session_state[initialized_key] = True
         if week := st.session_state.pop(_key(participant_id, "report_from_home"), None):
             _show_weekly_report(database_path, participant_id, week, today)
+        reflection_prefix = _state_prefix(participant_id)
+        if st.session_state.get(reflection_prefix + "reflection_offer_day") not in {None, today}:
+            if chat_reflection.session(participant_id) is None:
+                st.session_state.pop(reflection_prefix + "reflection_choices", None)
+            st.session_state.pop(reflection_prefix + "reflection_offer_day", None)
+        if (entry := st.session_state.pop(_key(participant_id, "reflection_entry"), None)) and (
+            is_authenticated() and current_participant_id() == participant_id
+        ):
+            _reflection(database_path, participant_id, now, limits).handle(
+                chat_reflection.START, entry=entry, pending=_reflection_blocked(participant_id),
+            )
+        active_reflection = chat_reflection.session(participant_id)
+        current_reflection_choices = st.session_state.get(reflection_prefix + "reflection_choices")
+        if active_reflection and active_reflection.day != today:
+            with st.container(horizontal=True, gap="small"):
+                st.caption(chat_reflection.day_label(active_reflection.day, today))
+                if st.button(chat_reflection.NEW_DAY, key=_key(participant_id, "new_reflection_day"), type="tertiary"):
+                    chosen_action = ("reflection", chat_reflection.NEW_DAY)
+        elif active_reflection is None and current_reflection_choices is None and st.button(
+            "今日の振り返り", key=_key(participant_id, "direct_reflection"), type="tertiary"
+        ):
+            chosen_action = ("direct_reflection", chat_reflection.START)
         if st.session_state.pop(_key(participant_id, "start_from_home"), False):
+            if not (active_reflection or current_reflection_choices or _reflection_blocked(participant_id)):
+                _followup_from_home(database_path, participant_id, today, items, targets)
             _handle_start_support(database_path, participant_id, plan_status, items, targets, now=now)
+        consult_key = _key(participant_id, "consult_contents")
+        suggestion_key = _key(participant_id, "suggested_contents")
+        consult_retry_key = _key(participant_id, "consult_contents_retry")
+        if st.session_state.pop(_key(participant_id, "consult_contents_start"), False):
+            st.session_state[consult_key] = ""
+            st.session_state.pop(suggestion_key, None)
+            st.session_state.pop(consult_retry_key, None)
+            _append_message(participant_id, "assistant", "何に向けて勉強したい？ 例：来週の数学のテスト")
         if open_help:
             _append_message(participant_id, "user", TOPIC_LABELS[GuideTopic.INDEX])
             _show_guide(
@@ -2287,17 +2747,26 @@ def render_chat(
         # open at its first choice on a short viewport.
         guide_open = st.session_state.get(_key(participant_id, "guide_choices")) is not None
         report_open = bool(history and history[-1].get("report_week"))
+        reflection_cards: dict[date, dict[str, Fact]] = {}
         with st.container(
             key="manasuke-chat-history", height=320 if report_open else 240,
             autoscroll=not guide_open, border=False,
         ):
             for message in history:
+                followup = message.get("memory_followup")
+                followup_text = None
+                if followup:
+                    followup_text = _memory_followup_text(database_path, participant_id, today, followup, targets)
+                    if not followup_text:
+                        continue
                 is_mana = message["role"] == "assistant"
                 with st.chat_message(
                     "マナ" if is_mana else message["role"],
                     avatar="/app/static/mana-avatar.png" if is_mana else None,
                 ):
-                    if week := message.get("report_week"):
+                    if followup_text:
+                        st.text(followup_text)
+                    elif week := message.get("report_week"):
                         try:
                             report = ManaMotivationRepository(database_path).report(participant_id, week)
                         except (sqlite3.Error, ValueError):
@@ -2307,6 +2776,11 @@ def render_chat(
                             render_weekly_report(report)
                     else:
                         st.write(message["content"])
+                    if (visual := message.get("reflection")) and active_reflection and visual.session_id == active_reflection.id:
+                        _render_reflection_visual(
+                            database_path, participant_id, now, visual, reflection_cards,
+                            current=message.get("choices") == current_reflection_choices,
+                        )
                     if message.get("plan_link") and current_page != PLAN_PAGE:
                         st.page_link(PAGE_TARGETS[PLAN_PAGE], label="学習計画を開く", icon=":material/event_note:")
                     stamp = message.get("completion_stamp")
@@ -2349,12 +2823,13 @@ def render_chat(
                     st.rerun()
             elif isinstance(chosen_guide, GuideLink):
                 current_guide = st.session_state[_key(participant_id, "guide_choices")]
-                _show_guide(
-                    topic=current_guide.topic, message=current_guide.message,
-                    db_path=database_path, participant_id=participant_id,
-                    now=now_jst(), plan_status=plan_status, items=items, targets=targets,
-                    outside=current_guide.outside, refresh=True,
-                )
+                if not chosen_guide.content_drafts:
+                    _show_guide(
+                        topic=current_guide.topic, message=current_guide.message,
+                        db_path=database_path, participant_id=participant_id,
+                        now=now_jst(), plan_status=plan_status, items=items, targets=targets,
+                        outside=current_guide.outside, refresh=True,
+                    )
                 _open_guide_link(participant_id, chosen_guide, current_page)
             else:
                 _append_message(participant_id, "user", GUIDE_BUTTON_LABELS[chosen_guide])
@@ -2410,6 +2885,31 @@ def render_chat(
                         pending=pending,
                     )
 
+        memory_key = _key(participant_id, "manage_reflection")
+        if st.session_state.get(memory_key):
+            with st.expander("保存した振り返り", expanded=True):
+                render_management(ReflectionMemory(database_path, participant_id), memory_key, compact=True)
+                if st.button("閉じる", key=memory_key + "-close", type="tertiary"):
+                    st.session_state.pop(memory_key, None)
+                    st.rerun()
+        elif active_reflection:
+            offer_consent(ReflectionMemory(database_path, participant_id), _key(participant_id, "reflection-consent"))
+        _render_target_finish(database_path, participant_id, targets, current_page)
+        if drafts := st.session_state.get(suggestion_key):
+            selected_drafts = st.multiselect("追加したい候補", drafts, format_func=lambda draft: draft.title)
+            if st.button("選んだ候補を確認", key=f"{suggestion_key}_review", disabled=not selected_drafts):
+                _open_guide_link(participant_id, GuideLink(CONTENTS_PAGE, "", "targets", tuple(selected_drafts)), current_page)
+        if consult_key in st.session_state or suggestion_key in st.session_state:
+            if retry := st.session_state.get(consult_retry_key):
+                if st.button("同じ内容で相談を再試行", key=f"{consult_key}_retry"):
+                    _content_request(db_path=database_path, participant_id=participant_id, message=retry,
+                                     targets=targets, submission_id=uuid4().hex, limits=limits)
+                    st.rerun()
+            if st.button("学習内容の相談を閉じる", key=f"{consult_key}_close", type="tertiary"):
+                st.session_state.pop(consult_key, None)
+                st.session_state.pop(suggestion_key, None)
+                st.session_state.pop(consult_retry_key, None)
+                st.rerun()
         with st.container(key="manasuke-chat-composer", gap="xxsmall"):
             selected_group = st.session_state.get(_key(participant_id, "selected_group"))
             if selected_group is not None and selected_group not in _recording_groups(items):

@@ -33,6 +33,8 @@ def group_adjacent_plan_items(
             can_group = (
                 not item.is_cancelled
                 and not previous.is_cancelled
+                and item.study_cycle is None
+                and previous.study_cycle is None
                 and not (
                     item.origin == PlanItemOrigin.USER_CREATED and item.carried_from_plan_item_id is not None
                     or previous.origin == PlanItemOrigin.USER_CREATED and previous.carried_from_plan_item_id is not None

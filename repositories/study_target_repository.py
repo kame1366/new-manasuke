@@ -3,15 +3,18 @@ from __future__ import annotations
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
+from statistics import median
 
 from db.connection import connect, transaction
 from domain.enums import StudyTargetKind, UnitType
 from domain.errors import DomainValidationError
 from domain.models import (
+    DEFAULT_ESTIMATED_MINUTES_PER_UNIT,
     StudyTarget,
     StudyTargetRange,
 )
 from domain.time_rules import UTC, from_db_utc, to_db_utc
+from domain.study_cadence import StudyCadence
 from repositories.participant_repository import (
     ParticipantRepository,
 )
@@ -82,10 +85,13 @@ class StudyTargetRepository:
                 note,
                 deadline_date,
                 continue_after_time_goal,
+                use_auto_estimate,
+                study_cadence,
+                completed_at,
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 participant_id,
@@ -105,6 +111,9 @@ class StudyTargetRepository:
                     else None
                 ),
                 int(target.continue_after_time_goal),
+                int(target.use_auto_estimate),
+                target.cadence.to_storage() if target.cadence else None,
+                to_db_utc(target.completed_at) if target.completed_at else None,
                 now_text,
                 now_text,
             ),
@@ -117,31 +126,17 @@ class StudyTargetRepository:
                 "failed to obtain study_target_id"
             )
 
-        sorted_ranges = sorted(
-            target.ranges,
-            key=lambda target_range: target_range.sequence_no,
-        )
-
-        for target_range in sorted_ranges:
-            connection.execute(
-                """
-                INSERT INTO study_target_ranges (
-                    study_target_id,
-                    sequence_no,
-                    start_position,
-                    end_position
-                )
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    study_target_id,
-                    target_range.sequence_no,
-                    target_range.start_position,
-                    target_range.end_position,
-                ),
-            )
-
+        self.insert_ranges(connection, study_target_id, target.ranges)
         return int(study_target_id)
+
+    @staticmethod
+    def insert_ranges(connection, study_target_id: int, ranges: list[StudyTargetRange]) -> None:
+        connection.executemany(
+            """INSERT INTO study_target_ranges (study_target_id, sequence_no, start_position, end_position)
+               VALUES (?, ?, ?, ?)""",
+            [(study_target_id, r.sequence_no, r.start_position, r.end_position)
+             for r in sorted(ranges, key=lambda r: r.sequence_no)],
+        )
 
     def get_by_id(
         self,
@@ -164,6 +159,9 @@ class StudyTargetRepository:
                     note,
                     deadline_date,
                     continue_after_time_goal,
+                    use_auto_estimate,
+                    study_cadence,
+                    completed_at,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -186,6 +184,8 @@ class StudyTargetRepository:
             return self._row_to_model(
                 row,
                 ranges,
+                self._observed_estimates(connection, participant_id) if row["use_auto_estimate"] else {},
+                self._independent_coverage(connection, participant_id, study_target_id).get(study_target_id, ()),
             )
 
         finally:
@@ -214,6 +214,9 @@ class StudyTargetRepository:
                     note,
                     deadline_date,
                     continue_after_time_goal,
+                    use_auto_estimate,
+                    study_cadence,
+                    completed_at,
                     archived_at
                 FROM study_targets
                 WHERE participant_id = ?
@@ -229,6 +232,10 @@ class StudyTargetRepository:
                 ),
             ).fetchall()
 
+            estimates = self._observed_estimates(connection, participant_id) if any(
+                row["use_auto_estimate"] for row in rows
+            ) else {}
+            coverage = self._independent_coverage(connection, participant_id)
             results: list[StudyTarget] = []
 
             for row in rows:
@@ -243,6 +250,8 @@ class StudyTargetRepository:
                     self._row_to_model(
                         row,
                         ranges,
+                        estimates,
+                        coverage.get(study_target_id, ()),
                     )
                 )
 
@@ -290,9 +299,57 @@ class StudyTargetRepository:
         ]
 
     @staticmethod
+    def _observed_estimates(connection: sqlite3.Connection, participant_id: str) -> dict[int, float]:
+        """Use recent recorded minutes for a known range, including partial study."""
+        rows = connection.execute(
+            """
+            SELECT sr.study_target_id, sr.actual_minutes, pi.range_start,
+                   COALESCE(sr.actual_end_position, pi.range_end) AS actual_end
+            FROM study_results sr
+            JOIN plan_items pi ON pi.id = sr.plan_item_id AND pi.study_target_id = sr.study_target_id
+            JOIN study_targets st ON st.id = sr.study_target_id AND st.participant_id = sr.participant_id
+            WHERE sr.participant_id = ? AND st.use_auto_estimate = 1 AND sr.actual_minutes > 0
+              AND pi.range_start IS NOT NULL AND COALESCE(sr.actual_end_position, pi.range_end)
+                  BETWEEN pi.range_start AND pi.range_end
+              AND (sr.status = 'COMPLETED' OR (sr.status = 'PARTIAL' AND sr.actual_end_position IS NOT NULL))
+            ORDER BY sr.id DESC
+            """,
+            (participant_id,),
+        )
+        observations: dict[int, list[float]] = {}
+        for row in rows:
+            samples = observations.setdefault(row["study_target_id"], [])
+            if len(samples) < 5:
+                samples.append(row["actual_minutes"] / (row["actual_end"] - row["range_start"] + 1))
+        return {target_id: median(samples) for target_id, samples in observations.items()}
+
+    @staticmethod
+    def _independent_coverage(connection, participant_id, target_id=None):
+        rows = connection.execute(
+            """SELECT sr.study_target_id, pi.range_start, COALESCE(sr.actual_end_position, pi.range_end)
+               FROM independent_material_results ir JOIN study_results sr ON sr.id = ir.study_result_id
+               JOIN plan_items pi ON pi.id = sr.plan_item_id
+               WHERE sr.participant_id = ? AND (? IS NULL OR sr.study_target_id = ?)
+                 AND sr.status IN ('COMPLETED', 'PARTIAL') AND pi.range_start IS NOT NULL
+                 AND (sr.status = 'COMPLETED' OR sr.actual_end_position IS NOT NULL)
+               ORDER BY sr.study_target_id, pi.range_start""",
+            (participant_id, target_id, target_id),
+        )
+        by_target = {}
+        for key, first, last in rows:
+            ranges = by_target.setdefault(key, [])
+            if ranges and first <= ranges[-1][1] + 1:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], last))
+            else:
+                ranges.append((first, last))
+        return {key: tuple(ranges) for key, ranges in by_target.items()}
+
+    @staticmethod
     def _row_to_model(
         row: sqlite3.Row,
         ranges: list[StudyTargetRange],
+        estimates: dict[int, float],
+        independently_completed: tuple[tuple[int, int], ...] = (),
     ) -> StudyTarget:
         kind = StudyTargetKind(
             row["kind"]
@@ -304,6 +361,8 @@ class StudyTargetRepository:
             else None
         )
 
+        use_auto_estimate = bool(row["use_auto_estimate"])
+        stored_estimate = row["estimated_minutes_per_unit"]
         return StudyTarget(
             id=int(row["id"]),
             participant_id=str(row["participant_id"]),
@@ -316,11 +375,10 @@ class StudyTargetRepository:
                 else None
             ),
             estimated_minutes_per_unit=(
-                float(row["estimated_minutes_per_unit"])
-                if row["estimated_minutes_per_unit"]
-                is not None
-                else None
+                estimates.get(row["id"], DEFAULT_ESTIMATED_MINUTES_PER_UNIT) if use_auto_estimate
+                else float(stored_estimate) if stored_estimate is not None else None
             ),
+            use_auto_estimate=use_auto_estimate,
             note=row["note"],
             deadline_date=(
                 date.fromisoformat(row["deadline_date"])
@@ -329,6 +387,9 @@ class StudyTargetRepository:
             ),
             ranges=ranges,
             continue_after_time_goal=bool(row["continue_after_time_goal"]),
+            cadence=StudyCadence.from_storage(row["study_cadence"]),
+            completed_at=from_db_utc(row["completed_at"]) if row["completed_at"] else None,
+            independently_completed=independently_completed,
             archived_at=(
                 from_db_utc(row["archived_at"])
                 if row["archived_at"] is not None

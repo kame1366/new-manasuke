@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ui.content_drafts import ContentDraft, OPEN_ADD_CONTENT, addition_instructions
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -28,26 +29,24 @@ from planning.study_result_errors import (
 )
 from repositories.availability_repository import AvailabilityRepository
 from repositories.participant_repository import ParticipantRepository
-from repositories.study_result_repository import StudyResultRepository
 from services.plan_generation_application_service import (
     PlanGenerationApplicationService,
 )
 from services.plan_version_status_service import PlanVersionStatus
-from services.remaining_study_service import study_date
 from ui.formatters import format_datetime
 from ui.messages import user_message_for_exception
 from ui.navigation import (
+    CONTENTS_PAGE,
     HOME_PAGE,
+    PAUSED_CONTENTS_LABEL,
     PLAN_PAGE,
     RECORDS_PAGE,
-    SETTINGS_PAGE,
-    SETTINGS_TABS,
 )
 from ui.readiness import (
-    SAVE_TIME_MODE_LABEL,
     TIME_MODE_LABELS,
     WEEKDAY_TARGET_LABEL,
     WEEKEND_TARGET_LABEL,
+    WEEKLY_TIME_LABEL,
     has_available_time,
     missing_plan_setup,
     visible_attempt,
@@ -59,24 +58,16 @@ HELP_COMMAND = "/help"
 SELECT_TASK_LABEL = "マナで記録・変更"
 SELECT_GROUP_LABEL = "マナでまとめて記録"
 
-_TARGET_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['targets']}」"
-_TIME_SETTINGS = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['time']}」"
-_REGISTER = f"{_TARGET_SETTINGS}で「＋ 学習タスクを新規登録」を開いてね。"
-_CREATE = f"「{PLAN_PAGE}」で「学習計画を作成する」を押してね。"
+_TARGET_SETTINGS = f"「{CONTENTS_PAGE}」"
+_TIME_SETTINGS = f"「{PLAN_PAGE}」の「勉強できる時間」"
+_REGISTER = f"{_TARGET_SETTINGS}で「追加」か「学習内容を追加」を押してね。"
+_CREATE = f"「{PLAN_PAGE}」で「計画を作成する」を押してね。"
 _TODAY = f"「{HOME_PAGE}」の「今日の予定」で確認してね。"
 _RECORDS = f"「{RECORDS_PAGE}」で勉強した結果を確認できるよ。"
 _ASK_ERROR = "画面に出ているメッセージをそのまま教えてね。"
-_NO_MODE = (
-    f"{_TIME_SETTINGS}で時間設定モードを選び、「{SAVE_TIME_MODE_LABEL}」を押してね。"
-)
-_NO_AVAILABILITY = (
-    "時間帯を使って計画する設定になっているよ。勉強できる時間帯の登録が必要だよ。"
-    f"\n\n{_TIME_SETTINGS}の「毎週の学習時間」か「日付ごとの時間調整」で登録してね。"
-)
-_GOAL_DECISION = (
-    "「目標の期限条件を選んでください。」という画面で、期限をどう扱うか決めてね。"
-    "\n\n選んだら「この条件で計画生成を続行」を押そう。"
-)
+_NO_MODE = f"{_TIME_SETTINGS}で「時間設定方法を選ぶ」を押してね。"
+_NO_AVAILABILITY = f"{_TIME_SETTINGS}の「変更」を開いて、普段か特定の日に勉強できる時間帯を追加してね。"
+_GOAL_DECISION = "それぞれの期限をどう扱うか選んで「計画作成を続ける」を押そう。"
 
 
 class GuideTopic(StrEnum):
@@ -118,7 +109,7 @@ TOPIC_LABELS = {
     GuideTopic.MANA_REFLECTION: "振り返り",
     GuideTopic.MANA_REMAINDER: "残りの調整",
     GuideTopic.START: "はじめ方",
-    GuideTopic.TARGET: "学習タスク",
+    GuideTopic.TARGET: "学習内容",
     GuideTopic.TIME: "時間設定",
     GuideTopic.PLAN: "計画",
     GuideTopic.TODAY: "今日の予定",
@@ -128,8 +119,8 @@ TOPIC_LABELS = {
     GuideTopic.NOT_DONE: "/未着手 の使い方",
     GuideTopic.CORRECT: "訂正",
     GuideTopic.SCHEDULE_EDIT: "予定変更",
-    GuideTopic.REPLAN: "再計画",
-    GuideTopic.ARCHIVE: "アーカイブ・復元",
+    GuideTopic.REPLAN: "計画を作り直す",
+    GuideTopic.ARCHIVE: "学習の休止・再開",
     GuideTopic.REASON: "計画の理由",
     GuideTopic.UNKNOWN: "エラー",
     GuideTopic.INDEX: "使い方一覧",
@@ -137,7 +128,7 @@ TOPIC_LABELS = {
 
 GUIDE_BUTTON_LABELS = TOPIC_LABELS | {
     GuideTopic.START: "最初の手順",
-    GuideTopic.TARGET: "タスクを登録",
+    GuideTopic.TARGET: "学習内容を追加",
     GuideTopic.TIME: "時間を設定",
     GuideTopic.PLAN: "計画を作る",
     GuideTopic.TODAY: "今日の予定",
@@ -208,6 +199,13 @@ MANA_MENU_GROUPS = (
 
 _TOPIC_ALIASES = {label: topic for topic, label in TOPIC_LABELS.items()} | {
     "学習計画": GuideTopic.PLAN,
+    "学習タスク": GuideTopic.TARGET,
+    "再計画": GuideTopic.REPLAN,
+    "アーカイブ・復元": GuideTopic.ARCHIVE,
+    "計画の対象を変更": GuideTopic.ARCHIVE,
+    "休止": GuideTopic.ARCHIVE,
+    "再開": GuideTopic.ARCHIVE,
+    "勉強できる時間": GuideTopic.TIME,
     "学習できる時間": GuideTopic.TIME,
     "時間設定モード": GuideTopic.TIME,
     "アーカイブ": GuideTopic.ARCHIVE,
@@ -219,6 +217,8 @@ _TOPIC_ALIASES = {label: topic for topic, label in TOPIC_LABELS.items()} | {
     "/未着手": GuideTopic.NOT_DONE,
     "未着手": GuideTopic.NOT_DONE,
     "/記録の訂正": GuideTopic.CORRECT,
+    "/記録の修正": GuideTopic.CORRECT,
+    "記録の修正": GuideTopic.CORRECT,
     "記録の訂正": GuideTopic.CORRECT,
     "マナ": GuideTopic.MANA,
     "マナに聞く": GuideTopic.MANA,
@@ -242,6 +242,7 @@ class GuideLink:
     page: str
     label: str
     section: str | None = None
+    content_drafts: tuple[ContentDraft, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -252,9 +253,10 @@ class GuideReply:
     draft_command: str | None = None
 
 
-_TARGET_LINK = GuideLink(SETTINGS_PAGE, "学習タスクを開く", "targets")
-_TIME_LINK = GuideLink(SETTINGS_PAGE, "時間設定を開く", "time")
-_ARCHIVE_LINK = GuideLink(SETTINGS_PAGE, "アーカイブ・復元を開く", "archive")
+_TARGET_LINK = GuideLink(CONTENTS_PAGE, "学習内容を開く", "targets")
+_ADD_LINK = GuideLink(CONTENTS_PAGE, OPEN_ADD_CONTENT, "targets", (ContentDraft(),))
+_TIME_LINK = GuideLink(PLAN_PAGE, "勉強できる時間を開く", "time")
+_ARCHIVE_LINK = GuideLink(CONTENTS_PAGE, f"{PAUSED_CONTENTS_LABEL}の一覧を開く", "archive")
 _PLAN_LINK = GuideLink(PLAN_PAGE, "学習計画を開く")
 _HOME_LINK = GuideLink(HOME_PAGE, "ホームを開く")
 _RECORDS_LINK = GuideLink(RECORDS_PAGE, "過去の記録を開く")
@@ -263,8 +265,6 @@ _INDEX_TOPICS = tuple(topic for _, topics in GUIDE_MENU_GROUPS for topic in topi
 _MANA_TOPICS = tuple(topic for _, topics in MANA_MENU_GROUPS for topic in topics)
 _RECORD_TOPICS = (
     GuideTopic.COMPLETE,
-    GuideTopic.PARTIAL,
-    GuideTopic.NOT_DONE,
     GuideTopic.CORRECT,
     GuideTopic.INDEX,
 )
@@ -383,6 +383,10 @@ def is_onboarding_request(message: str) -> bool:
     return text.casefold() == HELP_COMMAND or bool(_ONBOARDING.search(text))
 
 
+def is_guide_reference(message: str) -> bool:
+    return bool(_REFERENCE.search(unicodedata.normalize("NFKC", message)))
+
+
 def guide_topic(
     message: str,
     *,
@@ -428,8 +432,12 @@ def guide_topic(
         r"(?:なぜ|どうして|なんで).{0,12}(?:この日|その日).{0,12}(?:勉強|学習)", text
     ):
         return GuideTopic.REASON
-    if re.search(r"アーカイブ|復元", text) and (
-        help_requested or re.search(r"したい|戻したい|戻す|した教材", text)
+    if re.search(
+        r"アーカイブ|復元|計画から外|計画(?:の対象)?に戻"
+        r"|(?:学習内容|教材|タスク|休止中).{0,16}(?:休止|再開)|(?:学習|勉強)を(?:休止|再開)",
+        text,
+    ) and (
+        help_requested or re.search(r"したい|戻したい|戻す|した教材|(?:休止|再開)する", text)
     ):
         return GuideTopic.ARCHIVE
     if is_onboarding_request(text) or _START.search(text):
@@ -442,7 +450,7 @@ def guide_topic(
         text,
     ):
         return GuideTopic.SCHEDULE_EDIT
-    if re.search(r"再計画", text) and (
+    if re.search(r"再計画|計画を作り直", text) and (
         help_requested or "いつ反映" in text or "できない" in text
     ):
         return GuideTopic.REPLAN
@@ -455,7 +463,7 @@ def guide_topic(
         return GuideTopic.TODAY_MISSING
     if re.search(r"計画.{0,12}ボタン.{0,8}ない", text):
         return GuideTopic.PLAN_ERROR
-    if re.search(r"(?:教材|問題集|学習タスク|テーマ).{0,12}(?:登録|追加)したい", text):
+    if re.search(r"(?:教材|問題集|学習内容|学習タスク|テーマ).{0,12}(?:登録|追加)したい", text):
         return GuideTopic.TARGET
     if not help_requested:
         if _UNCERTAIN.search(text) and (
@@ -472,13 +480,13 @@ def guide_topic(
     ):
         return GuideTopic.TIME
     if re.search(
-        r"達成期限|(?:目標|テスト|締切).{0,14}(?:どこ|登録|設定|入力|期限|必要|必須|任意|ないと|なくても)",
+        r"期限|(?:目標|テスト|締切).{0,14}(?:どこ|登録|設定|入力|期限|必要|必須|任意|ないと|なくても)",
         text,
     ):
         return GuideTopic.GOAL
     if re.search(
-        r"(?:教材|問題集|学習タスク|テーマ).{0,16}(?:登録|追加|種類|違い|どこ|選ぶ|入力)"
-        r"|(?:登録|追加).{0,10}(?:教材|学習タスク|テーマ)|(?:教材|テーマ)(?:って何|とは)",
+        r"(?:教材|問題集|学習内容|学習タスク|テーマ).{0,16}(?:登録|追加|種類|違い|どこ|選ぶ|入力)"
+        r"|(?:登録|追加).{0,10}(?:教材|学習内容|学習タスク|テーマ)|(?:教材|テーマ)(?:って何|とは)",
         text,
     ) or ("学習タスク" in text and "学習設定" in text):
         return GuideTopic.TARGET
@@ -525,7 +533,7 @@ def guide_topic(
         if "今日" in text or "本日" in text:
             return GuideTopic.TODAY_MISSING
         return GuideTopic.PLAN_ERROR
-    if _REFERENCE.search(text):
+    if is_guide_reference(text):
         return previous or pending or GuideTopic.UNKNOWN
     if re.search(
         r"ボタン.{0,12}(?:見つから|見当たら|出ない|押せな|ない)|使い方|操作方法|操作手順|学習設定|Manasukeの画面",
@@ -548,30 +556,18 @@ def guide_topic(
 
 
 def _time_steps(mode: PlanningTimeMode | None) -> str:
+    save = "保存だけなら「設定だけ保存する」、反映するなら「保存して計画を作り直す」を選んでね。計画がまだないときは「変更を保存」で進めるよ。"
     if mode == PlanningTimeMode.DETAILED:
         return (
-            f"今は時刻つきの計画を作る設定だよ。{_TIME_SETTINGS}で、勉強できる時間帯を登録しよう。\n\n"
-            "- **毎週同じ時間**なら「毎週の学習時間」で入力して「変更を保存」。\n"
-            "- **特定の日だけ**なら「日付ごとの時間調整」で「＋ 時間を登録」。"
-            "「学習できる時間」を選んで「時間を登録」。"
+            f"{_TIME_SETTINGS}の「変更」を開いてね。\n\n"
+            f"曜日ごとの設定は「{WEEKLY_TIME_LABEL}」、日付を指定するなら「その日だけの変更」で入力してね。\n\n{save}"
         )
     if mode == PlanningTimeMode.DAILY_TARGET:
-        return (
-            "今は1日の勉強時間を目安にする設定だよ。\n\n"
-            f"{_TIME_SETTINGS}で「{WEEKDAY_TARGET_LABEL}」と「{WEEKEND_TARGET_LABEL}」を入力し、「{SAVE_TIME_MODE_LABEL}」を押してね。"
-        )
+        return f"{_TIME_SETTINGS}の「変更」で「{WEEKDAY_TARGET_LABEL}」と「{WEEKEND_TARGET_LABEL}」を入力してね。\n\n{save}"
     if mode == PlanningTimeMode.UNSPECIFIED:
-        return (
-            f"「{TIME_MODE_LABELS[mode]}」が選ばれているよ。時間帯や1日の目安は入力しなくて大丈夫。\n\n"
-            f"方式を変えるときは{_TIME_SETTINGS}で選び直して「{SAVE_TIME_MODE_LABEL}」を押してね。"
-        )
-    return (
-        "どんな計画を作りたいかで、3つの方式から選ぼう。\n\n"
-        f"- **何時から勉強するか決めたい**\n  「{TIME_MODE_LABELS[PlanningTimeMode.DETAILED]}」を選び、時間帯を登録する。\n"
-        f"- **1日の勉強量だけ決めたい**\n  「{TIME_MODE_LABELS[PlanningTimeMode.DAILY_TARGET]}」を選び、平日・休日の目安を分で入力する。\n"
-        f"- **時間は決めたくない**\n  「{TIME_MODE_LABELS[PlanningTimeMode.UNSPECIFIED]}」を選ぶ。時間の入力は不要。\n\n"
-        f"{_TIME_SETTINGS}で選び、「{SAVE_TIME_MODE_LABEL}」を押してね。"
-    )
+        return f"「{TIME_MODE_LABELS[mode]}」が選ばれているよ。勉強時間を決めたいときは{_TIME_SETTINGS}の「変更」を開いてね。"
+    options = "\n".join(f"- {label}" for label in TIME_MODE_LABELS.values())
+    return f"{_NO_MODE}\n\n{options}"
 
 
 def _has_time(db_path: Path, participant_id: str, now: datetime) -> bool:
@@ -589,19 +585,20 @@ def _record_guide(
     status: PlanVersionStatus | None,
     targets: dict[int, StudyTarget],
 ) -> GuideReply:
-    introduction = "勉強した結果をマナに送ってね。"
-    if status is not None and status.active_plan is None:
-        introduction = "まだ使える計画がないよ。計画が始まったら、結果を記録しよう。"
+    before_plan = (
+        "計画が始まったら、勉強した結果を記録できるよ。\n\n"
+        if status is not None and status.active_plan is None else ""
+    )
 
     if topic == GuideTopic.RECORD:
         return GuideReply(
-            introduction
-            + "\n\nたとえば予定どおり終わったら、`/完了 数学ワーク` と送るよ（数学ワークは例）。"
-            "\n\n予定が1件に決まり、必要な入力がそろえばその場で保存するよ。"
-            "選択欄が出たら、予定を選んで「記録を保存」を押してね。"
-            f"\n\n予定から選ぶなら「{PLAN_PAGE}」で「{SELECT_TASK_LABEL}」を押してね。"
-            f"連続する予定をまとめて記録するなら「{SELECT_GROUP_LABEL}」を選び、結果を送ってから「まとめて記録を保存」を押してね。"
-            "\n\n結果に合う項目を選ぶと、送り方を確認できるよ。",
+            before_plan
+            + "「数学ワーク」は例だよ。自分の勉強の名前に変えて送ってね。\n\n"
+            "- 予定を全部終えたら `/完了 数学ワーク`\n"
+            "- 途中までできたら `/完了 数学ワーク 15ページまで`\n\n"
+            "予定が一つに決まり、必要な入力がそろうと、その場で保存されるよ。"
+            "入力する画面が出たら、内容を確認して「記録を保存」を押してね。"
+            f"\n\n「{PLAN_PAGE}」で「{SELECT_TASK_LABEL}」を押して、予定を先に選ぶこともできるよ。",
             _PLAN_LINK,
             _RECORD_TOPICS,
         )
@@ -613,29 +610,26 @@ def _record_guide(
             "/完了",
         ),
         GuideTopic.PARTIAL: (
-            "途中まで進んだときに使うよ。教材なら、最後に終えた位置を伝えてね。",
-            "/途中まで 数学ワーク 15ページまで",
-            "/途中まで",
-        ),
-        GuideTopic.NOT_DONE: (
-            "予定の勉強に取り組めなかったときに使うよ。",
-            "/未着手 数学ワーク",
-            "/未着手",
+            "最後に終えたページや問題の番号を教えてね。",
+            "/完了 数学ワーク 15ページまで",
+            "/完了",
         ),
     }
+    if topic == GuideTopic.NOT_DONE:
+        return GuideReply("取り組んでいない予定は、記録なしのまま計画を作り直せるよ。",
+                          _PLAN_LINK, (GuideTopic.REPLAN, GuideTopic.INDEX))
     description, example, command = examples[topic]
-    if status is not None and status.active_plan is None:
-        description = introduction + "\n\n" + description
     theme_note = (
-        "\n\n時間の目標があるテーマは、取り組んだ分数も入力してね。"
+        "\n\n時間を聞かれたら、実際に勉強した時間を分で入れてね。"
         if status is None
         or any(t.kind == StudyTargetKind.THEME for t in targets.values())
         else ""
     )
     return GuideReply(
-        f"{description}\n\n**入力例**（数学ワークは仮の名前）\n\n`{example}`\n\n"
-        "予定が1件に決まり、入力がそろえばその場で保存するよ。"
-        f"選択欄が出たら、確認して「記録を保存」。{theme_note}",
+        f"{before_plan}{description}\n\n例 `{example}`\n"
+        "「数学ワーク」は自分の勉強の名前に変えて送ってね。"
+        "\n\n予定が一つに決まり、必要な入力がそろうと、その場で保存されるよ。"
+        f"入力する画面が出たら、内容を確認して「記録を保存」を押してね。{theme_note}",
         topics=(GuideTopic.RECORD, GuideTopic.INDEX),
         draft_command=command,
     )
@@ -681,8 +675,8 @@ def guide_reply(
         return GuideReply("どの使い方を知りたい？", topics=_INDEX_TOPICS)
     if topic == GuideTopic.MANA:
         return GuideReply(
-            "画面右下の「マナに聞く」を押すと、マナにメッセージを送れるよ。"
-            "下から知りたい使い方を選んでね。",
+            "画面右下の「マナに聞く」を押すと、マナが開くよ。"
+            f"下の入力欄に「{QUESTION_EXAMPLE}」のように書いて、右の矢印を押すとメッセージを送れるよ。",
             topics=_MANA_TOPICS,
         )
     if topic == GuideTopic.MANA_COMMANDS:
@@ -691,11 +685,11 @@ def guide_reply(
             for command, description in command_details.items()
         )
         return GuideReply(
-            "「コマンド」を押すか、入力欄で `/` と打ってね。候補を選ぶと入力欄に入るよ。"
-            "必要な名前や進捗を加えて、確認してから送ろう。\n\n"
+            "入力欄のすぐ上にある「コマンド」を押してね。入力欄に `/` と打っても候補が出るよ。"
+            "使いたいものを選ぶと、入力欄に入るよ。\n\n"
             f"{commands}\n\n"
-            "たとえば `/完了 数学ワーク` のように送るよ（教材名は例）。"
-            "予定が1件に決まり、入力がそろえばその場で記録するよ。",
+            "勉強を記録するときは、`/完了 数学ワーク` のように、自分の勉強の名前を足して送ってね。"
+            "予定が一つに決まり、必要な入力がそろうと、その場で保存されるよ。",
             topics=(
                 GuideTopic.RECORD,
                 GuideTopic.CORRECT,
@@ -705,26 +699,32 @@ def guide_reply(
         )
     if topic == GuideTopic.MANA_ADVICE:
         return GuideReply(
-            "自分の学習計画や記録をもとに、何から取り組むか、どう進めるかを相談できるよ。"
-            "\n\n**相談の例**（教材名は例）\n"
+            "何から始めるか、どう進めるか迷ったら、マナに聞いてね。"
+            "いつの、どの勉強かを書くと、予定や記録を見ながら相談できるよ。"
+            "\n\n**相談の例**\n"
             "- 今日の予定の数学ワーク、疲れて全部できそうにない\n"
             "- 今日の実績を振り返って、次にどう活かせばいい？\n\n"
-            "日付やタスク名を伝えると相談しやすいよ。AI相談には利用回数の上限があるよ。",
+            "AIに相談できる回数には上限があるよ。",
             topics=(GuideTopic.TODAY, GuideTopic.MANA, GuideTopic.INDEX),
         )
     if topic == GuideTopic.MANA_REFLECTION:
         return GuideReply(
-            "勉強が終わったら「振り返る」と送ってね。マナが今日の気づきや、次に活かせそうなことを聞くよ。"
-            "\n\n「今日はここまで」と送ったり、勉強の記録を終えたりしたときに案内が出ることもあるよ。"
-            "案内が出たときは「今は振り返らない」も選べるよ。",
+            "1. ホームの「今日を振り返る」か、マナの「今日の振り返り」を押す。"
+            "「振り返る」と送っても始められるよ。\n"
+            "2. マナの質問に、気づいたことをひとこと返す。例「先に例題を見たら解きやすかった」\n"
+            "3. 終わりたいときは「終了する」を押す。質問に答える前でも終われるよ。"
+            "「もう少し振り返る」が出たら、続けられるよ。\n\n"
+            "「今日はここまで」と送ったあとなどに案内が出ることもあるよ。"
+            "見送るなら「今は振り返らない」を押してね。\n\n"
+            "工夫を残すなら「勉強の工夫を覚える」で「保存する」を選んでね。"
+            "保存した工夫は「過去の記録」で見たり、直したり、消したりできるよ。",
             topics=(GuideTopic.MANA_ADVICE, GuideTopic.MANA, GuideTopic.INDEX),
         )
     if topic == GuideTopic.MANA_REMAINDER:
         return GuideReply(
-            "途中まで・未着手の記録をしたあと、残りの勉強を調整できる場合があるよ。\n\n"
-            "1. 「残りを調整する」が出たら押す。\n"
-            "2. 「今日もう少し進める」や「別の日に回す」などから選ぶ。\n"
-            "3. 変更案が出たら確認して「反映する」。取りやめるなら「キャンセル」。",
+            "1. 途中までできたと記録したあと、「残りを調整する」が出たら押す。\n"
+            "2. 「今日もう少し進める」や「別の日に回す」などから選ぶ。日付を聞かれたら「明日」のように送る。\n"
+            "3. 新しい予定が出たら、内容を見て「反映する」を押す。やめるなら「キャンセル」を押す。",
             topics=(
                 GuideTopic.RECORD,
                 GuideTopic.SCHEDULE_EDIT,
@@ -733,52 +733,29 @@ def guide_reply(
             ),
         )
     if topic == GuideTopic.TARGET:
-        return GuideReply(
-            f"{_REGISTER}\n\n"
-            "1. 問題集など、ページや問題番号で進むものは「教材」。英作文の練習などは「テーマ」を選ぶ。\n"
-            "2. 学習タスク名を入力。教材なら「学習単位」「開始位置」「終了位置」も選ぶ。\n"
-            "3. 「学習タスクを登録」を押す。",
-            _TARGET_LINK,
-            (GuideTopic.TIME, GuideTopic.INDEX),
-        )
+        return GuideReply(addition_instructions(), _ADD_LINK, (GuideTopic.TIME, GuideTopic.INDEX))
     if topic == GuideTopic.GOAL:
         return GuideReply(
-            f"テスト日など、終わらせたい期限があれば{_TARGET_SETTINGS}で「達成期限を設定する」を選んでね。期限なしでも登録できるよ。"
-            "\n\n登録済みのタスクは「✏️ 登録済みの学習タスクを編集」から選んで、変更を保存しよう。",
+            f"{_TARGET_SETTINGS}で、期限を変えたい学習内容の「編集」を押してね。「いつまでに終わらせたいですか？」で選べるよ。"
+            "期限を外すには日付欄を空にして保存しよう。",
             _TARGET_LINK,
         )
     if topic == GuideTopic.POLICY:
         return GuideReply(
-            f"通常・最低ラインの入力は不要だよ。{_TIME_SETTINGS}で勉強時間の決め方を選んでね。",
-            _TIME_LINK,
-            (GuideTopic.TIME, GuideTopic.INDEX),
+            f"通常・最低の回数は入力不要だよ。1日の勉強時間を決めたいときは{_TIME_SETTINGS}を開いてね。",
+            _TIME_LINK, (GuideTopic.TIME, GuideTopic.INDEX),
         )
     if topic == GuideTopic.ARCHIVE:
-        location = f"「{SETTINGS_PAGE}」→「{SETTINGS_TABS['archive']}」"
-        restore = re.search(
-            r"戻[しす]|復元(?:したい|する|方法|でき)|/help\s+復元", message
-        )
-        archive = re.search(r"アーカイブ(?:したい|する|方法)|対象から外", message)
-        if restore:
+        if re.search(r"戻[しす]|復元|(?<!・)再開", message):
             return GuideReply(
-                f"また使いたいタスクは、{location}を開いてね。"
-                "\n\n「アーカイブ済み」で対象を探して「復元」を押そう。"
-                "\n\n次回の計画作成・再計画から使えるようになるよ。関連する目標の設定も必要に応じて確認してね。",
-                _ARCHIVE_LINK,
-            )
-        if archive:
-            return GuideReply(
-                f"使わなくなったタスクは、{location}でしまえるよ。"
-                "\n\n「学習中」で対象を選び、「アーカイブ」→「アーカイブする」。"
-                "\n\n勉強の記録は残るよ。次回の計画作成・再計画から対象外になり、関連する有効な目標もアーカイブされるよ。",
+                f"{_TARGET_SETTINGS}の「{PAUSED_CONTENTS_LABEL}」で学習内容の「再開」を押してね。"
+                "休止中の目標は計画に含まれないよ。",
                 _ARCHIVE_LINK,
             )
         return GuideReply(
-            f"使わないタスクをしまったり、戻したりできるよ。{location}を開いてね。\n\n"
-            "- **しまう**　「学習中」で「アーカイブ」→「アーカイブする」。\n"
-            "- **戻す**　「アーカイブ済み」で「復元」。\n\n"
-            "勉強の記録は残るよ。変更は次の計画作成・再計画で反映されるよ。",
-            _ARCHIVE_LINK,
+            f"{_TARGET_SETTINGS}で、休みたい学習内容の「休止」を押してね。関連する目標も休止するよ。勉強の記録は残るよ。"
+            f"再開するときは「{PAUSED_CONTENTS_LABEL}」を開こう。",
+            _TARGET_LINK,
         )
     if topic == GuideTopic.RECORD_LOCATION:
         return GuideReply(
@@ -793,15 +770,15 @@ def guide_reply(
         return _record_guide(topic, status=status, targets=targets)
     if topic == GuideTopic.CORRECT:
         prefix = (
-            "この予定はもう記録済みだよ。直すなら、次の手順で進めよう。\n\n"
+            "この予定には、すでに記録があるよ。\n\n"
             if error == StudyResultAlreadyExistsError
-            else "間違えて記録したときは、次の手順で直せるよ。\n\n"
+            else ""
         )
         return GuideReply(
-            prefix + f"1. チャットで `{correction_command}` を送る。\n"
-            "2. 直したい記録を選んで、結果を入力し直す。\n"
-            "3. 「この内容で記録を訂正する」にチェックして「訂正を保存」。\n\n"
-            "同じ教材で後の予定も記録済みだと、訂正できないことがあるよ。",
+            prefix + f"1. マナに `{correction_command}` と送る。\n"
+            "2. 直したい記録を選び、正しい結果を入れる。\n"
+            "3. 「この内容で記録を訂正する」にチェックを入れ、「訂正を保存」を押す。\n\n"
+            "同じ教材で後の予定も記録していると、前の記録を直せないことがあるよ。",
             _RECORDS_LINK,
             draft_command=correction_command,
         )
@@ -814,24 +791,22 @@ def guide_reply(
         )
     if topic == GuideTopic.SCHEDULE_EDIT:
         timing = (
-            "\n   時刻なら「この予定を18時に移して」、長さなら「この予定を15分にして」と送れるよ。"
+            "\n\n勉強を始める時刻は「この予定を18時に移して」、勉強する長さは「この予定を15分にして」と送れるよ。"
             if status
             and status.active_plan
             and status.active_plan.time_mode == PlanningTimeMode.DETAILED
             else ""
         )
         return GuideReply(
-            "予定を別の日に移したいときは、移す予定を選んでマナに伝えてね。\n\n"
             f"1. 「{PLAN_PAGE}」の「7日間の予定」で「{SELECT_TASK_LABEL}」を押す。\n"
-            f"2. 「この予定を明後日に移して」と送る（例）。{timing}\n"
-            "3. 変更案を確認して「反映する」を押す。",
+            "2. マナに「この予定を明日に移して」のように送る。\n"
+            f"3. 新しい予定が出たら、内容を見て「反映する」を押す。{timing}",
             _PLAN_LINK,
         )
     if topic == GuideTopic.REASON:
         return GuideReply(
-            "どの日の、どの勉強をする理由が知りたい？\n\n"
-            "たとえば「なぜ明日に数学ワークをやるの？」と聞いてね。"
-            "計画に保存されている理由を確認するよ。",
+            "どうしてこの予定になったか知りたいときは、どの日の、どの勉強か教えてね。"
+            "\n\n例「なぜ明日に数学ワークをやるの？」",
             _PLAN_LINK,
         )
     if topic == GuideTopic.UNKNOWN:
@@ -848,15 +823,6 @@ def guide_reply(
         return GuideReply("使い方を知りたい？ それとも、今の内容で記録や変更をしたい？")
 
     if topic == GuideTopic.TIME:
-        if status is not None and not any(
-            target.archived_at is None for target in targets.values()
-        ):
-            return GuideReply(
-                f"先に、勉強する教材やテーマを登録しよう。{_REGISTER}\n\n"
-                "登録すると、時刻つき・1日の目安・時間指定なしの3つから選べるようになるよ。",
-                _TARGET_LINK,
-                (GuideTopic.TARGET, GuideTopic.INDEX),
-            )
         settings = ParticipantRepository(db_path).get_time_settings(participant_id)
         return GuideReply(_time_steps(settings.mode if settings else None), _TIME_LINK)
 
@@ -889,7 +855,7 @@ def guide_reply(
     target_exists = any(target.archived_at is None for target in targets.values())
     if topic == GuideTopic.START and not target_exists and targets:
         return GuideReply(
-            f"今は勉強するタスクがないよ。新しく登録するか、以前のタスクを復元しよう。\n\n{_REGISTER}",
+            f"今は計画に入れられる学習内容がないよ。新しく追加するか、休止中の学習を再開しよう。\n\n{_REGISTER}",
             _TARGET_LINK,
             (GuideTopic.ARCHIVE, GuideTopic.INDEX),
         )
@@ -937,29 +903,10 @@ def guide_reply(
                 f"「{PLAN_PAGE}」で「適用予定の学習計画」を確認してね。",
                 _PLAN_LINK,
             )
-        if topic == GuideTopic.REPLAN:
-            blocking = StudyResultRepository(db_path).find_material_unrecorded_started(
-                participant_id=participant_id, now=now
-            )
-            if blocking:
-                examples = "\n".join(
-                    f"- {targets[item.study_target_id].title}（{study_date(item):%m/%d}）"
-                    for item in blocking[:3]
-                    if item.study_target_id in targets
-                )
-                details = (
-                    f"\n\nまだ記録していない予定（一部）\n\n{examples}"
-                    if examples
-                    else ""
-                )
-                return GuideReply(
-                    f"先に教材の勉強結果を記録しよう。記録が入っていない予定が{len(blocking)}件あるよ。"
-                    f"{details}\n\n記録が済んだら、もう一度「再計画」を試してね。",
-                    topics=(GuideTopic.RECORD, GuideTopic.INDEX),
-                )
         if error == MaterialUnrecordedBlockError:
             return GuideReply(
-                f"今は再計画に必要な記録がそろっているよ。「{PLAN_PAGE}」の「再計画」からもう一度試してね。",
+                f"「{PLAN_PAGE}」の「計画を作り直す」を開いてね。終えた予定だけ記録できるよ。"
+                "選ばずに「そのまま計画を作り直す」でも進めるよ。",
                 _PLAN_LINK,
             )
         if topic == GuideTopic.PLAN_ERROR and not re.search(
@@ -972,29 +919,31 @@ def guide_reply(
             label = "現在の学習計画" if status.active_plan else "適用予定の学習計画"
             text = f"計画はもうできているよ。「{PLAN_PAGE}」の「{label}」で確認してね。"
             if topic == GuideTopic.PLAN_ERROR:
-                text = "すでに計画があるので、新しく作るボタンは表示されないよ。作り直すには「再計画」を使ってね。"
+                text = "すでに計画があるので、新しく作るボタンは表示されないよ。作り直すには「計画を作り直す」を使ってね。"
             if status.next_plan:
                 text += f"\n\n次の計画は{format_datetime(status.next_plan.effective_from)}から使えるよ。"
-            if status.active_has_changes or status.next_has_changes:
-                text += "\n\n学習設定を変更しているよ。新しい設定で計画を作り直すなら「再計画」を使ってね。"
+            if status.unreflected_changes:
+                text += "\n\n変更が計画に反映されていないよ。「変更を反映して計画を作り直す」を押せるよ。"
             return GuideReply(text, _PLAN_LINK, (GuideTopic.REPLAN, GuideTopic.INDEX))
+        label = "変更を反映して計画を作り直す" if status.unreflected_changes else "計画を作り直す"
         text = (
-            f"「{PLAN_PAGE}」で「再計画」を開いてね。\n\n"
+            f"「{PLAN_PAGE}」で「{label}」を押してね。\n\n"
             "- **今から**　これからの予定を作り直す。\n"
             "- **明日から**　今日の予定を残して作り直す。\n\n"
-            "どちらかを選んで「再計画を実行」を押そう。"
+            "記録し忘れた勉強があれば、終えた予定を選んで一緒に記録できるよ。"
+            "選ばずに進むときは「そのまま計画を作り直す」を押そう。"
         )
         if status.next_plan:
             text += f"\n\n次の計画は{format_datetime(status.next_plan.effective_from)}から使えるよ。"
-        if status.active_has_changes or status.next_has_changes:
-            text += "\n\n保存した学習設定の変更も、新しい計画に反映されるよ。"
+        if status.unreflected_changes:
+            text += "\n\n保存した変更は新しい計画に反映されるよ。"
         return GuideReply(text, _PLAN_LINK)
 
     if not target_exists:
         lead = (
-            "計画に使える学習タスクがないよ。まず、勉強する教材やテーマを登録しよう。"
+            "計画の対象がないよ。まず、勉強する内容を追加しよう。"
             if topic == GuideTopic.PLAN_ERROR
-            else "まず、勉強したい教材やテーマを登録しよう。"
+            else "まず、勉強したいことを追加しよう。"
         )
         return GuideReply(
             f"{lead}\n\n{_REGISTER}",
@@ -1012,9 +961,9 @@ def guide_reply(
     )
     if "mode" in missing:
         lead = (
-            "時間設定モードがまだ保存されていないよ。"
+            "計画の作り方を決めよう。"
             if topic == GuideTopic.PLAN_ERROR
-            else "学習タスクは登録済みだよ。次は勉強時間の決め方を選ぼう。"
+            else "学習内容は追加されているよ。次は勉強できる時間を設定しよう。"
         )
         return GuideReply(
             f"{lead}\n\n{_NO_MODE}",

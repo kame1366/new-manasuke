@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 from typing import Mapping
 
@@ -18,9 +19,6 @@ from repositories.plan_generation_attempt_repository import (
 from services.plan_generation_logging import (
     get_plan_generation_logger,
 )
-from services.study_result_service import (
-    StudyResultService,
-)
 
 
 class PlanGenerationApplicationService:
@@ -35,20 +33,16 @@ class PlanGenerationApplicationService:
         self,
         *,
         db_path: str | Path,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._db_path = Path(
             db_path
         )
+        self._clock = clock
 
         self._logger = (
             get_plan_generation_logger(
                 self._db_path
-            )
-        )
-
-        self._study_result_service = (
-            StudyResultService(
-                db_path=self._db_path
             )
         )
 
@@ -70,6 +64,7 @@ class PlanGenerationApplicationService:
         participant_id: str,
         operation_type: PlanOperationType,
         now: datetime,
+        expected_state: tuple[int, int] | None = None,
     ):
         ensure_aware(
             now
@@ -82,17 +77,6 @@ class PlanGenerationApplicationService:
         )
 
         try:
-            if operation_type in {
-                PlanOperationType.REPLAN_NOW,
-                PlanOperationType.REPLAN_TOMORROW,
-            }:
-                self._study_result_service.assert_replan_ready(
-                    participant_id=(
-                        participant_id
-                    ),
-                    now=now,
-                )
-
             result = self._generate_impl(
                 participant_id=(
                     participant_id
@@ -101,6 +85,7 @@ class PlanGenerationApplicationService:
                     operation_type
                 ),
                 now=now,
+                expected_state=expected_state,
             )
         except Exception as exc:
             self._logger.error("plan_generation_failed operation_type=%s error_type=%s",
@@ -151,6 +136,7 @@ class PlanGenerationApplicationService:
         participant_id: str,
         operation_type: PlanOperationType,
         now: datetime,
+        expected_state: tuple[int, int] | None = None,
     ):
         """
         ここには10/12までに作成した
@@ -169,7 +155,7 @@ class PlanGenerationApplicationService:
 
         pipeline = (
             PlanGenerationPipelineService(
-                db_path=self._db_path
+                db_path=self._db_path, clock=self._clock,
             )
         )
 
@@ -181,6 +167,7 @@ class PlanGenerationApplicationService:
                 operation_type
             ),
             now=now,
+            expected_state=expected_state,
         )
 
     def get_active_attempt(
@@ -194,6 +181,11 @@ class PlanGenerationApplicationService:
         )
         return repository.get_current_in_progress(
             participant_id
+        )
+
+    def discard_outdated_decision(self, *, participant_id: str, now: datetime) -> bool:
+        return PlanGenerationAttemptRepository(self._db_path).discard_outdated_decision(
+            participant_id=participant_id, now=now,
         )
 
     def list_goals_for_decision(
@@ -225,7 +217,7 @@ class PlanGenerationApplicationService:
         )
 
         pipeline = PlanGenerationPipelineService(
-            db_path=self._db_path
+            db_path=self._db_path, clock=self._clock,
         )
 
         try:
@@ -245,6 +237,6 @@ class PlanGenerationApplicationService:
             PlanGenerationPipelineService,
         )
 
-        return PlanGenerationPipelineService(db_path=self._db_path).resume_scheduling(
+        return PlanGenerationPipelineService(db_path=self._db_path, clock=self._clock).resume_scheduling(
             participant_id=participant_id, attempt_id=attempt_id, now=now
         )

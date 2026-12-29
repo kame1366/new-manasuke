@@ -51,7 +51,7 @@ def test_missing_saved_policy_uses_nonconstraining_default(
 
     assert len(source.learning_policies) == 1
     policy = source.learning_policies[0]
-    assert policy.purpose == "英作文"
+    assert policy.purpose == ""
     assert policy.policy_priority == Importance.MEDIUM
     assert policy.normal_minutes == 0
     assert policy.minimum_minutes == 0

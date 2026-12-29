@@ -54,3 +54,16 @@ def save_item_reason(connection, item_id, reason):
             "INSERT INTO plan_item_reasons VALUES (?, ?, ?)",
             (item_id, reason, item_signature(row)),
         )
+
+
+def save_reflection_method(connection, owner, item_id, method) -> None:
+    insight_id, version = method
+    connection.execute("""
+        INSERT INTO plan_reflection_methods(plan_item_id, insight_id, insight_version, participant_id)
+        SELECT pi.id, i.id, i.version, i.participant_id FROM reflection_insights i
+        JOIN reflection_preferences rp ON rp.participant_id = i.participant_id AND rp.enabled = 1
+        JOIN plan_items pi ON pi.id = ? AND pi.study_target_id = i.target_id
+        JOIN plans p ON p.id = pi.plan_id AND p.participant_id = i.participant_id
+        JOIN study_targets t ON t.id = pi.study_target_id AND t.participant_id = p.participant_id
+        WHERE i.participant_id = ? AND i.id = ? AND i.version = ? AND t.archived_at IS NULL
+    """, (item_id, owner, insight_id, version))

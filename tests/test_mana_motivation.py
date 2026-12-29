@@ -185,14 +185,14 @@ def test_existing_database_backfills_silently_and_keeps_today_event(tmp_path):
     previous = tmp_path / "migrations"
     previous.mkdir()
     for migration in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
-        if not migration.name.startswith("017_"):
+        if not migration.name.startswith(("017_", "018_", "019_", "020_")):
             (previous / migration.name).write_bytes(migration.read_bytes())
     db = tmp_path / "before.db"
     assert run_migrations(db, previous)[-1] == 16
     history = History(db)
     for days_ago in range(1, 30):
         history.legacy_result(history.item(_DAY - timedelta(days=days_ago)))
-    assert run_migrations(db) == [17]
+    assert run_migrations(db) == [17, 18, 19, 20]
     assert run_migrations(db) == []
 
     item = history.item(_DAY)

@@ -38,15 +38,14 @@ def user_message_for_exception(
     if isinstance(exc, SchedulingFailedError):
         return str(exc)
     if isinstance(exc, UserModifiedConflictError):
-        return "固定予定を現在の学習設定で引き継げません。予定や学習タスクを見直してください。"
+        return "変更した予定を今の条件で引き継げません。予定や学習内容を見直してください。"
 
     if isinstance(
         exc,
         MaterialUnrecordedBlockError,
     ):
         return (
-            "まだ実績が入力されていない教材学習があります。"
-            "チャットから結果を記録して再計画するか、「計画をクリア」から新しく作成できます。"
+            "完了を記録する予定を選べます。未記録のまま作り直すこともできます。"
         )
 
     if isinstance(
@@ -54,8 +53,8 @@ def user_message_for_exception(
         AttemptAlreadyRunningError,
     ):
         return (
-            "現在、学習計画を生成しています。"
-            "同時に複数の計画生成はできません。"
+            "学習計画を作成しています。"
+            "作成状況を学習計画で確認してください。"
         )
 
     if isinstance(
@@ -65,7 +64,7 @@ def user_message_for_exception(
         return (
             "選択した期限条件では計画を作成できませんでした。"
             + exc.details
-            + "目標の期限条件を見直すか、学習設定を調整してください。"
+            + "期限の条件を選び直すか、学習内容・勉強できる時間を見直してください。"
         )
 
     if isinstance(
@@ -99,7 +98,7 @@ def user_message_for_exception(
         PlanningDataChangedError,
     ):
         return (
-            "操作中に学習設定が変更されました。"
+            "他の操作で学習内容・時間設定・計画のいずれかが変更されました。"
             "最新の状態を読み込み直して、もう一度試してください。"
         )
 
@@ -128,12 +127,12 @@ def user_message_for_exception(
     if isinstance(exc, AITargetCoverageError):
         names = [target_names[target_id] for target_id in exc.missing_target_ids
                  if target_names and target_id in target_names]
-        missing = f"未配分の学習タスクは「{'、'.join(names)}」です。" if names else ""
+        missing = f"予定を割り当てられなかった学習内容は「{'、'.join(names)}」です。" if names else ""
         return (
-            "全学習タスクを1週間に1回以上配置できる計画案を取得できませんでした。"
+            "すべての学習内容に予定を割り当てる計画を作れませんでした。"
             + missing
             + ("既存の計画を保持しています。" if has_existing_plan else "")
-            + "学習設定の「学習タスク」や「学習できる時間」を見直して、もう一度計画を作成してください。"
+            + "学習内容や勉強できる時間を見直し、もう一度お試しください。"
         )
 
     if isinstance(

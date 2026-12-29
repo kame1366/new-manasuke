@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,10 @@ from domain.models import ParticipantTimeSettings
 from domain.time_rules import (
     to_db_utc,
 )
+
+
+class TimeSettingsConflictError(RuntimeError):
+    pass
 
 
 class ParticipantRepository:
@@ -63,6 +68,8 @@ class ParticipantRepository:
         mode: PlanningTimeMode,
         daily_target_minutes: int | None,
         weekend_target_minutes: int | None = None,
+        expected_version: int | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         if not isinstance(mode, PlanningTimeMode):
             raise DomainValidationError("invalid planning time mode")
@@ -85,22 +92,23 @@ class ParticipantRepository:
         if weekend_target_minutes is None:
             weekend_target_minutes = daily_target_minutes
 
-        with transaction(self._db_path) as connection:
-            cursor = connection.execute(
+        with (transaction(self._db_path) if connection is None else nullcontext(connection)) as conn:
+            cursor = conn.execute(
                 """
                 UPDATE participants
                 SET planning_time_mode = ?,
                     daily_target_minutes = COALESCE(?, daily_target_minutes),
                     weekend_target_minutes = COALESCE(?, weekend_target_minutes),
                     planning_data_version = planning_data_version + 1
-                WHERE id = ?
+                WHERE id = ? AND (? IS NULL OR planning_data_version = ?)
                 """,
-                (mode.value, daily_target_minutes, weekend_target_minutes, participant_id),
+                (mode.value, daily_target_minutes, weekend_target_minutes,
+                 participant_id, expected_version, expected_version),
             )
             if cursor.rowcount != 1:
-                raise DomainValidationError(
-                    f"participant not found: {participant_id}"
-                )
+                if expected_version is not None:
+                    raise TimeSettingsConflictError("他の操作で変更されました。最新の時間設定を開き直してください。")
+                raise DomainValidationError(f"participant not found: {participant_id}")
 
     def create(
         self,

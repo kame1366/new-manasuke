@@ -16,13 +16,30 @@ from domain.time_rules import to_jst
 from services.remaining_study_service import study_date
 
 TIME_MODE_LABELS = {
-    PlanningTimeMode.DETAILED: "ちゃんと時間を設定する",
-    PlanningTimeMode.DAILY_TARGET: "1日何時間勉強するかだけ指定する",
-    PlanningTimeMode.UNSPECIFIED: "時間について何も聞かない",
+    PlanningTimeMode.DETAILED: "時間帯まで決める",
+    PlanningTimeMode.DAILY_TARGET: "1日の勉強時間を指定する",
+    PlanningTimeMode.UNSPECIFIED: "時間を指定せずに計画を作る",
 }
-WEEKDAY_TARGET_LABEL = "平日の学習目安（分）"
-WEEKEND_TARGET_LABEL = "休日（土日）の学習目安（分）"
-SAVE_TIME_MODE_LABEL = "時間設定を保存"
+TIME_MODE_EXAMPLES = {
+    PlanningTimeMode.DETAILED: (
+        "曜日と時間帯を指定",
+        "月曜 17:00〜17:30 数学 p.20〜25／17:30〜18:00 英単語 1〜30番",
+    ),
+    PlanningTimeMode.DAILY_TARGET: (
+        "平日・休日の1日の目安を指定",
+        "月曜（目安60分） 数学 p.20〜25／英単語 1〜30番",
+    ),
+    PlanningTimeMode.UNSPECIFIED: (
+        "勉強する内容を日ごとに割り当て",
+        "月曜 数学 p.20〜25／英単語 1〜30番",
+    ),
+}
+UNREFLECTED_CHANGES = "変更内容が計画に反映されていません"
+REVIEW_CHANGED_PLAN = "変更を反映して計画を作り直す"
+WEEKLY_TIME_LABEL = "毎週の時間帯"
+WEEKDAY_TARGET_LABEL = "平日の1日の勉強時間（分）"
+WEEKEND_TARGET_LABEL = "休日（土日）の1日の勉強時間（分）"
+SAVE_TIME_MODE_LABEL = "変更を保存"
 
 
 def has_available_time(

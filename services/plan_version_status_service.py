@@ -25,6 +25,12 @@ class PlanVersionStatus:
     active_plan: Plan | None
     next_plan: Plan | None
     future_plans: tuple[Plan, ...] = ()
+    latest_saved_id: int = 0
+
+    @property
+    def unreflected_changes(self) -> bool:
+        latest = self.future_plans[-1] if self.future_plans else self.next_plan or self.active_plan
+        return latest is not None and latest.source_planning_data_version != self.current_version
 
     @property
     def active_has_changes(self) -> bool:
@@ -130,6 +136,7 @@ class PlanVersionStatusService:
             active_plan=active_plan,
             next_plan=future_plans[0] if future_plans else None,
             future_plans=tuple(future_plans),
+            latest_saved_id=max((plan.id for plan in plans), default=0),
         )
 
     def list_time_conflicts(

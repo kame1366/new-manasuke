@@ -8,7 +8,7 @@ import streamlit as st
 from domain.time_rules import now_jst
 from ui.chat import render_chat
 from ui.dashboard import render_dashboard
-from ui.navigation import HOME_PAGE, render_navigation
+from ui.navigation import HOME_PAGE, has_unsaved_learning_changes, render_navigation
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import (
     authenticate,
@@ -35,7 +35,8 @@ if is_authenticated():
     )
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="small"):
         st.title(HOME_PAGE, width="content")
-        signing_out = st.button("ログアウト", key="home-logout", type="tertiary", icon=":material/logout:")
+        logout_label = "ログアウト（未保存の変更を破棄）" if has_unsaved_learning_changes() else "ログアウト"
+        signing_out = st.button(logout_label, key="home-logout", type="tertiary", icon=":material/logout:")
     if signing_out:
         try:
             logout()
@@ -85,8 +86,8 @@ else:
                         password=password,
                     )
                 except sqlite3.Error:
-                    logging.getLogger(__name__).exception("Account authentication failed")
-                    st.error("ログイン処理に失敗しました。運営者に連絡してください。")
+                    logging.getLogger(__name__).warning("Account authentication database unavailable")
+                    st.error("一時的にログインできません。時間をおいて再度ログインしてください。")
                 else:
                     if success:
                         st.rerun()
@@ -132,9 +133,9 @@ else:
                     except ValueError as exc:
                         st.error(str(exc))
                     except sqlite3.Error:
-                        logging.getLogger(__name__).exception("Account registration failed")
+                        logging.getLogger(__name__).warning("Account registration database unavailable")
                         st.error(
-                            "アカウントを作成できませんでした。入力内容を確認してください。"
+                            "一時的にアカウントを作成できません。時間をおいて再度お試しください。"
                         )
                     else:
                         st.rerun()

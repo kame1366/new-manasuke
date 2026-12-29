@@ -2,36 +2,56 @@ import streamlit as st
 from streamlit_navigation_bar import st_navbar
 
 HOME_PAGE = "ホーム"
-SETTINGS_PAGE = "学習設定"
+CONTENTS_PAGE = "学習内容"
+PAUSED_CONTENTS_LABEL = "休止中"
 PLAN_PAGE = "学習計画"
 RECORDS_PAGE = "過去の記録"
 
 PAGE_TARGETS = {
     HOME_PAGE: "app.py",
-    SETTINGS_PAGE: "pages/01_learning_settings.py",
+    CONTENTS_PAGE: "pages/01_learning_settings.py",
     PLAN_PAGE: "pages/02_plan.py",
     RECORDS_PAGE: "pages/03_today_and_results.py",
 }
 
-SETTINGS_TABS = {
-    "targets": "学習タスク",
-    "time": "学習できる時間",
-    "archive": "アーカイブ・復元",
-}
+SECTION_PAGES = {"targets": CONTENTS_PAGE, "archive": CONTENTS_PAGE, "time": PLAN_PAGE}
+LEGACY_SETTINGS_PAGE = "学習設定"
 
 
 def open_settings(
-    participant_id: str, section: str, *, current_page: str | None = None
+    participant_id: str, section: str, *, current_page: str | None = None, setup: bool = False,
 ) -> None:
-    if section not in SETTINGS_TABS:
+    page = SECTION_PAGES.get(section)
+    if page is None:
         return
     st.session_state[f"manasuke_learning_settings_section_{participant_id}"] = section
-    if current_page == SETTINGS_PAGE:
+    if setup:
+        st.session_state[f"plan-setup-{participant_id}"] = True
+    if current_page == page:
         st.rerun()
-    st.switch_page(PAGE_TARGETS[SETTINGS_PAGE])
+    st.switch_page(PAGE_TARGETS[page])
+
+
+def open_plan(participant_id: str, *, current_page: str, review: bool = False) -> None:
+    st.session_state[f"plan-review-{participant_id}"] = review
+    st.session_state[f"plan-page-request-{participant_id}"] = True
+    if current_page == PLAN_PAGE:
+        st.rerun()
+    st.switch_page(PAGE_TARGETS[PLAN_PAGE])
+
+
+def has_unsaved_learning_changes() -> bool:
+    return any(
+        key.startswith("learning-draft:") and key.endswith(":dirty") and st.session_state.get(key)
+        for key in st.session_state
+    )
 
 
 def render_navigation(current_page: str) -> None:
+    # A programmatic page change must not replay the previous navbar selection.
+    if st.session_state.get("navigation-page") != current_page:
+        st.session_state["navigation-visit"] = st.session_state.get("navigation-visit", 0) + 1
+        st.session_state["navigation-page"] = current_page
     selected_page = st_navbar(
         list(PAGE_TARGETS),
         selected=(current_page if current_page in PAGE_TARGETS else None),
@@ -39,7 +59,9 @@ def render_navigation(current_page: str) -> None:
             "nav": {
                 "background-color": "#ffffff",
                 "box-shadow": "0 1px 3px rgba(32, 48, 56, 0.12)",
-                "width": "calc(100% - 4rem)",
+                "width": "100%",
+                "box-sizing": "border-box",
+                "padding-inline": "clamp(0.3rem, 2vw, 2rem)",
             },
             "div": {
                 "max-width": "64rem",
@@ -61,6 +83,7 @@ def render_navigation(current_page: str) -> None:
             },
         },
         adjust=False,
+        key=f"navigation-{st.session_state['navigation-visit']}",
     )
     st.html(
         """
@@ -71,8 +94,38 @@ def render_navigation(current_page: str) -> None:
         div[data-testid="stMainBlockContainer"] {
             padding-top: 0 !important;
         }
+        @media (max-width: 640px) {
+            body:has(section[data-testid="stSidebar"][aria-expanded="false"])
+                [data-testid="stToastContainer"] {
+                top: auto !important;
+                bottom: calc(4.25rem + env(safe-area-inset-bottom, 0px));
+                max-width: calc(100vw - 2rem);
+            }
+            [data-testid="stToast"] {
+                max-width: calc(100vw - 2rem);
+            }
+        }
         </style>
         """
+    )
+
+    if has_unsaved_learning_changes():
+        st.html('<span data-manasuke-unsaved hidden></span>')
+    st.html(
+        """
+        <script>
+        if (!window.manasukeDraftWarning) {
+            window.manasukeDraftWarning = true;
+            window.addEventListener("beforeunload", (event) => {
+                if (document.querySelector("[data-manasuke-unsaved]")) {
+                    event.preventDefault();
+                    event.returnValue = "";
+                }
+            });
+        }
+        </script>
+        """,
+        unsafe_allow_javascript=True,
     )
 
     target = PAGE_TARGETS.get(selected_page)

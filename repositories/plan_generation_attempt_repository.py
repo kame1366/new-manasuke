@@ -57,6 +57,7 @@ class PlanGenerationAttemptRepository:
         operation_type: PlanOperationType,
         now: datetime,
         stale_after: timedelta,
+        expected_state: tuple[int, int] | None = None,
     ) -> PlanGenerationAttempt:
         """
         participant単位で新しいPlan生成Attemptを開始する。
@@ -110,6 +111,14 @@ class PlanGenerationAttemptRepository:
                     "planning_data_version"
                 ]
             )
+
+            if expected_state is not None:
+                latest_id = connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM plans WHERE participant_id = ? AND cleared_at IS NULL",
+                    (normalized_id,),
+                ).fetchone()[0]
+                if expected_state != (current_version, latest_id):
+                    raise PlanningDataChangedError("Plan or settings changed before generation")
 
             existing = connection.execute(
                 """
@@ -375,6 +384,20 @@ class PlanGenerationAttemptRepository:
 
         finally:
             connection.close()
+
+    def discard_outdated_decision(self, *, participant_id: str, now: datetime) -> bool:
+        with transaction(self._db_path) as connection:
+            cursor = connection.execute(
+                """UPDATE plan_generation_attempts
+                   SET status = ?, updated_at = ?, completed_at = ?, error_type = 'PLANNING_DATA_CHANGED'
+                   WHERE participant_id = ? AND status = ? AND stage = ?
+                     AND source_planning_data_version <> (
+                         SELECT planning_data_version FROM participants WHERE id = ?
+                     )""",
+                (AttemptStatus.FAILED.value, to_db_utc(now), to_db_utc(now), participant_id,
+                 AttemptStatus.IN_PROGRESS.value, AttemptStage.AWAITING_GOAL_DECISION.value, participant_id),
+            )
+            return cursor.rowcount > 0
 
     def mark_failed(
         self,

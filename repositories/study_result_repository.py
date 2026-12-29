@@ -141,10 +141,14 @@ class StudyResultRepository:
                     SELECT pi.id, sr.status
                     FROM current_plan AS p
                     JOIN plan_items AS pi ON pi.plan_id = p.id
+                    JOIN study_targets AS st ON st.id = pi.study_target_id AND st.participant_id = ?
                     LEFT JOIN study_results AS sr ON sr.plan_item_id = pi.id
-                        AND sr.participant_id = ?
-                    WHERE p.horizon_end > ? AND pi.is_cancelled = 0
-                      AND (pi.study_date = ? OR (pi.start_at >= ? AND pi.start_at < ?))
+                        AND sr.participant_id = st.participant_id
+                    WHERE p.horizon_end > ? AND pi.is_cancelled = 0 AND st.archived_at IS NULL
+                      AND (pi.study_date = ? OR (pi.study_date IS NULL AND pi.start_at >= ? AND pi.start_at < ?))
+                      AND NOT EXISTS (SELECT 1 FROM plan_items moved
+                                      WHERE moved.plan_id = pi.plan_id AND moved.is_cancelled = 0
+                                        AND moved.origin = 'USER_CREATED' AND moved.carried_from_plan_item_id = pi.id)
                 )
                 UPDATE participants SET last_chat_reflection_offer_date = ?
                 WHERE id = ? AND (last_chat_reflection_offer_date IS NULL
@@ -162,6 +166,13 @@ class StudyResultRepository:
                 ),
             )
             return cursor.fetchone() is not None
+
+    def suppress_reflection_offer(self, *, participant_id: str, day: date) -> None:
+        with transaction(self._db_path) as connection:
+            connection.execute("""
+                UPDATE participants SET last_chat_reflection_offer_date = ?
+                WHERE id = ? AND (last_chat_reflection_offer_date IS NULL OR last_chat_reflection_offer_date < ?)
+            """, (day.isoformat(), participant_id, day.isoformat()))
 
     def get_plan_item(
         self,
@@ -186,6 +197,7 @@ class StudyResultRepository:
                     pi.sequence_in_day,
                     pi.work_description,
                     pi.review_minutes,
+                    pi.study_cycle,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -378,6 +390,7 @@ class StudyResultRepository:
         *,
         participant_id: str,
         now: datetime,
+        include_configured_themes: bool = False,
     ) -> list[PlanItem]:
         """
         現在選択されるPlanについて、
@@ -439,6 +452,7 @@ class StudyResultRepository:
                     pi.sequence_in_day,
                     pi.work_description,
                     pi.review_minutes,
+                    pi.study_cycle,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -453,8 +467,9 @@ class StudyResultRepository:
                   ON sr.plan_item_id = pi.id
                 WHERE pi.plan_id = ?
                   AND st.participant_id = ?
-                  AND st.kind = 'MATERIAL'
+                  AND (st.kind = 'MATERIAL' OR (? AND st.study_cadence IS NOT NULL))
                   AND st.archived_at IS NULL
+                  AND st.completed_at IS NULL
                   AND pi.is_cancelled = 0
                                     AND sr.id IS NULL
                                     AND (
@@ -471,6 +486,7 @@ class StudyResultRepository:
                         plan_row["id"]
                     ),
                     participant_id,
+                    int(include_configured_themes),
                     to_jst(now).date().isoformat(),
                     to_db_utc(
                         now
@@ -594,6 +610,7 @@ class StudyResultRepository:
                         pi.sequence_in_day,
                         pi.work_description,
                     pi.review_minutes,
+                    pi.study_cycle,
                         pi.origin,
                         pi.is_cancelled,
                         pi.cancelled_at,
@@ -657,6 +674,7 @@ class StudyResultRepository:
         record_day: date,
         new_next_position: int | None = None,
         sync_decisions: tuple[ProgressSyncDecision, ...] = (),
+        independent_item_ids: frozenset[int] = frozenset(),
     ) -> tuple[StudyResult, ...]:
         """Save every individual outcome and material progress in one transaction."""
         with study_result_transaction(self._db_path, participant_id, now, record_day=record_day) as connection:
@@ -684,6 +702,18 @@ class StudyResultRepository:
                      result.actual_end_position, result.actual_minutes, timestamp, timestamp),
                 )
                 saved.append(replace(result, id=int(cursor.lastrowid)))
+                if result.plan_item_id in independent_item_ids:
+                    connection.execute("INSERT INTO independent_material_results VALUES (?)", (cursor.lastrowid,))
+
+            if independent_item_ids:
+                self._increment_version(connection, participant_id=participant_id)
+            for target_id in {result.study_target_id for result in saved}:
+                standalone = any(result.study_target_id == target_id and result.plan_item_id in independent_item_ids
+                                 for result in saved)
+                self._invalidate_future_session_plans(
+                    connection, participant_id, target_id, now, standalone=standalone,
+                    version_already_changed=bool(independent_item_ids or new_next_position is not None),
+                )
 
             if new_next_position is not None:
                 self._update_material_progress(
@@ -715,6 +745,8 @@ class StudyResultRepository:
         now: datetime,
         expected_snapshot: str | None = None,
         expected_planning_data_version: int | None = None,
+        actual_end_position: int | None = None,
+        independent_material: bool = False,
     ) -> StudyResult:
         with study_result_transaction(
             self._db_path, participant_id, now, record_day=plan_item_study_date(plan_item),
@@ -753,7 +785,7 @@ class StudyResultRepository:
                 )
                 VALUES (
                     ?, ?, ?, ?,
-                    NULL,
+                    ?,
                     ?, ?, ?, ?, ?
                 )
                 """,
@@ -762,6 +794,7 @@ class StudyResultRepository:
                     plan_item.id,
                     plan_item.study_target_id,
                     status.value,
+                    actual_end_position,
                     actual_minutes,
                     time_feeling,
                     memo,
@@ -782,6 +815,14 @@ class StudyResultRepository:
                 raise RuntimeError(
                     "failed to insert StudyResult"
                 )
+            if independent_material:
+                connection.execute("INSERT INTO independent_material_results VALUES (?)", (result_id,))
+                self._increment_version(connection, participant_id=participant_id)
+            if status == StudyResultStatus.COMPLETED or plan_item.study_cycle is not None or independent_material:
+                self._invalidate_future_session_plans(
+                    connection, participant_id, plan_item.study_target_id, now,
+                    standalone=independent_material, version_already_changed=independent_material,
+                )
 
         return StudyResult(
             id=int(
@@ -797,7 +838,7 @@ class StudyResultRepository:
                 plan_item.study_target_id
             ),
             status=status,
-            actual_end_position=None,
+            actual_end_position=actual_end_position,
             actual_minutes=(
                 actual_minutes
             ),
@@ -970,6 +1011,9 @@ class StudyResultRepository:
         now: datetime,
         expected_snapshot: str | None = None,
         expected_planning_data_version: int | None = None,
+        actual_end_position: int | None = None,
+        retract: bool = False,
+        independent_material: bool = False,
     ) -> StudyResult:
         updated = StudyResult(
             id=previous.id,
@@ -983,7 +1027,7 @@ class StudyResultRepository:
                 previous.study_target_id
             ),
             status=status,
-            actual_end_position=None,
+            actual_end_position=actual_end_position,
             actual_minutes=(
                 actual_minutes
             ),
@@ -1006,6 +1050,21 @@ class StudyResultRepository:
                 previous,
             )
             self._cancel_remaining_after_correction(connection, previous, updated, now=now)
+            reopened = status != StudyResultStatus.COMPLETED and connection.execute(
+                """UPDATE study_targets SET completed_at = NULL, completed_plan_item_id = NULL, updated_at = ?
+                   WHERE participant_id = ? AND id = ? AND completed_plan_item_id = ?""",
+                (to_db_utc(now), participant_id, previous.study_target_id, previous.plan_item_id),
+            ).rowcount
+            if reopened or independent_material:
+                self._increment_version(connection, participant_id=participant_id)
+            if status != StudyResultStatus.COMPLETED:
+                connection.execute(
+                    """UPDATE plan_items SET is_cancelled = 1, cancelled_at = ?
+                       WHERE continued_from_plan_item_id = ? AND is_cancelled = 0
+                         AND NOT EXISTS (SELECT 1 FROM study_results WHERE plan_item_id = plan_items.id)
+                         AND (start_at > ? OR study_date > ?)""",
+                    (to_db_utc(now), previous.plan_item_id, to_db_utc(now), to_jst(now).date().isoformat()),
+                )
 
             self._insert_revision(
                 connection,
@@ -1019,7 +1078,7 @@ class StudyResultRepository:
                 UPDATE study_results
                 SET
                     status = ?,
-                    actual_end_position = NULL,
+                    actual_end_position = ?,
                     actual_minutes = ?,
                     time_feeling = ?,
                     memo = ?,
@@ -1029,6 +1088,7 @@ class StudyResultRepository:
                 """,
                 (
                     status.value,
+                    actual_end_position,
                     actual_minutes,
                     time_feeling,
                     memo,
@@ -1039,6 +1099,14 @@ class StudyResultRepository:
                     previous.id,
                 ),
             )
+
+            if retract:
+                self._withdraw_result(connection, previous, now)
+            if retract or (previous.status, previous.actual_end_position) != (status, actual_end_position):
+                self._invalidate_future_session_plans(
+                    connection, participant_id, previous.study_target_id, now,
+                    standalone=independent_material, version_already_changed=bool(reopened or independent_material),
+                )
 
         return updated
 
@@ -1058,6 +1126,7 @@ class StudyResultRepository:
             ...,
         ],
         now: datetime,
+        retract: bool = False,
     ) -> StudyResult:
         updated = StudyResult(
             id=previous.id,
@@ -1175,11 +1244,124 @@ class StudyResultRepository:
                 now=now,
             )
 
+            if retract:
+                self._withdraw_result(connection, previous, now)
+
         return updated
 
-    # =====================================================
-    # Transaction helpers
-    # =====================================================
+    @classmethod
+    def _withdraw_result(cls, connection, previous, now):
+        revisions = [dict(row) for row in connection.execute(
+            """SELECT revised_at, old_snapshot_json, new_snapshot_json
+               FROM study_result_revisions WHERE study_result_id = ? ORDER BY id""",
+            (previous.id,),
+        )]
+        connection.execute(
+            """INSERT INTO withdrawn_study_results (participant_id, withdrawn_at, result_json, revisions_json)
+               VALUES (?, ?, ?, ?)""",
+            (previous.participant_id, to_db_utc(now), cls._result_snapshot_json(previous),
+             json.dumps(revisions, ensure_ascii=False)),
+        )
+        connection.execute("DELETE FROM study_results WHERE participant_id = ? AND id = ?",
+                           (previous.participant_id, previous.id))
+
+    def transfer_options(self, previous: StudyResult, source: PlanItem, now: datetime) -> list[PlanItem]:
+        connection = connect(self._db_path)
+        try:
+            return self._transfer_options(connection, previous, source, now)
+        finally:
+            connection.close()
+
+    def _transfer_options(self, connection, previous, source, now):
+        if previous.status == StudyResultStatus.NOT_DONE or connection.execute(
+            """SELECT 1 FROM plan_items WHERE is_cancelled = 0
+               AND (carried_from_plan_item_id = ? OR continued_from_plan_item_id = ?)""",
+            (source.id, source.id),
+        ).fetchone():
+            return []
+        rows = connection.execute(
+            """SELECT pi.* FROM plan_items pi
+               JOIN plans p ON p.id = pi.plan_id
+               JOIN study_targets st ON st.id = pi.study_target_id AND st.participant_id = p.participant_id
+               WHERE p.participant_id = ? AND pi.is_cancelled = 0 AND pi.id != ?
+                 AND (pi.end_at <= ? OR pi.study_date <= ?)
+                 AND NOT EXISTS (SELECT 1 FROM study_results sr WHERE sr.plan_item_id = pi.id)
+                 AND (st.archived_at IS NULL OR pi.study_target_id = ?)
+                 AND ((? IS NULL AND pi.range_start IS NULL AND st.kind = 'THEME'
+                       AND (? IS NOT NULL OR NOT EXISTS (
+                           SELECT 1 FROM goals g WHERE g.study_target_id = st.id
+                             AND g.archived_at IS NULL AND g.target_minutes IS NOT NULL)))
+                      OR (pi.study_target_id = ? AND pi.range_start = ? AND pi.range_end = ? AND pi.study_cycle IS ?))
+               ORDER BY COALESCE(pi.study_date, pi.start_at) DESC, pi.id DESC""",
+            (previous.participant_id, source.id, to_db_utc(now), to_jst(now).date().isoformat(),
+             source.study_target_id, source.range_start, previous.actual_minutes,
+             source.study_target_id, source.range_start, source.range_end, source.study_cycle),
+        )
+        return [self._row_to_plan_item(row) for row in rows]
+
+    def transfer_result(self, *, participant_id: str, previous: StudyResult, source: PlanItem,
+                        destination: PlanItem, now: datetime) -> StudyResult:
+        if previous.participant_id != participant_id or previous.plan_item_id != source.id:
+            raise DomainValidationError("The record does not belong to the selected source")
+        with study_result_transaction(self._db_path, participant_id, now) as connection:
+            self._assert_result_current(connection, previous)
+            self._assert_plan_item_owned(connection, participant_id=participant_id, plan_item_id=source.id,
+                                         allow_cleared=True)
+            current_source = connection.execute("SELECT * FROM plan_items WHERE id = ?", (source.id,)).fetchone()
+            if current_source is None or self._row_to_plan_item(current_source) != source or destination not in (
+                self._transfer_options(connection, previous, source, now)
+            ):
+                raise DomainValidationError("The selected schedule has changed")
+            updated = replace(previous, plan_item_id=destination.id, study_target_id=destination.study_target_id)
+            self._insert_revision(connection, previous=previous, updated=updated, now=now)
+            connection.execute(
+                """UPDATE study_results SET plan_item_id = ?, study_target_id = ?, updated_at = ?
+                   WHERE id = ? AND participant_id = ?""",
+                (destination.id, destination.study_target_id, to_db_utc(now), previous.id, participant_id),
+            )
+            if source.study_target_id == destination.study_target_id:
+                connection.execute(
+                    """UPDATE study_targets SET completed_plan_item_id = ?
+                       WHERE participant_id = ? AND id = ? AND completed_plan_item_id = ?""",
+                    (destination.id, participant_id, source.study_target_id, source.id),
+                )
+            else:
+                connection.execute(
+                    """UPDATE study_targets SET completed_at = NULL, completed_plan_item_id = NULL
+                       WHERE participant_id = ? AND id = ? AND completed_plan_item_id = ?""",
+                    (participant_id, source.study_target_id, source.id),
+                )
+            self._increment_version(connection, participant_id=participant_id)
+            for target_id in {source.study_target_id, destination.study_target_id}:
+                self._invalidate_future_session_plans(connection, participant_id, target_id, now,
+                                                      version_already_changed=True)
+        return updated
+
+    def is_independent_material(self, result: StudyResult) -> bool:
+        connection = connect(self._db_path)
+        try:
+            return connection.execute(
+                """SELECT 1 FROM independent_material_results ir JOIN study_results sr ON sr.id = ir.study_result_id
+                   WHERE ir.study_result_id = ? AND sr.participant_id = ?""",
+                (result.id, result.participant_id),
+            ).fetchone() is not None
+        finally:
+            connection.close()
+
+    @classmethod
+    def _invalidate_future_session_plans(cls, connection, participant_id, target_id, now, *,
+                                         standalone=False, version_already_changed=False):
+        """Keep saved history and stop future allocations based on changed progress."""
+        changed = connection.execute(
+            """UPDATE plans SET cleared_at = ? WHERE participant_id = ? AND cleared_at IS NULL AND effective_from > ?
+                 AND EXISTS (SELECT 1 FROM plan_items pi JOIN study_targets st ON st.id = pi.study_target_id
+                             WHERE pi.plan_id = plans.id AND pi.study_target_id = ? AND pi.is_cancelled = 0
+                               AND (? OR pi.study_cycle IS NOT NULL
+                                    OR (st.kind = 'THEME' AND st.study_cadence IS NOT NULL)))""",
+            (to_db_utc(now), participant_id, to_db_utc(now), target_id, int(standalone)),
+        ).rowcount
+        if changed and not version_already_changed:
+            cls._increment_version(connection, participant_id=participant_id)
 
     @staticmethod
     def _assert_unrecorded(
@@ -1739,6 +1921,7 @@ class StudyResultRepository:
             ),
             work_description=row["work_description"],
             review_minutes=row["review_minutes"],
+            study_cycle=row["study_cycle"] if "study_cycle" in row.keys() else None,
             is_cancelled=bool(
                 row["is_cancelled"]
             ),

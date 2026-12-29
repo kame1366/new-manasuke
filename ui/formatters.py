@@ -146,6 +146,16 @@ def format_plan_item_work(
     return f"{target.title}｜{description}"
 
 
+def format_plan_item_label(item: PlanItem, target: StudyTarget | None) -> str:
+    if target is None:
+        return f"予定 {item.id}"
+    if item.study_date is not None:
+        date_label = f"{item.study_date:%m/%d}（{item.sequence_in_day + 1}番目）"
+    else:
+        date_label = f"{format_datetime(item.start_at)}〜{format_time(item.end_at)}"
+    return f"{date_label}｜{format_plan_item_work(item=item, target=target)}"
+
+
 def format_plan_items_work(
     *,
     items: Sequence[PlanItem],

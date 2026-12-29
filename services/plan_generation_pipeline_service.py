@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping, Sequence
+import sqlite3
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -58,6 +60,7 @@ from domain.models import (
     StudyTarget,
 )
 from domain.plan_item_grouping import scheduled_remainder_sources
+from domain.study_cadence import StudyPattern
 from domain.theme_work import theme_remaining_minutes
 from domain.time_rules import (
     JST,
@@ -118,7 +121,8 @@ from planning.study_breaks import (
     recovery_witness_slots,
     valid_study_timeline,
 )
-from planning.study_workload import default_study_minutes
+from planning.study_sessions import cycle_ranges, session_windows, uses_sessions
+from planning.study_workload import WorkloadRequirement, default_study_minutes
 from planning.target_coverage import (
     required_target_ids as registered_required_target_ids,
 )
@@ -171,9 +175,7 @@ from services.plan_generation_attempt_service import (
 from services.planning_ai_service import (
     PlanningAIService,
 )
-from services.study_result_service import (
-    StudyResultService,
-)
+from services.reflection_memory import ReflectionMemory
 
 ERROR_SCHEDULING_FAILED = (
     "SCHEDULING_FAILED"
@@ -216,6 +218,7 @@ class SourceDataIncompleteError(
 class PlanPreflight:
     messages: tuple[str, ...] = ()
     blocked: bool = False
+    unrecorded_material: tuple[PlanItem, ...] = ()
 
 
 @dataclass(
@@ -343,6 +346,9 @@ class _PreparedContext:
         ...,
     ]
     studied_today_minutes: int = 0
+    session_days: Mapping[int, set[date]] | None = None
+    cycle_progress: Mapping[int, dict[int, list[tuple[int, int]]]] | None = None
+    elapsed_first_day: bool = False
 
 
 class PlanGenerationPipelineService:
@@ -387,6 +393,7 @@ class PlanGenerationPipelineService:
         planning_output_validator: (
             PlanningOutputValidator | None
         ) = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if (
             stale_after.total_seconds()
@@ -399,6 +406,7 @@ class PlanGenerationPipelineService:
         self._db_path = Path(
             db_path
         )
+        self._clock = clock
 
         self._stale_after = (
             stale_after
@@ -468,12 +476,6 @@ class PlanGenerationPipelineService:
 
         self._attempt_service = (
             PlanGenerationAttemptService(
-                db_path=self._db_path
-            )
-        )
-
-        self._study_result_service = (
-            StudyResultService(
                 db_path=self._db_path
             )
         )
@@ -552,6 +554,7 @@ class PlanGenerationPipelineService:
         days = tuple(
             to_jst(prepared.effective_from).date() + timedelta(days=i) for i in range(7)
         )
+        session_days = days[1:] if prepared.elapsed_first_day else days
         # The coverage set used for validation must describe the actual
         # planned placements, including only in-horizon fixed items.
         fixed_ids = {
@@ -563,6 +566,18 @@ class PlanGenerationPipelineService:
 
         def validate_allocations(output):
             validate_target_coverage(output, required_target_ids, fixed_ids)
+            for target in prepared.source.study_targets:
+                ranged = [c for c in candidates if c.target_id == target.id and c.study_cycle is not None]
+                if not ranged:
+                    continue
+                planned_days = {row.day for row in output.allocations if row.study_target_id == target.id}
+                worked = (prepared.session_days or {}).get(target.id, set())
+                for window in session_windows(target, session_days, worked, set(ranged[0].eligible_days)):
+                    if window.required and len(planned_days.intersection(window.days)) != window.count:
+                        raise AIOutputInvalidError(
+                            f"Target {target.id}: put work on exactly {window.count} dates from "
+                            f"{[day.isoformat() for day in window.days]}."
+                        )
             result = validator(output, days)
             if mode == PlanningTimeMode.DETAILED:
                 placed_ids = {p.chunk.study_target_id for p in result
@@ -587,6 +602,42 @@ class PlanGenerationPipelineService:
                 for row in reference.allocations:
                     if row.study_target_id in (progress or {}):
                         minimum_progress[row.study_target_id] = minimum_progress.get(row.study_target_id, 0) + row.amount
+
+        memory_repository = ReflectionMemory(self._db_path, participant_id)
+        method_targets = {candidate.target_id for candidate in candidates}
+
+        def load_methods():
+            try:
+                memory = memory_repository.related(to_jst(now).date(), method_targets)
+                return {item.key: item for item in memory.insights}
+            except sqlite3.Error:
+                return {}
+
+        methods = {}
+
+        def attach_methods(output, result, checkpoint_methods=None):
+            by_task = {}
+            for row in output.allocations:
+                key = row.reflection_method_id
+                if key is None:
+                    continue
+                method = methods.get(key)
+                if checkpoint_methods is not None and (
+                    method is None or checkpoint_methods.get(str(key)) != method.version
+                ):
+                    continue
+                if method is None or method.target_id != row.study_target_id:
+                    raise AIOutputInvalidError("Reflection method must be supplied for this target.")
+                by_task.setdefault((row.day, row.study_target_id), (key, method.version))
+            if not by_task:
+                return result
+            annotated = []
+            for task in result:
+                key = ((to_jst(task.start_at).date(), task.chunk.study_target_id)
+                       if mode == PlanningTimeMode.DETAILED else (task.study_date, task.study_target_id))
+                method = by_task.pop(key, None)
+                annotated.append(replace(task, reflection_method=method) if method else task)
+            return tuple(annotated)
 
         def validate_output(output):
             result = validate_allocations(output)
@@ -619,7 +670,24 @@ class PlanGenerationPipelineService:
             workload=workload,
             weekly_progress=tuple(p.payload() for p in (progress or {}).values()),
         )
-        payload["reference_allocations"] = reference.model_dump(mode="json")["allocations"] if reference else []
+        payload["session_history"] = {
+            str(target): [day.isoformat() for day in sorted(history)[-14:]]
+            for target, history in (prepared.session_days or {}).items()
+        }
+        payload["ranged_session_quotas"] = {
+            str(target.id): [
+                {"dates": [day.isoformat() for day in window.days], "count": window.count}
+                for window in session_windows(
+                    target, session_days, (prepared.session_days or {}).get(target.id, set()),
+                    set(next(c.eligible_days for c in candidates if c.target_id == target.id and c.study_cycle is not None)),
+                ) if window.required
+            ]
+            for target in prepared.source.study_targets
+            if any(c.target_id == target.id and c.study_cycle is not None for c in candidates)
+        }
+        payload["reference_allocations"] = [
+            row.model_dump(mode="json", exclude={"reflection_method_id"}) for row in reference.allocations
+        ] if reference else []
         payload["minimum_weekly_amount_by_target"] = minimum_progress
         payload_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
@@ -632,6 +700,8 @@ class PlanGenerationPipelineService:
                     "snapshot": prepared.snapshot,
                     "payload_hash": payload_hash,
                     "reference_at": to_db_utc(prepared.reference_time),
+                    "reflection_methods": {str(key): method.version for key, method in methods.items()
+                                           if any(row.reflection_method_id == key for row in output.allocations)},
                 },
                 ensure_ascii=False,
             )
@@ -647,7 +717,8 @@ class PlanGenerationPipelineService:
                     "Planning context changed before resuming allocation"
                 )
             output = DayPlanningOutput.model_validate(checkpoint["output"])
-            return validate_output(output)
+            methods = load_methods() if checkpoint.get("reflection_methods") else {}
+            return attach_methods(output, validate_output(output), checkpoint.get("reflection_methods", {}))
 
         def save_without_ai(output, reason):
             result = validate_output(output)
@@ -729,7 +800,13 @@ class PlanGenerationPipelineService:
             )
             output = None
             try:
-                output = generator.generate_days(payload, correction_feedback=feedback)
+                methods = load_methods()
+                request_payload = payload
+                if methods:
+                    request_payload = payload | {"reflection_methods": [
+                        {"id": item.key, "target_id": item.target_id, "text": item.content} for item in methods.values()
+                    ]}
+                output = generator.generate_days(request_payload, correction_feedback=feedback)
                 with transaction(self._db_path) as connection:
                     current = PlanGenerationAttemptRepository.assert_in_progress_in_transaction(
                         connection,
@@ -741,7 +818,7 @@ class PlanGenerationPipelineService:
                         connection, participant_id=participant_id, attempt=current
                     )
                     assert_plan_snapshot(connection, participant_id, prepared.snapshot)
-                result = validate_output(output)
+                result = attach_methods(output, validate_output(output))
                 self._checkpoint_repository.record_planning_ai_success(
                     participant_id=participant_id,
                     attempt_id=attempt_id,
@@ -799,16 +876,25 @@ class PlanGenerationPipelineService:
         started_at: datetime | None = None,
     ) -> PlanPreflight:
         """Check current settings without creating an Attempt or calling AI."""
+        unrecorded = ()
+        if started_at is None and operation_type != PlanOperationType.INITIAL:
+            unrecorded = tuple(self._study_result_repository.find_material_unrecorded_started(
+                participant_id=participant_id, now=now, include_configured_themes=True,
+            ))
         effective = self._replan_rules.effective_from(operation_type=operation_type, now=started_at or now)
         prepared = self._prepare_context(
             participant_id=participant_id, operation_type=operation_type,
             effective_from=effective, reference_time=now,
         )
         if prepared.source.time_mode is None:
-            return PlanPreflight(("時間設定モードを選んでください。",), blocked=True)
+            return PlanPreflight(("学習計画で時間設定方法を選んでください。",), blocked=True)
+        try:
+            self._session_candidates(prepared)
+        except SchedulingFailedError as exc:
+            return PlanPreflight((str(exc),), blocked=True)
         if prepared.source.time_mode != PlanningTimeMode.DETAILED:
             _, _, messages = self._daily_preflight(prepared)
-            return PlanPreflight(messages)
+            return PlanPreflight(messages, unrecorded_material=unrecorded)
 
         strict = {goal.id for goal in prepared.source.goals}
         try:
@@ -818,14 +904,15 @@ class PlanGenerationPipelineService:
                 coverage_warnings = self._coverage_capacity_warnings(prepared)
                 if coverage_warnings:
                     return PlanPreflight(coverage_warnings, blocked=True)
-                return PlanPreflight((*warnings, "作成時に目標の期限条件を選択するか、学習設定を見直してください。"))
+                return PlanPreflight((*warnings, "期限の条件を選ぶか、学習内容・勉強できる時間を見直してください。"),
+                                     unrecorded_material=unrecorded)
             mandatory_chunks, _, _ = self._mandatory_preflight(prepared=prepared, strict_goal_ids=strict)
             coverage_warnings = self._coverage_capacity_warnings(prepared, mandatory_chunks)
             if coverage_warnings:
                 return PlanPreflight(coverage_warnings, blocked=True)
         except SchedulingFailedError as exc:
             return PlanPreflight((str(exc),), blocked=True)
-        return PlanPreflight()
+        return PlanPreflight(unrecorded_material=unrecorded)
 
     @staticmethod
     def _deadline_label(deadline: datetime) -> str:
@@ -880,6 +967,7 @@ class PlanGenerationPipelineService:
         participant_id: str,
         operation_type: PlanOperationType,
         now: datetime,
+        expected_state: tuple[int, int] | None = None,
     ) -> PlanGenerationPipelineResult:
         """
         Plan生成を開始する。
@@ -909,26 +997,6 @@ class PlanGenerationPipelineService:
         if active is not None and active.stage == AttemptStage.SCHEDULING and active.operation_type == operation_type and now - active.updated_at < self._stale_after:
             return self.resume_scheduling(participant_id=participant_id, attempt_id=active.id, now=now)
 
-        # ------------------------------------------
-        # replan前のMaterial UNRECORDED block
-        # ------------------------------------------
-
-        if operation_type in {
-            PlanOperationType.REPLAN_NOW,
-            PlanOperationType
-            .REPLAN_TOMORROW,
-        }:
-            (
-                self
-                ._study_result_service
-                .assert_replan_ready(
-                    participant_id=(
-                        participant_id
-                    ),
-                    now=now,
-                )
-            )
-
         effective_from = (
             self._replan_rules
             .effective_from(
@@ -950,6 +1018,7 @@ class PlanGenerationPipelineService:
                     operation_type
                 ),
                 now=now,
+                expected_state=expected_state,
                 stale_after=(
                     self._stale_after
                 ),
@@ -980,7 +1049,7 @@ class PlanGenerationPipelineService:
 
             if prepared.source.time_mode is None:
                 raise SourceDataIncompleteError(
-                    "時間設定モードを選んでから計画を作成してください。"
+                    "学習計画で時間設定方法を選んでください。"
                 )
 
             if prepared.source.time_mode != PlanningTimeMode.DETAILED:
@@ -1333,7 +1402,7 @@ class PlanGenerationPipelineService:
         try:
             row = connection.execute(
                 """SELECT structured_output_json FROM ai_interactions
-                WHERE participant_id=? AND attempt_id=? AND prompt_version=?
+                WHERE participant_id=? AND attempt_id=? AND prompt_version IN (?, 'planning-days-v7')
                 AND status IN ('SUCCEEDED','SKIPPED') ORDER BY id DESC LIMIT 1""",
                 (participant_id, attempt_id, DAY_PLANNING_PROMPT_VERSION),
             ).fetchone()
@@ -1526,6 +1595,7 @@ class PlanGenerationPipelineService:
             )
             for target in prepared.source.study_targets
             if target.kind == StudyTargetKind.MATERIAL
+            and not uses_sessions(target)
             and target.deadline_date is not None
             and target.deadline_date < to_jst(prepared.horizon_end).date()
         }
@@ -1734,7 +1804,102 @@ class PlanGenerationPipelineService:
     @staticmethod
     def _required_target_ids(prepared: _PreparedContext) -> set[int]:
         source = prepared.source
-        return registered_required_target_ids(source.study_targets, source.goals, source.theme_completed_minutes_by_target)
+        return registered_required_target_ids(
+            [target for target in source.study_targets if not uses_sessions(target)],
+            source.goals, source.theme_completed_minutes_by_target,
+        )
+
+    def _session_candidates(self, prepared: _PreparedContext, *, first_id: int = 1) -> list[Candidate]:
+        source = prepared.source
+        start = to_jst(prepared.effective_from).date()
+        days = tuple(start + timedelta(days=i) for i in range(7))
+        if prepared.elapsed_first_day:
+            days = days[1:]
+        detailed = source.time_mode == PlanningTimeMode.DETAILED
+        minimum = 10 if detailed else 5
+        if detailed:
+            eligible = {to_jst(slot.start_at).date() for slot in prepared.free_slots
+                        if slot.duration_minutes >= minimum}
+        elif source.time_mode == PlanningTimeMode.DAILY_TARGET:
+            eligible = {day for day, minutes in self._study_targets_by_day(prepared).items() if minutes >= minimum}
+        else:
+            eligible = set(days)
+        candidates = []
+        for target in source.study_targets:
+            if not uses_sessions(target):
+                continue
+            if target.cadence.pattern == StudyPattern.UNCONFIRMED:
+                raise SchedulingFailedError("学習内容の取り組み方を確認してください。")
+            worked = (prepared.session_days or {}).get(target.id, set())
+            target_eligible = eligible
+            if target.kind == StudyTargetKind.MATERIAL:
+                unit_minutes = target.estimated_minutes_per_unit
+                if detailed:
+                    target_eligible = {to_jst(slot.start_at).date() for slot in prepared.free_slots
+                                       if slot.duration_minutes >= scheduled_duration_minutes(unit_minutes)}
+                elif source.time_mode == PlanningTimeMode.DAILY_TARGET:
+                    target_eligible = {day for day, minutes in self._study_targets_by_day(prepared).items()
+                                       if minutes >= math.ceil(unit_minutes)}
+            windows = session_windows(target, days, worked, target_eligible)
+            for window in windows:
+                if not window.days or (window.required and window.count > len(window.days)):
+                    raise SchedulingFailedError(
+                        f"「{target.title}」の予定を確保できません。"
+                        "期限・取り組む回数・勉強できる時間を見直してください。"
+                    )
+            if target.kind == StudyTargetKind.MATERIAL and windows:
+                allowed = tuple(sorted({day for window in windows for day in window.days}))
+                for cycle, first, last in cycle_ranges(
+                    target, (prepared.cycle_progress or {}).get(target.id, {}), len(allowed),
+                ):
+                    candidate_id = first_id + len(candidates)
+                    amount = last - first + 1
+                    estimate = amount * unit_minutes
+                    chunk = WorkChunk(
+                        chunk_id=f"{target.id}:CYCLE:{candidate_id}", study_target_id=target.id,
+                        kind=target.kind, estimated_minutes=estimate,
+                        scheduled_duration_minutes=scheduled_duration_minutes(estimate),
+                        sequence_no=candidate_id, mandatory=False, required_by_goal_ids=(),
+                        not_before=prepared.effective_from, range_start=first, range_end=last, study_cycle=cycle,
+                    ) if detailed else None
+                    candidates.append(Candidate(
+                        candidate_id, target.id, amount, unit_minutes, False, allowed[-1],
+                        range_start=first, chunk=chunk, actual_deadline=target.deadline_date,
+                        study_cycle=cycle, eligible_days=allowed,
+                    ))
+                continue
+            for window in windows:
+                for index in range(window.count):
+                    candidate_id = first_id + len(candidates)
+                    amount = min(50, MAX_CONTINUOUS_STUDY_MINUTES)
+                    chunk = WorkChunk(
+                        chunk_id=f"{target.id}:SESSION:{candidate_id}", study_target_id=target.id,
+                        kind=target.kind, estimated_minutes=float(amount),
+                        scheduled_duration_minutes=scheduled_duration_minutes(amount),
+                        sequence_no=index, mandatory=False, required_by_goal_ids=(),
+                        not_before=prepared.effective_from, theme_minute_start=0, theme_minute_end=amount,
+                    ) if detailed else None
+                    candidates.append(Candidate(
+                        candidate_id, target.id, amount, 1.0, False, window.days[-1], chunk=chunk,
+                        actual_deadline=target.deadline_date, session_days=window.days,
+                        session_required=window.required, session_minimum=minimum,
+                    ))
+        return candidates
+
+    @staticmethod
+    def _split_session_messages(prepared: _PreparedContext, sessions: Sequence[Candidate]) -> tuple[str, ...]:
+        counts = defaultdict(int)
+        for candidate in sessions:
+            if candidate.session_required:
+                counts[candidate.target_id] += 1
+        messages = []
+        for target in prepared.source.study_targets:
+            if target.id not in counts or target.cadence.pattern != StudyPattern.FINISH:
+                continue
+            remaining = (target.cadence.count or 1) - len((prepared.session_days or {}).get(target.id, ()))
+            if counts[target.id] < remaining:
+                messages.append(f"「{target.title}」は残り{remaining}回の目安です。今回は{counts[target.id]}回を計画しました。")
+        return tuple(messages)
 
     def _coverage_capacity_warnings(self, prepared, mandatory_chunks=()):
         required = self._required_target_ids(prepared)
@@ -1761,7 +1926,7 @@ class PlanGenerationPipelineService:
                        for slot in prepared.free_slots)
         if needed > capacity and uncovered:
             titles = "、".join(t.title for t in uncovered)
-            return (f"「{titles}」を含む全学習タスクの最低限の予定と必須作業には少なくとも{needed}分必要です。"
+            return (f"「{titles}」を含むすべての学習内容の最低限の予定と必須作業には少なくとも{needed}分必要です。"
                     f"利用できる学習時間は最大{capacity}分です。学習できる時間や学習量・休憩のための枠を見直してください。",)
         return ()
 
@@ -1900,11 +2065,12 @@ class PlanGenerationPipelineService:
             titles = "、".join(t.title for t in prepared.source.study_targets if t.id in missing_ids)
             raise SchedulingFailedError(
                 f"「{titles}」の学習候補を確保できませんでした。"
-                "全学習タスクを1週間に1回以上配置できるよう、学習できる時間や教材1単位の所要時間を見直してください。"
+                "すべての学習内容を1週間に1回以上配置できるよう、学習できる時間や教材1単位の所要時間を見直してください。"
             )
 
         candidates = detailed_candidates(
-            tuple(mandatory_chunks) + tuple(optional_chunks),
+            tuple(chunk for chunk in (*mandatory_chunks, *optional_chunks)
+                  if chunk.study_target_id not in {t.id for t in prepared.source.study_targets if uses_sessions(t)}),
             prepared.source.study_targets,
             prepared.source.goals,
             theme_completed_minutes_by_target=prepared.source.theme_completed_minutes_by_target,
@@ -1930,6 +2096,9 @@ class PlanGenerationPipelineService:
         candidates = limit_weekly_candidates(
             candidates, progress, fixed_amounts=fixed_amounts, fixed_prefixes=fixed_prefixes,
         )
+        sessions = self._session_candidates(prepared, first_id=max((c.id for c in candidates), default=0) + 1)
+        candidates += sessions
+        required_target_ids |= {c.target_id for c in sessions}
         validate_covered_target_ids(required_target_ids, {c.target_id for c in candidates} | fixed_target_ids)
 
         def validate_placement(output, days):
@@ -2013,6 +2182,13 @@ class PlanGenerationPipelineService:
             # A failed reference search does not establish impossibility.
             # Keep the ordinary workload requirements for the AI to satisfy.
             reference_rows = []
+        if sessions:
+            # A capacity witness for divisible legacy work cannot prove session quotas.
+            workload = WorkloadRequirement(
+                {day: sum(slot.duration_minutes for slot in prepared.free_slots
+                          if to_jst(slot.start_at).date() == day) for day in days}, {}, 0,
+            )
+            reference_rows = []
 
         scheduled_chunks = self._generate_day_output(
             participant_id=participant_id,
@@ -2024,6 +2200,9 @@ class PlanGenerationPipelineService:
             required_target_ids=required_target_ids,
             workload=workload, progress=progress, reference_rows=reference_rows,
         )
+        checked_at = self._clock() if self._clock is not None else now
+        if any(placement.start_at < checked_at for placement in scheduled_chunks):
+            raise SchedulingFailedError("作成中に予定の開始時刻を過ぎました。もう一度作成してください。")
 
         # ------------------------------------------
         # PlanValidator + atomic save
@@ -2101,6 +2280,7 @@ class PlanGenerationPipelineService:
                 feasibility=(
                     final_feasibility
                 ),
+                preflight_messages=self._split_session_messages(prepared, sessions),
             )
         )
 
@@ -2222,12 +2402,7 @@ class PlanGenerationPipelineService:
                 )
         else:
             estimate = math.ceil(sum(c.amount * c.minutes_per_unit for c in candidates if not c.recurring))
-            if any(c.recurring for c in candidates):
-                messages.append(
-                    f"範囲や所要量が決まっている残り作業は見積もり{estimate}分です。"
-                    "継続的な学習テーマも平日・土日の学習目安に合わせて配分します。"
-                )
-            else:
+            if estimate:
                 messages.append(f"登録済みの残り作業の所要時間は見積もり{estimate}分です。")
         if daily_target is not None:
             future_deadlines = sorted({c.actual_deadline for c in candidates if c.actual_deadline and c.actual_deadline > end})
@@ -2291,6 +2466,9 @@ class PlanGenerationPipelineService:
         required_target_ids = self._required_target_ids(prepared)
         progress = self._weekly_progress(prepared, candidates, requested)
         candidates = limit_weekly_candidates(candidates, progress)
+        sessions = self._session_candidates(prepared, first_id=max((c.id for c in candidates), default=0) + 1)
+        candidates += sessions
+        required_target_ids |= {c.target_id for c in sessions}
         validate_covered_target_ids(required_target_ids, {c.target_id for c in candidates})
         reference_rows = []
         workload = daily_workload_witness(candidates, requested, paced_target_ids=progress, reference_rows=reference_rows)
@@ -2300,6 +2478,9 @@ class PlanGenerationPipelineService:
                 candidates, requested, paced_target_ids=progress, reference_rows=reference_rows,
                 reserve_coverage=True,
             )
+        if sessions:
+            workload = WorkloadRequirement(daily_target, {}, 0) if daily_target else None
+            reference_rows = []
         tasks = self._generate_day_output(
             participant_id=participant_id,
             attempt_id=attempt.id,
@@ -2318,6 +2499,9 @@ class PlanGenerationPipelineService:
                 workload=workload,
             ),
         )
+        checked_day = to_jst(self._clock() if self._clock is not None else now).date()
+        if any(task.study_date < checked_day for task in tasks):
+            raise SchedulingFailedError("作成中に日付が変わりました。もう一度作成してください。")
 
         plan = self._plan_repository.save_generated_daily_plan_atomic(
             participant_id=participant_id,
@@ -2344,7 +2528,7 @@ class PlanGenerationPipelineService:
             attempt_id=attempt.id,
             stage=AttemptStage.SCHEDULING,
             plan=plan,
-            preflight_messages=messages,
+            preflight_messages=(*messages, *self._split_session_messages(prepared, sessions)),
         )
 
     def _prepare_context(
@@ -2441,7 +2625,7 @@ class PlanGenerationPipelineService:
             ._work_segment_builder
             .build(
                 study_targets=(
-                    source.study_targets
+                    [target for target in source.study_targets if not uses_sessions(target)]
                 ),
                 goals=source.goals,
                 theme_completed_minutes_by_target=(
@@ -2449,6 +2633,21 @@ class PlanGenerationPipelineService:
                     .theme_completed_minutes_by_target
                 ),
             )
+        )
+
+        local_start = to_jst(effective_from)
+        midnight = datetime.combine(local_start.date(), time.min, JST)
+        elapsed_first_day = (
+            source.time_mode == PlanningTimeMode.DETAILED
+            and to_jst(reference_time).date() == local_start.date()
+            and midnight < reference_time
+            and not any(to_jst(slot.start_at).date() == local_start.date() for slot in free_slots)
+            and bool(self._free_slot_builder.build(
+                window_start=midnight, window_end=reference_time,
+                weekly_available_times=source.weekly_available_times,
+                extra_available_times=source.extra_available_times,
+                busy_events=source.busy_events, fixed_plan_items=(),
+            ))
         )
 
         studied_today_minutes = 0
@@ -2477,6 +2676,39 @@ class PlanGenerationPipelineService:
                                            / (item.range_end - item.range_start + 1)))
                     studied_today_minutes += math.floor(item.planned_minutes * fraction)
 
+        session_days = defaultdict(set)
+        cycle_progress = defaultdict(lambda: defaultdict(list))
+        session_ids = {target.id for target in source.study_targets if uses_sessions(target)}
+        if session_ids:
+            recorded_ids = set()
+            for item, result in self._study_result_repository.list_recorded_items(participant_id=participant_id):
+                recorded_ids.add(item.id)
+                if item.study_target_id not in session_ids or result.status == StudyResultStatus.NOT_DONE:
+                    continue
+                day = item.study_date if item.start_at is None else to_jst(item.start_at).date()
+                if day <= to_jst(reference_time).date():
+                    if result.status == StudyResultStatus.COMPLETED or result.actual_end_position is not None:
+                        session_days[item.study_target_id].add(day)
+                    if item.study_cycle is not None and item.range_start is not None:
+                        end = result.actual_end_position
+                        if end is None and result.status == StudyResultStatus.COMPLETED:
+                            end = item.range_end
+                        if end is not None:
+                            cycle_progress[item.study_target_id][item.study_cycle].append((item.range_start, end))
+            for item in fixed_plan_items:
+                if item.study_target_id in session_ids:
+                    session_days[item.study_target_id].add(to_jst(item.start_at).date())
+            if operation_type == PlanOperationType.REPLAN_TOMORROW:
+                retained = self._resolve_plan_at(participant_id=participant_id, at=reference_time)
+                if retained is not None:
+                    today = to_jst(reference_time).date()
+                    for item in self._plan_repository.list_items(participant_id=participant_id, plan_id=retained.id):
+                        if item.study_target_id not in session_ids or item.is_cancelled or item.id in recorded_ids:
+                            continue
+                        day = item.study_date if item.start_at is None else to_jst(item.start_at).date()
+                        if day == today:
+                            session_days[item.study_target_id].add(day)
+
         return _PreparedContext(
             source=source,
             snapshot=snapshot,
@@ -2500,6 +2732,9 @@ class PlanGenerationPipelineService:
                 work_segments
             ),
             studied_today_minutes=studied_today_minutes,
+            session_days=session_days,
+            cycle_progress=cycle_progress,
+            elapsed_first_day=elapsed_first_day,
         )
 
     def _load_source_data(
@@ -2669,12 +2904,12 @@ class PlanGenerationPipelineService:
                 ranges=[GoalRange(r.start_position, r.end_position) for r in target.ranges],
             )
             for target in source.study_targets
-            if target.kind == StudyTargetKind.MATERIAL and target.deadline_date is not None
+            if target.kind == StudyTargetKind.MATERIAL and target.deadline_date is not None and not uses_sessions(target)
         ]
         goals = (*source.goals, *direct_goals)
         segments = (
             self._work_segment_builder.build(
-                study_targets=source.study_targets, goals=goals,
+                study_targets=[target for target in source.study_targets if not uses_sessions(target)], goals=goals,
                 theme_completed_minutes_by_target=source.theme_completed_minutes_by_target,
             ) if direct_goals else prepared.work_segments
         )
@@ -2728,7 +2963,7 @@ class PlanGenerationPipelineService:
             if not direct_only.strict_set_feasible:
                 raise SchedulingFailedError(
                     " ".join(self._deadline_warnings(direct_only, prepared.effective_from))
-                    + " 学習タスクの達成期限・学習量・学習できる時間を見直してください。"
+                    + " 期限・学習量・勉強できる時間を見直してください。"
                 )
         result = analyze(strict_goal_ids | direct_ids)
         return replace(result, goal_results=tuple(g for g in result.goal_results if g.goal_id not in direct_ids))
@@ -2814,7 +3049,7 @@ class PlanGenerationPipelineService:
             if uncarryable_items:
                 raise UserModifiedConflictError(
                     "日別計画の手動調整済み未完了項目をこの形式では安全に引き継げません。"
-                    "元の計画は保持されています。手動調整を戻してから再計画してください。"
+                    "変更した予定を見直してから、計画を作り直してください。"
                 )
 
         return (
@@ -3659,7 +3894,8 @@ class PlanGenerationPipelineService:
                     continue
 
                 remaining = [position for position in path[cursor:]
-                             if position not in existing_material_positions.get(target.id, set())]
+                             if position not in existing_material_positions.get(target.id, set())
+                             and not target.has_confirmed_position(position)]
                 units_used = 0
                 for session_index in range(session_count):
                     unit_count = min(len(remaining) - units_used, max(1, math.ceil(session_minutes / estimate)))

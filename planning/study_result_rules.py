@@ -82,6 +82,15 @@ class MaterialStudyResultRules:
                 "receive StudyResult"
             )
 
+        if status == StudyResultStatus.NOT_DONE:
+            if actual_end_position is not None:
+                raise DomainValidationError("NOT_DONE must not have actual_end_position")
+            if not correction:
+                # An untouched slot does not move the current progress,
+                # even if the plan was based on a different range.
+                assert target.next_position is not None
+                return MaterialResultEvaluation(None, target.next_position)
+
         path = self._material_path(
             target
         )
@@ -149,12 +158,6 @@ class MaterialStudyResultRules:
             status
             == StudyResultStatus.NOT_DONE
         ):
-            if actual_end_position is not None:
-                raise DomainValidationError(
-                    "NOT_DONE must not have "
-                    "actual_end_position"
-                )
-
             return MaterialResultEvaluation(
                 normalized_actual_end_position=(
                     None

@@ -17,7 +17,6 @@ from domain.time_rules import (
     ceil_to_5_minutes,
     ensure_aware,
     start_of_next_day_jst,
-    to_jst,
 )
 
 
@@ -137,10 +136,10 @@ class ReplanRules:
                 )
             )
 
-        if operation_type in {
-            PlanOperationType.INITIAL,
-            PlanOperationType.REPLAN_NOW,
-        }:
+        if operation_type == PlanOperationType.INITIAL:
+            return now
+
+        if operation_type == PlanOperationType.REPLAN_NOW:
             return ceil_to_5_minutes(
                 now
             )

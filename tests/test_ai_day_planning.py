@@ -2027,7 +2027,6 @@ def test_continued_goal_with_new_finite_goal_and_ai_omission(tmp_path, monkeypat
 @pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
 def test_archived_started_material_does_not_block_replan(tmp_path, monkeypatch, mode, operation):
     from domain.enums import StudyResultStatus
-    from planning.study_result_errors import MaterialUnrecordedBlockError
     from repositories.study_result_repository import StudyResultRepository
     from services.study_result_service import StudyResultService
     from services.study_target_archive_service import StudyTargetArchiveService
@@ -2042,8 +2041,9 @@ def test_archived_started_material_does_not_block_replan(tmp_path, monkeypatch, 
     service = StudyResultService(db_path=db)
     service.record(participant_id=PID, plan_item_id=theme_item.id, status=StudyResultStatus.COMPLETED, now=now)
     generator = PlanGenerationApplicationService(db_path=db)
-    with pytest.raises(MaterialUnrecordedBlockError):
-        generator.generate(participant_id=PID, operation_type=operation, now=now)
+    preview = generator.preview(participant_id=PID, operation_type=operation, now=now)
+    assert not preview.blocked
+    assert material_item.id in {item.id for item in preview.unrecorded_material}
     archive = StudyTargetArchiveService(db)
     participants = ParticipantRepository(db)
     archive.archive_study_target(participant_id=PID, study_target_id=material,

@@ -115,11 +115,13 @@ class PlanItemLifecycleService:
         source: PlanItem,
         remaining: tuple[PlanItem, ...],
         now: datetime,
+        continue_target: bool = False,
     ) -> tuple[PlanItem, ...]:
         # An already-recorded item stays as the original evidence for the StudyResult.
         return tuple(
             self._repository.add_remaining_item(
                 connection, participant_id=participant_id, source=source, remaining=item, now=now,
+                continue_target=continue_target,
             )
             for item in remaining
         )

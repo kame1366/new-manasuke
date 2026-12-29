@@ -30,6 +30,7 @@ class ScheduledChunk:
     reason: str | None = None
     work_description: str | None = None
     review_minutes: int = 0
+    reflection_method: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         ensure_aware(

@@ -106,6 +106,7 @@ class PlanGenerationAttemptService:
         operation_type: PlanOperationType,
         now: datetime,
         stale_after: timedelta,
+        expected_state: tuple[int, int] | None = None,
     ):
         return (
             self._attempt_repository
@@ -117,6 +118,7 @@ class PlanGenerationAttemptService:
                     operation_type
                 ),
                 now=now,
+                expected_state=expected_state,
                 stale_after=(
                     stale_after
                 ),
@@ -425,6 +427,7 @@ class PlanGenerationAttemptService:
                     review_minutes=placement.review_minutes,
                     range_start=(placement.chunk.range_start),
                     range_end=(placement.chunk.range_end),
+                    study_cycle=placement.chunk.study_cycle,
                 )
             )
 

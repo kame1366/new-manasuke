@@ -65,28 +65,32 @@ class PlanItemLifecycleRepository:
         source: PlanItem,
         remaining: PlanItem,
         now: datetime,
+        continue_target: bool = False,
     ) -> PlanItem:
         cursor = connection.execute(
             """
             INSERT INTO plan_items (
                 plan_id, study_target_id, start_at, end_at, study_date, sequence_in_day,
                 work_description, origin, carried_from_plan_item_id, planned_minutes,
-                range_start, range_end, created_at
+                range_start, range_end, created_at, continued_from_plan_item_id
             )
-            SELECT pi.plan_id, pi.study_target_id, ?, ?, ?, ?, ?, ?, pi.id, ?, ?, ?, ?
+            SELECT pi.plan_id, pi.study_target_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             FROM plan_items AS pi
             JOIN plans AS p ON p.id = pi.plan_id
             JOIN study_results AS sr ON sr.plan_item_id = pi.id AND sr.participant_id = p.participant_id
             WHERE p.participant_id = ? AND p.id = ? AND pi.id = ?
-              AND p.cleared_at IS NULL AND pi.is_cancelled = 0 AND sr.status IN ('PARTIAL', 'NOT_DONE')
+              AND p.cleared_at IS NULL AND pi.is_cancelled = 0
+              AND ((? = 0 AND sr.status IN ('PARTIAL', 'NOT_DONE')) OR (? = 1 AND sr.status = 'COMPLETED'))
             """,
             (
                 to_db_utc(remaining.start_at) if remaining.start_at is not None else None,
                 to_db_utc(remaining.end_at) if remaining.end_at is not None else None,
                 remaining.study_date.isoformat() if remaining.study_date is not None else None,
                 remaining.sequence_in_day, remaining.work_description, remaining.origin.value,
+                None if continue_target else source.id,
                 remaining.planned_minutes, remaining.range_start, remaining.range_end, to_db_utc(now),
-                participant_id, source.plan_id, source.id,
+                source.id if continue_target else None, participant_id, source.plan_id, source.id,
+                int(continue_target), int(continue_target),
             ),
         )
         if cursor.rowcount != 1 or cursor.lastrowid is None:

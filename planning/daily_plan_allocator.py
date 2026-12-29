@@ -24,6 +24,8 @@ class DailyPlanTask:
     work_description: str | None = None
     reason: str | None = None
     review_minutes: int = 0
+    study_cycle: int | None = None
+    reflection_method: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -79,6 +79,7 @@ def _render_cookie_update() -> None:
 
 def _set_authenticated(participant_id: str) -> None:
     clear_chat_state()
+    _clear_learning_state()
     st.session_state[SESSION_AUTHENTICATED] = True
     st.session_state[SESSION_PARTICIPANT_ID] = participant_id
     st.session_state.pop("manasuke_authenticated", None)
@@ -87,6 +88,7 @@ def _set_authenticated(participant_id: str) -> None:
 
 def _clear_authentication() -> None:
     clear_chat_state()
+    _clear_learning_state()
     st.session_state.pop(SESSION_AUTHENTICATED, None)
     st.session_state.pop(SESSION_PARTICIPANT_ID, None)
     st.session_state.pop("manasuke_authenticated", None)
@@ -169,6 +171,13 @@ def logout() -> None:
     _clear_authentication()
     if token is not None:
         st.session_state[_COOKIE_UPDATE] = (token, False)
+
+
+def _clear_learning_state() -> None:
+    for key in list(st.session_state):
+        if key.startswith(("learning-draft:", "plan-setup-", "plan-review-", "plan-page-request-",
+                           "manasuke_learning_settings_section_", "manasuke-content-drafts-")):
+            del st.session_state[key]
 
 
 def clear_chat_state() -> None:

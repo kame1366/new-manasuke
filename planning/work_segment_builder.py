@@ -391,6 +391,8 @@ class WorkSegmentBuilder:
             # Preserve registered path boundaries, including disjoint ranges.
             result = []
             for position in positions[current_index:]:
+                if target.has_confirmed_position(position):
+                    continue
                 if result and position == result[-1].range_end + 1:
                     previous = result.pop()
                     result.append(
@@ -480,6 +482,8 @@ class WorkSegmentBuilder:
                 current_index,
                 farthest_index + 1,
             ):
+                if target.has_confirmed_position(positions[index]):
+                    continue
                 required_by[
                     index
                 ].add(
@@ -489,7 +493,7 @@ class WorkSegmentBuilder:
             # Goal Rangeそのもの。
             # 完了済み位置は除外する。
             for index in direct_indices:
-                if index < current_index:
+                if index < current_index or target.has_confirmed_position(positions[index]):
                     continue
 
                 direct_goal_ids[

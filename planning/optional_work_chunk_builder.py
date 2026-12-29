@@ -713,7 +713,7 @@ class OptionalWorkChunkBuilder:
                 "on Material ordered path"
             )
 
-        return path[index:]
+        return [position for position in path[index:] if not target.has_confirmed_position(position)]
 
     @staticmethod
     def _largest_units_that_fit(

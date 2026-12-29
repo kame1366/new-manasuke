@@ -25,6 +25,7 @@ from domain.plan_item_grouping import (
 from domain.theme_work import theme_requires_actual_minutes
 from domain.time_rules import (
     ensure_aware,
+    to_jst,
 )
 from planning.progress_sync import (
     MaterialProgressSyncPlanner,
@@ -41,6 +42,7 @@ from planning.study_result_rules import (
     ThemeStudyResultRules,
     derive_study_result_state,
 )
+from planning.study_sessions import uses_sessions
 from repositories.goal_repository import (
     GoalRepository,
 )
@@ -179,6 +181,30 @@ class StudyResultService:
                 plan_item.study_target_id,
             )
         )
+
+        independent_material = target.kind == StudyTargetKind.MATERIAL and plan_item.study_cycle is None and (
+            bool(target.independently_completed)
+            or (expected_plan_item is not None and plan_item.range_start != target.next_position
+                and status != StudyResultStatus.NOT_DONE)
+        )
+        if plan_item.study_cycle is not None or independent_material:
+            if target.archived_at is not None or plan_item_study_date(plan_item) > to_jst(now).date():
+                raise DomainValidationError("This session cannot be recorded")
+            if status == StudyResultStatus.COMPLETED and actual_end_position not in (None, plan_item.range_end):
+                raise DomainValidationError("Confirm the completed range within the selected schedule")
+            evaluation = self._material_rules.evaluate(
+                target=target, plan_item=plan_item, status=status,
+                actual_end_position=actual_end_position, correction=True,
+            )
+            snapshot, version = ((report_snapshot, report_version) if report_snapshot is not None
+                                 else self._theme_result_context(participant_id))
+            return self._result_repository.insert_theme_result(
+                participant_id=participant_id, plan_item=plan_item, status=status,
+                actual_end_position=evaluation.normalized_actual_end_position,
+                actual_minutes=None, time_feeling=None, memo=None, now=now,
+                expected_snapshot=snapshot, expected_planning_data_version=version,
+                independent_material=independent_material,
+            )
 
         if (
             target.kind
@@ -342,6 +368,44 @@ class StudyResultService:
             "unsupported StudyTarget kind"
         )
 
+    def record_replan_completions(
+        self, *, participant_id: str, selected: tuple[PlanItem, ...], now: datetime,
+        expected_state: tuple[int, int],
+    ) -> None:
+        """Save the explicitly selected completions together, including gaps in material progress."""
+        snapshot, version = self._theme_result_context(participant_id)
+        status = PlanVersionStatusService(self._db_path).get_status(participant_id=participant_id, now=now)
+        if (version, status.latest_saved_id) != expected_state:
+            raise DomainValidationError("The selected plan has changed")
+        candidates = set(item.id for item in self._result_repository.find_material_unrecorded_started(
+            participant_id=participant_id, now=now, include_configured_themes=True,
+        ))
+        results = []
+        independent = set()
+        for item in selected:
+            if (item.id not in candidates or item != self._require_plan_item(participant_id, item.id)):
+                raise DomainValidationError("A selected schedule is no longer available")
+            candidates.remove(item.id)
+            target = self._require_target(participant_id, item.study_target_id)
+            end = None
+            if target.kind == StudyTargetKind.MATERIAL:
+                end = self._material_rules.evaluate(
+                    target=target, plan_item=item, status=StudyResultStatus.COMPLETED,
+                    actual_end_position=None, correction=True,
+                ).normalized_actual_end_position
+                if item.study_cycle is None:
+                    independent.add(item.id)
+            elif self.theme_requires_actual_minutes(participant_id=participant_id, study_target_id=target.id):
+                raise DomainValidationError("Actual minutes must be recorded for this study goal")
+            results.append(StudyResult(0, participant_id, item.id, item.study_target_id,
+                                       StudyResultStatus.COMPLETED, actual_end_position=end))
+        if results:
+            self._result_repository.insert_group_results_atomic(
+                participant_id=participant_id, results=tuple(results), expected_snapshot=snapshot,
+                expected_planning_data_version=version, now=now, record_day=to_jst(now).date(),
+                independent_item_ids=frozenset(independent),
+            )
+
     def record_group(
         self,
         *,
@@ -419,25 +483,29 @@ class StudyResultService:
         results = []
         next_position = None
         decisions = ()
-        if target.kind == StudyTargetKind.MATERIAL:
-            # Validate the entire selected path, including untouched members,
-            # without moving the learner's progress past the first incomplete one.
-            path_cursor = target.next_position
-            next_position = path_cursor
+        independent = set()
+        if target.kind == StudyTargetKind.MATERIAL and target.independently_completed:
             for item, member_status in zip(items, statuses):
-                path_target = replace(target, next_position=path_cursor)
-                full = self._material_rules.evaluate(
-                    target=path_target, plan_item=item,
-                    status=StudyResultStatus.COMPLETED, actual_end_position=None,
-                )
+                if member_status == StudyResultStatus.NOT_DONE and status == StudyResultStatus.PARTIAL:
+                    break
                 position = actual_end_position if member_status == StudyResultStatus.PARTIAL else None
                 evaluation = self._material_rules.evaluate(
-                    target=path_target, plan_item=item,
+                    target=target, plan_item=item, status=member_status, actual_end_position=position, correction=True,
+                )
+                independent.add(item.id)
+                results.append(StudyResult(0, participant_id, item.id, target.id, member_status,
+                                           actual_end_position=evaluation.normalized_actual_end_position))
+        elif target.kind == StudyTargetKind.MATERIAL:
+            next_position = target.next_position
+            for item, member_status in zip(items, statuses):
+                if member_status == StudyResultStatus.NOT_DONE and status == StudyResultStatus.PARTIAL:
+                    break
+                position = actual_end_position if member_status == StudyResultStatus.PARTIAL else None
+                evaluation = self._material_rules.evaluate(
+                    target=replace(target, next_position=next_position), plan_item=item,
                     status=member_status, actual_end_position=position,
                 )
-                if member_status != StudyResultStatus.NOT_DONE:
-                    next_position = evaluation.new_next_position
-                path_cursor = full.new_next_position
+                next_position = evaluation.new_next_position
                 results.append(StudyResult(
                     0, participant_id, item.id, target.id, member_status,
                     actual_end_position=evaluation.normalized_actual_end_position,
@@ -473,6 +541,8 @@ class StudyResultService:
             total_weight = sum(weights)
             cumulative = assigned = 0
             for item, member_status, weight in zip(items, statuses, weights):
+                if member_status == StudyResultStatus.NOT_DONE and status == StudyResultStatus.PARTIAL:
+                    break
                 cumulative += weight
                 minutes = None
                 if actual_minutes is not None:
@@ -493,6 +563,7 @@ class StudyResultService:
             expected_planning_data_version=version, now=now,
             record_day=plan_item_study_date(items[0]),
             new_next_position=next_position, sync_decisions=decisions,
+            independent_item_ids=frozenset(independent),
         )
 
     # =====================================================
@@ -514,10 +585,13 @@ class StudyResultService:
             str | None
         ) = None,
         memo: str | None = None,
+        retract: bool = False,
     ) -> StudyResult:
         ensure_aware(
             now
         )
+        if retract and status != StudyResultStatus.NOT_DONE:
+            raise DomainValidationError("Withdrawal requires clearing the result")
 
         plan_item = (
             self._require_plan_item(
@@ -554,11 +628,30 @@ class StudyResultService:
         # fields. An explicit None is still an intentional clearing request.
         if actual_minutes is ...:
             actual_minutes = previous.actual_minutes
+        if retract:
+            actual_minutes = None
+            actual_end_position = None
+
+        independent_material = target.kind == StudyTargetKind.MATERIAL and self._result_repository.is_independent_material(previous)
+        if plan_item.study_cycle is not None or independent_material:
+            evaluation = self._material_rules.evaluate(
+                target=target, plan_item=plan_item, status=status,
+                actual_end_position=actual_end_position, correction=True,
+            )
+            snapshot, version = self._theme_result_context(participant_id)
+            return self._result_repository.correct_theme_result(
+                participant_id=participant_id, previous=previous, status=status,
+                actual_end_position=evaluation.normalized_actual_end_position,
+                actual_minutes=None, time_feeling=None, memo=None, now=now,
+                expected_snapshot=snapshot, expected_planning_data_version=version,
+                retract=retract,
+                independent_material=independent_material,
+            )
 
         # Group recording can add later untouched material entries without
         # advancing progress. They must not block correction of the actual
         # progress frontier, while later completed/partial work still locks it.
-        if self._result_repository.has_later_result(
+        if not uses_sessions(target) and self._result_repository.has_later_result(
             participant_id=participant_id, study_target_id=target.id,
             plan_item_id=plan_item_id, ignore_not_done=target.kind == StudyTargetKind.MATERIAL,
         ):
@@ -672,6 +765,7 @@ class StudyResultService:
                         decisions
                     ),
                     now=now,
+                    retract=retract,
                 )
             )
 
@@ -693,20 +787,12 @@ class StudyResultService:
                 )
             )
 
-            ThemeStudyResultRules.validate(
-                target=target,
-                plan_item=plan_item,
-                status=status,
-                actual_end_position=(
-                    actual_end_position
-                ),
-                actual_minutes=(
-                    actual_minutes
-                ),
-                requires_actual_minutes=(
-                    requires_actual_minutes
-                ),
-            )
+            if not retract:
+                ThemeStudyResultRules.validate(
+                    target=target, plan_item=plan_item, status=status,
+                    actual_end_position=actual_end_position, actual_minutes=actual_minutes,
+                    requires_actual_minutes=requires_actual_minutes,
+                )
 
             return (
                 self._result_repository
@@ -724,6 +810,7 @@ class StudyResultService:
                     ),
                     memo=memo,
                     now=now, expected_snapshot=snapshot, expected_planning_data_version=version,
+                    retract=retract,
                 )
             )
 

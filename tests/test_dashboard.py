@@ -65,35 +65,19 @@ def test_weekly_availability_counts_when_no_dated_adjustment_exists():
     )
 
 
-def test_first_use_home_shows_two_setup_cards_in_one_row(
-    monkeypatch,
-    tmp_path,
-):
+def test_first_use_home_opens_the_regular_content_list(monkeypatch, tmp_path):
     db_path = tmp_path / "dashboard.db"
     run_migrations(db_path)
-    ParticipantRepository(db_path).create("dashboard-user", now_jst())
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1] / "app.py"
-    ).run()
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = "dashboard-user"
-    app.run()
-
-    assert not app.exception
-    (row,) = [block for block in app.main.get("flex_container") if block.get("column")]
-    card_headings = [[entry.value for entry in column.markdown] for column in row.get("column")]
-    assert card_headings == [
-        ["**STEP 1｜学習タスク**"],
-        ["**STEP 2｜学習計画**"],
-    ]
-    assert not app.main.info
-    assert not any("最初の一歩" in caption.value for caption in app.main.caption)
-
+    participant_id = "dashboard-user"
+    ParticipantRepository(db_path).create(participant_id, now_jst())
+    app = _learning_app(monkeypatch, db_path, participant_id, "app.py")
+    assert app.button(key="dashboard-setup-plan").label == "学習計画を作る"
+    assert app.button(key="dashboard-reflection").proto.type == "secondary"
     app.button(key="dashboard-setup-plan").click().run()
     assert not app.exception
-    assert app.title[-1].value == "学習計画"
+    assert app.title[-1].value == "学習内容"
+    assert app.button(key="contents-empty-add").label == "学習内容を追加"
+    assert not app.main.number_input
 
 
 def test_home_hides_quick_links_below_today_summary(
@@ -119,6 +103,10 @@ def test_home_hides_quick_links_below_today_summary(
 
     assert not app.exception
     assert "今日の予定" in {heading.value for heading in app.subheader}
+    reflection = app.main.button(key="dashboard-reflection")
+    support = app.main.button(key="dashboard-mana-support")
+    assert (reflection.label, support.label) == ("今日を振り返る", "マナに相談する")
+    assert reflection.proto.type == support.proto.type == "secondary"
     button_labels = {button.label for button in app.button}
     assert "今日の学習を確認する" not in button_labels
     assert "学習設定を変更する" not in button_labels
@@ -129,7 +117,7 @@ def test_home_hides_quick_links_below_today_summary(
 
 
 @pytest.mark.parametrize("clear_plan", [False, True])
-def test_home_returns_to_setup_after_the_last_target_is_archived(
+def test_home_keeps_the_plan_until_it_is_cleared_after_the_last_target_is_archived(
     monkeypatch,
     tmp_path,
     theme_target,
@@ -153,13 +141,8 @@ def test_home_returns_to_setup_after_the_last_target_is_archived(
     if clear_plan:
         assert plans.clear_plans(participant_id=participant_id, now=now_jst())
         app.run()
-        assert {heading.value for heading in app.subheader} == {"学習を始める準備"}
-        (row,) = [block for block in app.main.get("flex_container") if block.get("column")]
-        assert [col.button[0].label for col in row.get("column")] == [
-            "学習タスクを確認する",
-            "学習計画を作成する",
-        ]
-        assert not app.main.info
+        assert {heading.value for heading in app.subheader} == {"学習計画"}
+        assert app.button(key="dashboard-setup-plan").label == "学習計画を作る"
         assert not app.main.metric
 
     settings_version = participants.get_planning_data_version(participant_id)
@@ -173,17 +156,15 @@ def test_home_returns_to_setup_after_the_last_target_is_archived(
 
     assert not app.exception
     assert len(plans.list_by_participant(participant_id)) == 1
-    assert {heading.value for heading in app.subheader} == {"学習を始める準備"}
-    assert [entry.value for entry in app.markdown if entry.value.startswith("**STEP")] == [
-        "**STEP 1｜学習タスク**",
-        "**STEP 2｜学習計画**",
-    ]
-    assert app.button(key="dashboard-setup-plan").label == (
-        "学習計画を作成する" if clear_plan else "学習計画を確認する"
-    )
-    app.button(key="dashboard-setup-targets").click().run()
-    assert not app.exception
-    assert app.title[-1].value == "学習設定"
+    if clear_plan:
+        app.button(key="dashboard-setup-plan").click().run()
+        assert app.title[-1].value == "学習内容"
+    else:
+        assert {heading.value for heading in app.subheader} == {"今日の予定"}
+        assert any("変更内容が計画に反映されていません" in item.value for item in app.warning)
+        app.button(key="dashboard-review-plan").click().run()
+        assert app.title[-1].value == "学習計画"
+        assert app.button(key="plan-setup-targets")
 
 
 def _insert_active_plan(db_path, participant_id):
@@ -419,8 +400,7 @@ def test_plan_task_links_to_chat_instead_of_inline_result_form(
         participant_id=participant_id,
         plan_item_id=1,
     )
-    assert result is not None
-    assert result.status == StudyResultStatus.NOT_DONE
+    assert result is None
 
     app.switch_page("app.py").run()
     assert not app.toast
@@ -487,480 +467,277 @@ def test_page_titles_have_no_intro_caption(
     }
 
 
+def _learning_app(monkeypatch, db_path, participant_id, page="pages/01_learning_settings.py"):
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    return app.switch_page(page).run()
+
+
 @pytest.mark.parametrize("kind", [StudyTargetKind.MATERIAL, StudyTargetKind.THEME])
-def test_study_target_creation_uses_latest_planning_version(
-    monkeypatch,
-    tmp_path,
-    kind,
-):
-    monkeypatch.setattr(
-        st,
-        "page_link",
-        Mock(),
-    )
-    db_path = tmp_path / "study-target-version.db"
+def test_create_and_edit_use_the_same_form_and_preserve_optional_inputs(monkeypatch, tmp_path, kind):
+    from repositories.learning_policy_repository import LearningPolicyRepository
+
+    db_path = tmp_path / "content.db"
     run_migrations(db_path)
-    participant_id = "dashboard-user"
-    ParticipantRepository(db_path).create(participant_id, now_jst())
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1]
-        / "pages"
-        / "01_learning_settings.py"
-    ).run()
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
-
-    assert not app.exception
-    version_key = f"study_target_create_{participant_id}_version"
-    assert app.session_state[version_key] == 0
-
-    # Simulate another page changing planning data while this page is inactive.
-    with sqlite3.connect(db_path) as connection:
-        connection.execute(
-            """
-            UPDATE participants
-            SET planning_data_version = planning_data_version + 1
-            WHERE id = ?
-            """,
-            (participant_id,),
-        )
-
-    prefix = f"study_target_create_{participant_id}_0"
-    app.radio(key=f"{prefix}_kind").set_value(kind)
-    app.text_input(key=f"{prefix}_title").set_value("試用の学習タスク").run()
-    assert not any(
-        field.label == "説明・メモ（任意）" for field in app.text_area
-    )
-    assert not any(
-        field.label.startswith("現在位置") for field in app.number_input
-    )
+    pid = "dashboard-user"
+    ParticipantRepository(db_path).create(pid, now_jst())
+    app = _learning_app(monkeypatch, db_path, pid)
+    app.button(key="contents-empty-add").click().run()
+    prefix = f"learning-draft:{pid}:content:"
+    app.button(key=f"{prefix}save").click().run()
+    assert len(app.error) == 2
+    app.text_input(key=f"{prefix}title").set_value("英単語").run()
+    app.radio(key=f"{prefix}kind").set_value(kind).run()
     if kind == StudyTargetKind.MATERIAL:
-        app.number_input(key=f"{prefix}_base_start").set_value(20)
-        app.number_input(key=f"{prefix}_base_end").set_value(30)
-        app.checkbox(key=f"{prefix}_advanced").check().run()
-        app.button(key=f"{prefix}_add_range").click().run()
-
-    app.button(key=f"{prefix}_submit").click().run()
-
-    assert not app.exception
-    assert not app.error
-    (target,) = StudyTargetRepository(db_path).list_by_participant(
-        participant_id
-    )
-    assert [message.value for message in app.toast] == [f"学習タスク（ID: {target.id}）を登録しました。"]
-    app.run()
-    assert not app.toast
-    assert target.title == "試用の学習タスク"
-    assert target.kind == kind
-    assert target.note is None
-    if kind == StudyTargetKind.MATERIAL:
-        assert target.next_position == 20
-        assert target.ranges == [
-            StudyTargetRange(0, 20, 30),
-            StudyTargetRange(1, 101, 120),
-        ]
+        app.selectbox(key=f"{prefix}unit").set_value(UnitType.WORD).run()
+        assert app.number_input(key=f"{prefix}range-start-0").value is None
+        assert app.number_input(key=f"{prefix}range-end-0").value is None
+        app.number_input(key=f"{prefix}range-start-0").set_value(20)
+        app.number_input(key=f"{prefix}range-end-0").set_value(50)
+        app.button(key=f"{prefix}add-range").click().run()
+        app.number_input(key=f"{prefix}range-start-1").set_value(70)
+        app.number_input(key=f"{prefix}range-end-1").set_value(80)
     else:
-        assert target.next_position is None
-        assert not target.ranges
+        from domain.study_cadence import StudyPattern
 
-    edit_prefix = f"study_target_edit_{participant_id}_0_{target.id}"
-    app.text_input(key=f"{edit_prefix}_title").set_value("編集後の学習タスク")
-    deadline = now_jst().date() + timedelta(days=20)
-    app.checkbox(key=f"{edit_prefix}_has_deadline").check()
-    app.date_input(key=f"{edit_prefix}_deadline_date").set_value(deadline)
-    editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
-    next(button for button in editor.button if button.label == "変更を保存").click().run()
-    assert not app.error
-    assert [message.value for message in app.toast] == ["学習タスクと学習方針を更新しました。"]
-    assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date == deadline
-    app.run()
-    assert not app.toast
-    for revision, selected_deadline in ((1, deadline + timedelta(days=3)), (2, None)):
-        edit_prefix = f"study_target_edit_{participant_id}_{revision}_{target.id}"
-        if selected_deadline is None:
-            app.checkbox(key=f"{edit_prefix}_has_deadline").uncheck()
-        else:
-            app.date_input(key=f"{edit_prefix}_deadline_date").set_value(selected_deadline)
-        editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
-        next(button for button in editor.button if button.label == "変更を保存").click().run()
-        assert not app.error
-        assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date == selected_deadline
-    with sqlite3.connect(db_path) as connection:
-        connection.execute("UPDATE participants SET planning_data_version=planning_data_version+1 WHERE id=?", (participant_id,))
-    edit_prefix = f"study_target_edit_{participant_id}_3_{target.id}"
-    app.checkbox(key=f"{edit_prefix}_has_deadline").check()
-    app.date_input(key=f"{edit_prefix}_deadline_date").set_value(deadline)
-    editor = next(expander for expander in app.expander if "登録済みの学習タスクを編集" in expander.label)
-    next(button for button in editor.button if button.label == "変更を保存").click().run()
-    assert app.error
-    assert StudyTargetRepository(db_path).get_by_id(participant_id, target.id).deadline_date is None
+        app.radio(key=f"{prefix}pattern").set_value(StudyPattern.FINISH)
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.error and not app.exception
+    repo = StudyTargetRepository(db_path)
+    (target,) = repo.list_active_by_participant(pid)
+    assert [toast.value for toast in app.toast] == ["学習内容を追加しました"]
+    assert target.kind == kind and target.deadline_date is None
+    policy = LearningPolicyRepository(db_path).get_by_study_target(pid, target.id)
+    assert policy.purpose == "" and policy.policy_priority.value == "MEDIUM"
+    assert target.ranges == ([StudyTargetRange(0, 20, 50), StudyTargetRange(1, 70, 80)] if kind == StudyTargetKind.MATERIAL else [])
+    assert target.use_auto_estimate == (kind == StudyTargetKind.MATERIAL)
+
+    app.button(key=f"content-edit-{target.id}").click().run()
+    deadline = now_jst().date() + timedelta(days=10)
+    app.date_input(key=f"{prefix}deadline").set_value(deadline)
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.error and not app.exception
+    assert repo.get_by_id(pid, target.id).deadline_date == deadline
+    app.button(key=f"content-edit-{target.id}").click().run()
+    app.date_input(key=f"{prefix}deadline").set_value(None)
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.error and not app.exception
+    assert repo.get_by_id(pid, target.id).deadline_date is None
+    assert repo.get_by_id(pid, target.id).ranges == target.ranges
 
 
-def test_archive_settings_only_manages_study_targets(
-    monkeypatch,
-    tmp_path,
-    material_target,
-    goal,
-):
-    db_path = tmp_path / "archive-settings.db"
+def test_scope_move_uses_the_selected_id_and_respects_goal_state(monkeypatch, tmp_path, material_target, goal):
+    db_path = tmp_path / "scope.db"
     run_migrations(db_path)
-    participant_id = material_target.participant_id
-    participants = ParticipantRepository(db_path)
-    participants.create(participant_id, now_jst())
+    pid = material_target.participant_id
+    ParticipantRepository(db_path).create(pid, now_jst())
     targets = StudyTargetRepository(db_path)
-    deadline = now_jst().date() + timedelta(days=7)
-    title = "長い日本語の学習タスク名" * 10
-    original = replace(
-        material_target,
-        title=title,
-        deadline_date=deadline,
-        next_position=4,
-        ranges=[StudyTargetRange(0, 1, 10), StudyTargetRange(1, 20, 30)],
-    )
+    original = replace(material_target, next_position=4, ranges=[StudyTargetRange(0, 1, 10)])
     target_id = targets.create(original)
-    other_id = targets.create(replace(original, deadline_date=None))
+    other_id = targets.create(original)
     goals = GoalRepository(db_path)
-    goals.create(replace(goal, study_target_id=target_id))
-    _insert_active_plan(db_path, participant_id)
-    initial_version = participants.get_planning_data_version(participant_id)
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
-    )
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.query_params["section"] = "archive"
-    app.run()
-    assert not app.exception
-    prefix = f"archive_settings_{participant_id}"
-    row = f"{prefix}_target_{target_id}"
-    other_row = f"{prefix}_target_{other_id}"
-    state_key = f"{prefix}_state"
-
-    archive_tab = next(tab for tab in app.tabs if tab.label == "アーカイブ・復元")
-    assert not archive_tab.expander
-    assert not archive_tab.selectbox
-    assert not archive_tab.checkbox
-    assert app.segmented_control(key=state_key).options == ["学習中 2件", "アーカイブ済み 0件"]
-    assert app.segmented_control(key=state_key).value == "active"
-    assert any(deadline.strftime("%Y/%m/%d") in c.value for c in archive_tab.caption)
-    assert app.button(key=f"{row}_archive").label == "アーカイブ"
-
-    app.button(key=f"{row}_archive").click().run()
-    assert app.button(key=f"{row}_confirm").label == "アーカイブする"
-    assert not any(button.key == f"{other_row}_confirm" for button in app.button)
-    assert any("関連する有効な目標" in c.value for c in app.caption)
-    app.button(key=f"{row}_cancel").click().run()
-    assert not any(button.label == "アーカイブする" for button in app.button)
-    assert participants.get_planning_data_version(participant_id) == initial_version
-    assert len(targets.list_active_by_participant(participant_id)) == 2
-    assert not app.toast
-
-    app.button(key=f"{row}_archive").click().run()
-    app.segmented_control(key=state_key).set_value("archived").run()
-    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
-    app.segmented_control(key=state_key).set_value("active").run()
-    assert not any(button.label == "アーカイブする" for button in app.button)
-    app.button(key=f"{row}_archive").click().run()
-    app.button(key=f"{row}_confirm").click().run()
-
-    assert not app.exception
-    assert not app.error
-    assert [message.value for message in app.main.toast] == [f"{title}をアーカイブしました。"]
-    assert len(app.toast) == 1
-    assert app.segmented_control(key=state_key).value == "active"
-    assert app.segmented_control(key=state_key).options == ["学習中 1件", "アーカイブ済み 1件"]
-    assert [t.id for t in targets.list_active_by_participant(participant_id)] == [other_id]
-    assert goals.list_by_participant(participant_id)[0].archived_at is not None
-    assert len(PlanRepository(db_path).list_by_participant(participant_id)) == 1
-    assert any("次回の計画作成・再計画で反映" in info.value for info in app.info)
-    app.run()
-    assert not app.toast
-
-    app.segmented_control(key=state_key).set_value("archived").run()
-    assert app.button(key=f"{row}_restore").label == "復元"
-    app.button(key=f"{row}_restore").click().run()
-    assert not app.exception
-    assert not app.error
-    assert [message.value for message in app.main.toast] == [f"{title}を復元しました。"]
-    assert len(app.toast) == 1
-    assert app.segmented_control(key=state_key).value == "archived"
-    assert app.segmented_control(key=state_key).options == ["学習中 2件", "アーカイブ済み 0件"]
-    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
-    app.run()
-    assert not app.toast
-    restored = next(t for t in targets.list_active_by_participant(participant_id) if t.id == target_id)
-    assert restored == replace(original, id=target_id)
-    assert goals.list_by_participant(participant_id)[0].archived_at is not None
-    assert participants.get_planning_data_version(participant_id) == initial_version + 2
+    goal_id = goals.create(replace(goal, study_target_id=target_id))
+    _insert_active_plan(db_path, pid)
+    app = _learning_app(monkeypatch, db_path, pid)
+    prefix = f"learning-draft:{pid}:content:"
+    assert app.segmented_control(key=f"contents-scope-{pid}").options == ["一覧", "休止中"]
+    assert app.button(key=f"content-exclude-{target_id}").label == "休止"
+    app.button(key=f"content-exclude-{target_id}").click().run()
+    assert any("関連する目標も" in caption.value for caption in app.caption)
+    app.button(key=f"{prefix}cancel").click().run()
+    assert len(targets.list_active_by_participant(pid)) == 2
+    app.button(key=f"content-exclude-{target_id}").click().run()
+    assert app.button(key=f"{prefix}save").label == "休止のみ"
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.exception and not app.error
+    assert [t.id for t in targets.list_active_by_participant(pid)] == [other_id]
+    assert not goals.list_active_by_participant(pid)
+    app.segmented_control(key=f"contents-scope-{pid}").set_value("archive").run()
+    assert not any(button.key == f"content-restore-{other_id}" for button in app.button)
+    assert app.button(key=f"content-restore-{target_id}").label == "再開"
+    app.button(key=f"content-restore-{target_id}").click().run()
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.exception and not app.error
+    assert targets.get_by_id(pid, target_id).next_position == original.next_position
+    assert targets.get_by_id(pid, target_id).ranges == original.ranges
+    assert [g.id for g in goals.list_by_participant(pid) if g.archived_at] == [goal_id]
+    assert len(PlanRepository(db_path).list_by_participant(pid)) == 1
 
 
-@pytest.mark.parametrize("initially_archived", [False, True])
-def test_archive_settings_conflict_requires_reload(monkeypatch, tmp_path, theme_target, initially_archived):
-    db_path = tmp_path / "archive-conflict.db"
+@pytest.mark.parametrize("restore", [False, True])
+def test_scope_conflict_requires_reopening_confirmation(monkeypatch, tmp_path, theme_target, restore):
+    db_path = tmp_path / "scope-conflict.db"
     run_migrations(db_path)
-    participant_id = theme_target.participant_id
+    pid = theme_target.participant_id
     participants = ParticipantRepository(db_path)
-    participants.create(participant_id, now_jst())
-    targets = StudyTargetRepository(db_path)
-    target_id = targets.create(theme_target)
-    service = StudyTargetArchiveService(db_path)
-    if initially_archived:
-        service.archive_study_target(
-            participant_id=participant_id, study_target_id=target_id,
-            expected_version=participants.get_planning_data_version(participant_id),
+    participants.create(pid, now_jst())
+    repository = StudyTargetRepository(db_path)
+    target_id = repository.create(theme_target)
+    if restore:
+        StudyTargetArchiveService(db_path).archive_study_target(
+            participant_id=pid, study_target_id=target_id, expected_version=participants.get_planning_data_version(pid),
         )
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.query_params["section"] = "archive"
-    app.run()
-    prefix = f"archive_settings_{participant_id}"
-    row = f"{prefix}_target_{target_id}"
-    state_key = f"{prefix}_state"
-    assert app.segmented_control(key=state_key).value == ("archived" if initially_archived else "active")
-    if not initially_archived:
-        app.button(key=f"{row}_archive").click().run()
-
-    # 別セッションが同じ対象を操作した場合も、古い操作で上書きしない。
-    external_operation = service.restore_study_target if initially_archived else service.archive_study_target
-    external_operation(
-        participant_id=participant_id, study_target_id=target_id,
-        expected_version=participants.get_planning_data_version(participant_id),
-    )
-    version = participants.get_planning_data_version(participant_id)
-    action = "restore" if initially_archived else "confirm"
-    app.button(key=f"{row}_{action}").click().run()
-    assert not app.exception
-    assert not app.toast
-    assert any("最新の設定を読み込んでください" in error.value for error in app.error)
-    assert participants.get_planning_data_version(participant_id) == version
-    app.run()
-    assert app.error and not app.toast
-    assert not any(button.label == "アーカイブする" for button in app.button)
-    app.button(key=f"{prefix}_reload").click().run()
-    assert not app.error
-    assert not app.toast
-    assert app.segmented_control(key=state_key).value == ("archived" if initially_archived else "active")
-    assert any("タスクはありません" in info.value for info in app.info)
-    app.segmented_control(key=state_key).set_value("active" if initially_archived else "archived").run()
-    assert app.button(key=f"{row}_{'archive' if initially_archived else 'restore'}").disabled is False
+    app = _learning_app(monkeypatch, db_path, pid)
+    if restore:
+        app.segmented_control(key=f"contents-scope-{pid}").set_value("archive").run()
+    operation = "restore" if restore else "exclude"
+    app.button(key=f"content-{operation}-{target_id}").click().run()
+    repository.create(replace(theme_target, title="別の内容"))
+    prefix = f"learning-draft:{pid}:content:"
+    app.button(key=f"{prefix}save").click().run()
+    assert any("他の操作で" in warning.value for warning in app.warning)
+    assert (repository.get_by_id(pid, target_id).archived_at is not None) == restore
+    app.button(key=f"{prefix}reload").click().run()
+    app.button(key=f"content-{operation}-{target_id}").click().run()
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.exception and not app.error
+    assert (repository.get_by_id(pid, target_id).archived_at is not None) != restore
 
 
-
-def test_archive_settings_save_failure_requires_retry(monkeypatch, tmp_path, theme_target):
-    db_path = tmp_path / "archive-save-failure.db"
+def test_scope_failed_save_can_retry_without_previewing_a_plan(monkeypatch, tmp_path, theme_target):
+    db_path = tmp_path / "scope-failure.db"
     run_migrations(db_path)
-    participant_id = theme_target.participant_id
-    participants = ParticipantRepository(db_path)
-    participants.create(participant_id, now_jst())
-    targets = StudyTargetRepository(db_path)
-    target_id = targets.create(theme_target)
-    initial_version = participants.get_planning_data_version(participant_id)
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
-    )
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
-    prefix = f"archive_settings_{participant_id}"
-    row = f"{prefix}_target_{target_id}"
-    app.button(key=f"{row}_archive").click().run()
-
+    pid = theme_target.participant_id
+    ParticipantRepository(db_path).create(pid, now_jst())
+    repo = StudyTargetRepository(db_path)
+    target_id = repo.create(theme_target)
+    _insert_active_plan(db_path, pid)
+    app = _learning_app(monkeypatch, db_path, pid)
+    app.button(key=f"content-exclude-{target_id}").click().run()
+    prefix = f"learning-draft:{pid}:content:"
     with monkeypatch.context() as patch:
-        patch.setattr(
-            StudyTargetArchiveService, "archive_study_target",
-            Mock(side_effect=sqlite3.OperationalError("save failed")),
-        )
-        app.button(key=f"{row}_confirm").click().run()
-    assert not app.exception
-    assert not app.toast
-    assert any("アーカイブ・復元処理に失敗しました" in error.value for error in app.error)
-    assert participants.get_planning_data_version(participant_id) == initial_version
-    assert [t.id for t in targets.list_active_by_participant(participant_id)] == [target_id]
-    app.run()
-    assert app.error and not app.toast
-    assert app.button(key=f"{row}_archive").disabled
-    app.button(key=f"{prefix}_reload").click().run()
-    assert not app.error
-    assert not app.toast
-    assert not app.button(key=f"{row}_archive").disabled
+        patch.setattr(StudyTargetArchiveService, "archive_study_target", Mock(side_effect=sqlite3.OperationalError("failed")))
+        app.button(key=f"{prefix}review").click().run()
+    assert app.error and not app.toast and not app.exception
+    assert app.title[-1].value == "学習を休止"
+    assert repo.get_by_id(pid, target_id).archived_at is None
+    app.button(key=f"{prefix}review").click().run()
+    assert app.title[-1].value == "学習計画"
+    assert repo.get_by_id(pid, target_id).archived_at is not None
+    assert len(PlanRepository(db_path).list_by_participant(pid)) == 1
 
 
-
-def test_archive_settings_read_failure_can_reload(monkeypatch, tmp_path):
-    db_path = tmp_path / "archive-read-failure.db"
+def test_scope_empty_states_and_load_retry(monkeypatch, tmp_path):
+    db_path = tmp_path / "empty.db"
     run_migrations(db_path)
-    participant_id = "archive-read-user"
-    ParticipantRepository(db_path).create(participant_id, now_jst())
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py"
-    )
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.query_params["section"] = "archive"
+    pid = "empty-user"
+    ParticipantRepository(db_path).create(pid, now_jst())
+    app = _learning_app(monkeypatch, db_path, pid)
     with monkeypatch.context() as patch:
-        patch.setattr(
-            StudyTargetRepository, "list_by_participant",
-            Mock(side_effect=sqlite3.OperationalError("read failed")),
-        )
+        patch.setattr(StudyTargetRepository, "list_by_participant", Mock(side_effect=sqlite3.OperationalError("read failed")))
         app.run()
-    assert not app.exception
-    assert any("学習設定を読み込めませんでした" in error.value for error in app.error)
-    assert not app.toast
-    app.button(key=f"archive_settings_{participant_id}_retry_load").click().run()
-    assert not app.exception
-    assert not app.error
-    assert app.segmented_control(key=f"archive_settings_{participant_id}_state").value == "active"
+    assert any("学習内容を読み込めませんでした" in error.value for error in app.error)
+    app.button(key="contents-reload").click().run()
+    assert not app.error and not app.exception
+    assert any("まだ学習内容がありません" in item.value for item in app.info)
+    app.segmented_control(key=f"contents-scope-{pid}").set_value("archive").run()
+    assert any("休止中の学習内容はありません" in item.value for item in app.info)
 
 
-def test_archive_settings_empty(monkeypatch, tmp_path):
-    db_path = tmp_path / "archive-empty.db"
+def test_weekly_delete_removes_only_the_selected_slot_on_save(monkeypatch, tmp_path, theme_target):
+    from repositories.availability_repository import AvailabilityRepository
+
+    db_path = tmp_path / "weekly-delete.db"
     run_migrations(db_path)
-    participant_id = "archive-empty-user"
-    ParticipantRepository(db_path).create(participant_id, now_jst())
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
-    state_key = f"archive_settings_{participant_id}_state"
-    assert not app.exception
-    assert app.segmented_control(key=state_key).options == ["学習中 0件", "アーカイブ済み 0件"]
-    assert any("学習中のタスクはありません" in info.value for info in app.info)
-    app.segmented_control(key=state_key).set_value("archived").run()
-    assert any("アーカイブ済みのタスクはありません" in info.value for info in app.info)
+    pid = theme_target.participant_id
+    participants = ParticipantRepository(db_path)
+    participants.create(pid, now_jst())
+    participants.save_time_settings(
+        participant_id=pid, mode=PlanningTimeMode.DETAILED, daily_target_minutes=None,
+    )
+    StudyTargetRepository(db_path).create(theme_target)
+    repository = AvailabilityRepository(db_path)
+    morning, evening, tuesday = (
+        AvailableTime(0, 540, 600), AvailableTime(0, 1080, 1200), AvailableTime(1, 540, 600),
+    )
+    repository.replace_available_times(pid, [morning, evening, tuesday])
+    app = _learning_app(monkeypatch, db_path, pid, "pages/02_plan.py")
+    prefix = f"learning-draft:{pid}:time:"
+    app.button(key=f"{prefix}change").click().run()
+    app.button(key=f"{prefix}edit-day-0").click().run()
+    assert any(heading.value == "毎週の時間帯" for heading in app.subheader)
+    delete = app.button(key=f"{prefix}slot-1-delete")
+    assert delete.proto.icon == ":material/delete_outline:"
+    delete.click().run()
+
+    assert app.selectbox(key=f"{prefix}slot-2-start").value == "18:00"
+    assert repository.list_available_times(pid) == [morning, evening, tuesday]
+    app.button(key=f"{prefix}cancel").click().run()
+    assert repository.list_available_times(pid) == [morning, evening, tuesday]
+
+    app.button(key=f"{prefix}change").click().run()
+    app.button(key=f"{prefix}edit-day-0").click().run()
+    app.button(key=f"{prefix}slot-1-delete").click().run()
+    app.button(key=f"{prefix}save").click().run()
+    assert repository.list_available_times(pid) == [evening, tuesday]
+    assert not app.exception and not app.error
 
 
-def test_weekly_availability_editor_can_add_a_time_slot(
-    monkeypatch,
-    tmp_path,
-):
-    db_path = tmp_path / "weekly-availability.db"
+def test_weekly_time_copy_and_dated_exception_save_together(monkeypatch, tmp_path):
+    from datetime import time
+
+    from repositories.availability_repository import AvailabilityRepository
+
+    db_path = tmp_path / "weekly.db"
     run_migrations(db_path)
-    participant_id = "dashboard-user"
-    ParticipantRepository(db_path).create(participant_id, now_jst())
-    StudyTargetRepository(db_path).create(
-        StudyTarget(
-            id=0,
-            participant_id=participant_id,
-            kind=StudyTargetKind.THEME,
-            title="英作文練習",
-        )
-    )
-    ParticipantRepository(db_path).save_time_settings(
-        participant_id=participant_id,
-        mode=PlanningTimeMode.DETAILED,
-        daily_target_minutes=None,
-    )
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-
-    app = AppTest.from_file(
-        Path(__file__).resolve().parents[1]
-        / "pages"
-        / "01_learning_settings.py"
-    ).run()
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
-
-    app.button(key=f"weekly_{participant_id}_add").click().run()
-
-    assert not app.exception
-    assert app.selectbox(key=f"weekly_{participant_id}_start_1")
-    assert app.selectbox(key=f"weekly_{participant_id}_end_1")
-    app.multiselect(key=f"weekly_{participant_id}_copy_to_0").select(1).run()
-    app.button(key=f"weekly_{participant_id}_copy").click().run()
-    assert [message.value for message in app.toast] == ["選択した曜日に時間帯をコピーしました。"]
-    app.run()
-    assert not app.toast
-    app.button(key=f"weekly_{participant_id}_save").click().run()
-    assert [message.value for message in app.toast] == ["学習可能時間を保存しました。"]
-    app.run()
-    assert not app.toast
-
-    next(button for button in app.button if button.label == "時間を登録").click().run()
-    assert [message.value for message in app.toast] == ["時間を登録しました。"]
-    app.run()
-    assert not app.toast
-    event_editor = next(expander for expander in app.expander if "学習する｜" in expander.label)
-    event_editor.checkbox[0].check()
-    next(button for button in event_editor.button if button.label == "予定を削除").click().run()
-    assert [message.value for message in app.toast] == ["予定を削除しました。"]
-    app.run()
-    assert not app.toast
+    pid = "dashboard-user"
+    ParticipantRepository(db_path).create(pid, now_jst())
+    StudyTargetRepository(db_path).create(StudyTarget(0, pid, StudyTargetKind.THEME, "英作文"))
+    app = _learning_app(monkeypatch, db_path, pid, "pages/02_plan.py")
+    app.button(key="plan-setup-time").click().run()
+    prefix = f"learning-draft:{pid}:time:"
+    app.radio(key=f"{prefix}mode").set_value(PlanningTimeMode.DETAILED).run()
+    app.button(key=f"{prefix}edit-day-0").click().run()
+    app.button(key=f"{prefix}add-slot-0").click().run()
+    assert app.selectbox(key=f"{prefix}slot-1-start").value is None
+    app.selectbox(key=f"{prefix}slot-1-start").set_value("18:00")
+    app.selectbox(key=f"{prefix}slot-1-end").set_value("20:00").run()
+    app.multiselect(key=f"{prefix}copy-days-0").set_value([1, 2, 3, 4]).run()
+    app.button(key=f"{prefix}copy-0").click().run()
+    app.button(key=f"{prefix}add-event").click().run()
+    date = now_jst().date() + timedelta(days=2)
+    app.radio(key=f"{prefix}event-6-kind").set_value("busy").run()
+    app.date_input(key=f"{prefix}event-6-date").set_value(date)
+    app.time_input(key=f"{prefix}event-6-start").set_value(time(18))
+    app.time_input(key=f"{prefix}event-6-end").set_value(time(19))
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.exception and not app.error
+    repository = AvailabilityRepository(db_path)
+    assert [(slot.weekday, slot.start_minute_of_day, slot.end_minute_of_day)
+            for slot in repository.list_available_times(pid)] == [(day, 1080, 1200) for day in range(5)]
+    assert repository.list_dated_events(participant_id=pid, kind="busy")[0].start_at.astimezone(JST).date() == date
+    assert [toast.value for toast in app.toast] == ["変更を保存しました"]
 
 
 @pytest.mark.parametrize("mode", list(PlanningTimeMode))
-def test_time_settings_save_shows_success_after_rerun(monkeypatch, tmp_path, mode):
+def test_time_settings_save_shows_success_without_generating(monkeypatch, tmp_path, mode):
     db_path = tmp_path / "time-settings.db"
     run_migrations(db_path)
-    participant_id = "time-settings-user"
+    pid = "time-settings-user"
     participants = ParticipantRepository(db_path)
-    participants.create(participant_id, now_jst())
-    StudyTargetRepository(db_path).create(
-        StudyTarget(id=0, participant_id=participant_id, kind=StudyTargetKind.THEME, title="英作文")
-    )
-    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
-
-    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py")
-    app.session_state[SESSION_AUTHENTICATED] = True
-    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
-    app.run()
-    assert not app.toast
-    assert any("時間設定モードを選んでください。" in warning.value for warning in app.warning)
-    app.run()
-    assert any("時間設定モードを選んでください。" in warning.value for warning in app.warning)
-
-    app.radio(key=f"planning-time-mode-{participant_id}").set_value(mode).run()
+    participants.create(pid, now_jst())
+    StudyTargetRepository(db_path).create(StudyTarget(0, pid, StudyTargetKind.THEME, "英作文"))
+    app = _learning_app(monkeypatch, db_path, pid, "pages/02_plan.py")
+    app.button(key="plan-setup-time").click().run()
+    prefix = f"learning-draft:{pid}:time:"
+    app.radio(key=f"{prefix}mode").set_value(mode).run()
     if mode == PlanningTimeMode.DAILY_TARGET:
-        app.number_input(key=f"planning-daily-target-{participant_id}").set_value(62).run()
-        app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
+        app.number_input(key=f"{prefix}weekday").set_value(62)
+        app.number_input(key=f"{prefix}weekend").set_value(120)
+        app.button(key=f"{prefix}save").click().run()
         assert app.error and not app.toast
-        assert participants.get_time_settings(participant_id).mode is None
-        app.number_input(key=f"planning-daily-target-{participant_id}").set_value(75).run()
-        app.number_input(key=f"planning-weekend-target-{participant_id}").set_value(122).run()
-        app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
-        assert app.error and not app.toast
-        assert participants.get_time_settings(participant_id).mode is None
-        app.number_input(key=f"planning-weekend-target-{participant_id}").set_value(120).run()
-
-    app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
-
-    assert not app.exception
-    assert not app.error
-    time_tab = next(tab for tab in app.tabs if tab.label == "学習できる時間")
-    assert [message.value for message in app.toast] == ["時間設定を保存しました。"]
-    assert app.toast[0].icon == ":material/check_circle:"
-    assert app.toast[0].proto.duration == 4
-    (tabs,) = app.get("tab_container")
-    assert tabs.proto.tab_container.default_tab_index == 1
-    settings = participants.get_time_settings(participant_id)
+        assert participants.get_time_settings(pid).mode is None
+        app.number_input(key=f"{prefix}weekday").set_value(75)
+    app.button(key=f"{prefix}save").click().run()
+    assert not app.exception and not app.error
+    assert [toast.value for toast in app.toast] == ["変更を保存しました"]
+    settings = participants.get_time_settings(pid)
     assert settings.mode == mode
     assert settings.daily_target_minutes == (75 if mode == PlanningTimeMode.DAILY_TARGET else None)
     assert settings.weekend_target_minutes == (120 if mode == PlanningTimeMode.DAILY_TARGET else None)
-    if mode == PlanningTimeMode.DAILY_TARGET:
-        assert app.number_input(key=f"planning-daily-target-{participant_id}").value == 75
-        assert app.number_input(key=f"planning-weekend-target-{participant_id}").value == 120
-        assert [
-            column.number_input[0].label for column in time_tab.get("column")
-            if column.number_input
-        ] == ["平日の学習目安（分）", "休日（土日）の学習目安（分）"]
-    assert not any("平日120分" in message.value for message in time_tab.markdown)
-    assert ("毎週の学習時間" in {heading.value for heading in time_tab.subheader}) == (
-        mode == PlanningTimeMode.DETAILED
-    )
-    app.run()
-    assert not app.toast
-    app.button(key=f"save-planning-time-mode-{participant_id}").click().run()
-    assert [message.value for message in app.toast] == ["時間設定を保存しました。"]
+    assert not PlanRepository(db_path).list_by_participant(pid)
     app.run()
     assert not app.toast
 

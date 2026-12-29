@@ -61,6 +61,7 @@ class WorkChunk:
 
     theme_minute_start: int | None = None
     theme_minute_end: int | None = None
+    study_cycle: int | None = None
 
     def __post_init__(self) -> None:
         if not self.chunk_id.strip():

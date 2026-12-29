@@ -17,6 +17,7 @@ from domain.models import (
     StudyTarget,
 )
 from domain.plan_item_grouping import plan_item_study_date as study_date
+from domain.study_cadence import StudyPattern
 from domain.time_rules import JST, ceil_to_5_minutes, floor_to_5_minutes, to_jst
 from planning.free_slot_builder import FreeSlot, FreeSlotBuilder
 from repositories.availability_repository import AvailabilityRepository
@@ -92,6 +93,7 @@ class RemainingPlanChange:
     deadlines: tuple[tuple[date, datetime | None], ...]
     exceeds_daily_target: bool
     after_goal_deadline: bool
+    continue_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,8 +180,9 @@ class RemainingStudyService:
         destination: date | None = None,
         split_after: int | None = None,
         requested_time: RequestedTime | None = None,
+        continue_target: bool = False,
     ) -> RemainingPlanChange:
-        context = self._context(participant_id, item_id, now)
+        context = self._context(participant_id, item_id, now, continue_target=continue_target)
         original_result = context.original_result
         assert original_result is not None
         work = context.work
@@ -219,7 +222,7 @@ class RemainingStudyService:
 
         earliest = (
             context.today + timedelta(days=1)
-            if destination is None or first_piece
+            if destination is None or first_piece or continue_target
             else context.today
         )
         last_day = to_jst(context.end - timedelta(microseconds=1)).date()
@@ -240,6 +243,10 @@ class RemainingStudyService:
             )
             if proposed is not None:
                 exceeds_target = self._exceeds_daily_target(context, proposed)
+                if continue_target and (exceeds_target or any(
+                    self._misses_deadline(proposed, deadline) for deadline in self._deadlines(context, proposed)
+                )):
+                    continue
                 candidates.append((exceeds_target, day, proposed))
         if not candidates:
             raise RemainingStudyError(
@@ -291,6 +298,7 @@ class RemainingStudyService:
                 for task in replacements
                 for deadline in self._deadlines(context, task)
             ),
+            continue_target=continue_target,
         )
 
     def approve(
@@ -316,6 +324,7 @@ class RemainingStudyService:
                 destination=change.destination,
                 split_after=change.split_after,
                 requested_time=change.requested_time,
+                continue_target=change.continue_target,
             )
             if current != change:
                 raise RemainingStudyError(
@@ -327,6 +336,7 @@ class RemainingStudyService:
                 source=change.original,
                 remaining=change.replacements,
                 now=now,
+                continue_target=change.continue_target,
             )
 
     def propose_scheduled(
@@ -458,7 +468,8 @@ class RemainingStudyService:
                 )
 
     def _context(
-        self, participant_id: str, item_id: int, now: datetime, *, scheduled: bool = False
+        self, participant_id: str, item_id: int, now: datetime, *, scheduled: bool = False,
+        continue_target: bool = False,
     ) -> _RemainingContext:
         status = PlanVersionStatusService(self._db_path).get_status(
             participant_id=participant_id, now=now
@@ -504,7 +515,22 @@ class RemainingStudyService:
         )
         if target is None or target.archived_at is not None:
             raise RemainingStudyError("学習タスクが見つからなかったよ。")
-        work = remaining_work(original, target, result) if result is not None else original
+        if original.study_cycle is not None:
+            raise RemainingStudyError("繰り返す範囲の予定は、学習計画の作り直しで調整してね。")
+        if continue_target:
+            if (
+                result is None or result.status != StudyResultStatus.COMPLETED
+                or target.completed_at is not None or not target.cadence
+                or target.cadence.pattern != StudyPattern.FINISH or target.ranges
+                or any(item.study_target_id == target.id and not item.is_cancelled and item.id not in results
+                       and study_date(item) >= today for item in items)
+            ):
+                raise RemainingStudyError("続きの予定を追加できる状態か、学習計画で確認してね。")
+            work = replace(original, id=0, origin=PlanItemOrigin.USER_CREATED, review_minutes=0,
+                           planned_minutes=original.planned_minutes - original.review_minutes,
+                           carried_from_plan_item_id=None, work_description=None)
+        else:
+            work = remaining_work(original, target, result) if result is not None else original
         if work is None or (
             work.range_start is not None and target.next_position is not None
             and (

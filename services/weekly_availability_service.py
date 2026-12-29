@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -48,6 +49,7 @@ class WeeklyAvailabilityService:
             int, Sequence[tuple[str, str]]
         ],
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> int:
         """
         7曜日の時間帯を検証・正規化して一括保存。
@@ -111,6 +113,7 @@ class WeeklyAvailabilityService:
             participant_id=participant_id,
             available_times=normalized,
             expected_version=expected_version,
+            connection=connection,
         )
 
         return len(normalized)

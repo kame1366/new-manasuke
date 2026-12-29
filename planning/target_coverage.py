@@ -6,6 +6,7 @@ from enum import StrEnum
 from ai.errors import AITargetCoverageError
 from domain.enums import StudyTargetKind
 from domain.models import Goal, StudyTarget
+from domain.study_cadence import StudyPattern
 from domain.theme_work import theme_remaining_minutes
 
 
@@ -21,11 +22,19 @@ def target_work_state(
 ) -> TargetWorkState:
     if target.archived_at is not None:
         return TargetWorkState.ARCHIVED
+    if target.completed_at is not None:
+        return TargetWorkState.COMPLETED
+    if target.cadence and target.cadence.pattern == StudyPattern.UNCONFIRMED:
+        return TargetWorkState.INVALID
+    if target.cadence and target.cadence.pattern == StudyPattern.REPEAT:
+        return TargetWorkState.REMAINING
     if target.kind == StudyTargetKind.MATERIAL:
         if target.next_position is None:
             return TargetWorkState.INVALID
         ranges = sorted(target.ranges, key=lambda r: r.sequence_no)
         if any(r.start_position <= target.next_position <= r.end_position for r in ranges):
+            if target.independently_completed and target.next_unfinished_position() is None:
+                return TargetWorkState.COMPLETED
             return TargetWorkState.REMAINING
         if ranges and target.next_position == ranges[-1].end_position + 1:
             return TargetWorkState.COMPLETED

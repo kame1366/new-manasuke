@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from pathlib import Path
 import sqlite3
+from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
 
 from db.connection import connect, transaction
 from domain.models import (
@@ -16,10 +20,6 @@ from domain.time_rules import (
 from repositories.participant_repository import (
     ParticipantRepository,
 )
-
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Literal
 
 
 class AvailabilityConflictError(RuntimeError):
@@ -359,11 +359,12 @@ class AvailabilityRepository:
         participant_id: str,
         available_times: list[AvailableTime],
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
-        with transaction(self._db_path) as connection:
+        with (transaction(self._db_path) if connection is None else nullcontext(connection)) as conn:
 
             # Versionを原子的に確認・更新する。
-            cursor = connection.execute(
+            cursor = conn.execute(
                 """
                 UPDATE participants
                 SET planning_data_version =
@@ -380,7 +381,7 @@ class AvailabilityRepository:
                     "最新の設定を読み込み直してください。"
                 )
 
-            connection.execute(
+            conn.execute(
                 """
                 DELETE FROM available_times
                 WHERE participant_id = ?
@@ -389,7 +390,7 @@ class AvailabilityRepository:
             )
 
             self.insert_available_times(
-                connection,
+                conn,
                 participant_id,
                 available_times,
             )
@@ -476,18 +477,19 @@ class AvailabilityRepository:
         end_at: datetime,
         note: str | None,
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> int:
         table = self._event_table(kind)
 
-        with transaction(self._db_path) as connection:
+        with (transaction(self._db_path) if connection is None else nullcontext(connection)) as conn:
             self._bump_version_if_current(
-                connection,
+                conn,
                 participant_id,
                 expected_version,
             )
 
             if event_id is None:
-                cursor = connection.execute(
+                cursor = conn.execute(
                     f"""
                     INSERT INTO {table} (
                         participant_id,
@@ -512,7 +514,7 @@ class AvailabilityRepository:
 
                 return int(cursor.lastrowid)
 
-            cursor = connection.execute(
+            cursor = conn.execute(
                 f"""
                 UPDATE {table}
                 SET start_at = ?,
@@ -544,17 +546,18 @@ class AvailabilityRepository:
         kind: EventKind,
         event_id: int,
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         table = self._event_table(kind)
 
-        with transaction(self._db_path) as connection:
+        with (transaction(self._db_path) if connection is None else nullcontext(connection)) as conn:
             self._bump_version_if_current(
-                connection,
+                conn,
                 participant_id,
                 expected_version,
             )
 
-            cursor = connection.execute(
+            cursor = conn.execute(
                 f"""
                 DELETE FROM {table}
                 WHERE id = ?

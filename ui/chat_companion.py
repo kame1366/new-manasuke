@@ -52,7 +52,6 @@ _CANCEL = "キャンセル"
 _REFLECT = "振り返る"
 _SKIP_REFLECTION = "今は振り返らない"
 _DONE_FOR_TODAY = "今日はここまで"
-_REFLECTION_QUESTION = "今日の勉強を振り返ってみよう。今日の勉強で気づいたことや、次に活かせそうなことはある？"
 _SPLIT_POSITION = re.compile(r"(\d+)\s*(?:ページ|問|章|節|単元)?\s*まで")
 _DESTINATION_WORDS = re.compile(
     r"回す|回したい|移す|移したい|にする|にしたい|なら|でお願い"
@@ -134,12 +133,14 @@ class ChatCompanion:
         db_path: Path,
         participant_id: str,
         reply: Callable[[str, ChatChoices | None], None],
+        reflection_blocked: Callable[[], bool] = lambda: False,
     ) -> None:
         self._db_path = db_path
         self._participant_id = participant_id
         self._reply = reply
         self._prefix = _state_prefix(participant_id)
         self._remaining = RemainingStudyService(db_path)
+        self._reflection_blocked = reflection_blocked
 
     def after_record(
         self,
@@ -309,7 +310,6 @@ class ChatCompanion:
     def handle_text(
         self, message: str, *, now: datetime, report: bool = False,
         read_destination: bool = True,
-        read_reflection: bool = True,
         accept_confirmation: bool = False,
     ) -> bool:
         text = message.strip().rstrip("。！! ").removeprefix("/")
@@ -321,20 +321,6 @@ class ChatCompanion:
             if not self._offer_reflection(now=now, item_id=None):
                 self._reply("今日はここまでだね。おつかれさま。", None)
             return True
-        if text == _REFLECT or re.fullmatch(
-            r"(?:今日の(?:勉強|学習)を)?振り返(?:りたい|りをしたい)(?:です)?", text
-        ):
-            self._clear_choices("reflection")
-            if not st.session_state.get(self._prefix + "reflecting"):
-                st.session_state[self._prefix + "reflecting"] = True
-                self._reply(_REFLECTION_QUESTION, None)
-            return True
-        if text == _SKIP_REFLECTION:
-            self._clear_choices("reflection")
-            st.session_state.pop(self._prefix + "reflecting", None)
-            self._reply("了解。今日はここまでだね。おつかれさま。", None)
-            return True
-
         state = st.session_state.get(self._prefix + "adjustment")
         if text in _ADJUSTMENT_ACTIONS or (
             state is not None
@@ -347,24 +333,6 @@ class ChatCompanion:
             )
         ):
             self._handle_adjustment(text, state, now)
-            return True
-
-        if read_reflection and st.session_state.get(self._prefix + "reflecting") and not message.startswith(
-            "/"
-        ):
-            st.session_state.pop(self._prefix + "reflecting", None)
-            if any(
-                phrase in text
-                for phrase in ("思いつか", "わからな", "分からな", "特にな", "ないです")
-            ) or text in {"ない", "なし"}:
-                self._reply(
-                    "教えてくれてありがとう。今日もお疲れ様！", None
-                )
-            else:
-                quote = text[:80] + ("…" if len(text) > 80 else "")
-                self._reply(
-                    f"なるほど！「{quote}」と感じたんだね。教えてくれてありがとう。今日もお疲れ様！", None
-                )
             return True
 
         if (
@@ -421,6 +389,8 @@ class ChatCompanion:
     def _offer_reflection(self, *, now: datetime, item_id: int | None) -> bool:
         if st.session_state.get(self._prefix + "reflecting"):
             return True
+        if self._reflection_blocked():
+            return False
         try:
             offered = StudyResultRepository(self._db_path).claim_reflection_offer(
                 participant_id=self._participant_id,
@@ -432,9 +402,10 @@ class ChatCompanion:
             return False
         if not offered:
             return False
+        st.session_state[self._prefix + "reflection_offer_day"] = to_jst(now).date()
         self._offer(
             "reflection",
-            "今日はここまでだね。よければ、今日の勉強を少し振り返ってみる？",
+            "今日の勉強を振り返ってみる？",
             _REFLECT,
             _SKIP_REFLECTION,
         )

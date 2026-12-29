@@ -21,7 +21,7 @@ from services.plan_generation_application_service import (
     PlanGenerationApplicationService,
 )
 from services.plan_version_status_service import PlanVersionStatusService
-from ui.chat import open_chat_report, open_chat_support
+from ui.chat import open_chat_reflection, open_chat_report, open_chat_support
 from ui.formatters import (
     format_datetime,
     format_plan_item_work,
@@ -29,20 +29,18 @@ from ui.formatters import (
     format_time,
     group_adjacent_plan_items,
 )
-from ui.navigation import PAGE_TARGETS, open_settings
+from ui.navigation import HOME_PAGE, PAGE_TARGETS, PLAN_PAGE, open_plan, open_settings
 from ui.plan_coverage import visible_plan_items
-from ui.readiness import has_available_time, visible_attempt, visible_today_items
+from ui.readiness import (
+    REVIEW_CHANGED_PLAN,
+    UNREFLECTED_CHANGES,
+    has_available_time,
+    visible_attempt,
+    visible_today_items,
+)
 from ui.study_status import RESULT_LABELS, render_study_statuses
 
 logger = logging.getLogger(__name__)
-
-
-def _navigate_to_settings(section: str, participant_id: str) -> None:
-    open_settings(participant_id, section)
-
-
-def _navigate_to_page(page: str) -> None:
-    st.switch_page(page)
 
 
 def _dismiss_week(repository: ManaMotivationRepository, participant_id: str, week: date) -> None:
@@ -72,27 +70,21 @@ def _render_weekly_report(db_path: str | Path, participant_id: str, today: date)
 def _section_heading(title: str, participant_id: str) -> None:
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="small"):
         st.subheader(title, width="content")
-        st.button("マナに相談する", key="dashboard-mana-support", on_click=open_chat_support,
-                  args=(participant_id,))
+        with st.container(horizontal=True, horizontal_alignment="right", gap="small", width="content"):
+            st.button("今日を振り返る", key="dashboard-reflection", on_click=open_chat_reflection,
+                      args=(participant_id,))
+            st.button("マナに相談する", key="dashboard-mana-support", on_click=open_chat_support,
+                      args=(participant_id,))
 
 
-def _time_settings_button(participant_id: str, *, required: bool = False) -> None:
-    if st.button(
-        "学習できる時間を設定する", key="dashboard-missing-time",
-        type="primary" if required else "tertiary", width="stretch" if required else "content",
-    ):
-        _navigate_to_settings("time", participant_id)
-
-
-def _plan_progress(stage: AttemptStage) -> None:
+def _plan_progress(stage: AttemptStage, participant_id: str) -> None:
     if stage == AttemptStage.AWAITING_GOAL_DECISION:
-        if st.button(
-            "目標の期限条件を選ぶ", key="dashboard-resume-goal-decision", type="primary",
-            width="stretch",
-        ):
-            _navigate_to_page(PAGE_TARGETS["学習計画"])
-        return
-    st.caption("学習計画を作成中")
+        if st.button("期限の条件を確認する", key="dashboard-resume-goal-decision", type="primary"):
+            open_plan(participant_id, current_page=HOME_PAGE)
+    else:
+        st.info("学習計画を作成しています。")
+        if st.button("学習計画を開く", key="dashboard-plan-progress"):
+            open_plan(participant_id, current_page=HOME_PAGE)
 
 
 def render_dashboard(
@@ -121,6 +113,7 @@ def render_dashboard(
             participant_id=participant_id,
             now=now,
         )
+        has_prior_plan = bool(status.latest_saved_id or plans_repository.list_by_participant(participant_id))
         active_attempt = visible_attempt(
             PlanGenerationApplicationService(db_path=db_path).get_active_attempt(participant_id=participant_id),
             now=now,
@@ -142,63 +135,52 @@ def render_dashboard(
     )
     active_plan = status.active_plan
     stage = active_attempt.stage if active_attempt is not None else None
-    if not targets or active_plan is None:
-        _section_heading("学習を始める準備", participant_id)
-        targets_column, plan_column = st.columns(2, border=True)
-        with targets_column:
-            st.markdown("**STEP 1｜学習タスク**")
-            st.caption("設定済み" if targets else "未設定")
-            if st.button(
-                "学習タスクを確認する" if targets else "学習タスクを登録する",
-                key="dashboard-setup-targets", width="stretch",
-                type="secondary" if targets else "primary",
-            ):
-                _navigate_to_settings("targets", participant_id)
-        with plan_column:
-            st.markdown("**STEP 2｜学習計画**")
-            needs_time = bool(targets) and missing_time and stage is None and status.next_plan is None
-            if stage is not None:
-                _plan_progress(stage)
-            elif status.next_plan is not None:
-                st.caption(f"利用開始 {format_datetime(status.next_plan.effective_from)}")
-            if needs_time:
-                _time_settings_button(participant_id, required=True)
-            if stage != AttemptStage.AWAITING_GOAL_DECISION:
-                can_open = active_plan is not None or status.next_plan is not None or stage is not None
-                if st.button(
-                    "学習計画を確認する" if can_open else "学習計画を作成する",
-                    key="dashboard-setup-plan", width="stretch",
-                    type="primary" if targets and not needs_time else "secondary",
-                ):
-                    _navigate_to_page(PAGE_TARGETS["学習計画"])
+    if active_plan is None and status.next_plan is None:
+        _section_heading("学習計画", participant_id)
+        if stage is not None:
+            _plan_progress(stage, participant_id)
+        else:
+            if not has_prior_plan:
+                st.caption("最初の学習計画を作りましょう")
+            if st.button("学習計画を作る", key="dashboard-setup-plan", type="primary"):
+                if not targets:
+                    open_settings(participant_id, "targets", current_page=HOME_PAGE, setup=True)
+                if time_settings is None or time_settings.mode is None or missing_time:
+                    open_settings(participant_id, "time", current_page=HOME_PAGE, setup=True)
+                open_plan(participant_id, current_page=HOME_PAGE)
         _render_weekly_report(db_path, participant_id, local_today.date())
         return
 
     _section_heading("今日の予定", participant_id)
     if stage is not None:
-        _plan_progress(stage)
-    if missing_time:
-        _time_settings_button(participant_id)
+        _plan_progress(stage, participant_id)
     if status.next_plan is not None:
-        st.caption(f"次の計画は {format_datetime(status.next_plan.effective_from)} から")
-
-    if not missing_time:
+        st.caption(f"次の学習計画は {format_datetime(status.next_plan.effective_from)} から適用されます。")
+    if status.unreflected_changes:
+        st.warning(UNREFLECTED_CHANGES)
+        if stage is None and st.button(REVIEW_CHANGED_PLAN, key="dashboard-review-plan", type="primary"):
+            open_plan(participant_id, current_page=HOME_PAGE, review=True)
+    if status.active_has_changes:
+        st.caption("今日の予定は変更前の計画です。")
+    if active_plan is None:
+        if not status.unreflected_changes and stage is None and st.button("適用予定の学習計画を見る", key="dashboard-future-plan"):
+            open_plan(participant_id, current_page=HOME_PAGE)
+        _render_weekly_report(db_path, participant_id, local_today.date())
+        return
+    if missing_time:
+        if st.button("勉強できる時間を変更", key="dashboard-missing-time"):
+            open_settings(participant_id, "time", current_page=HOME_PAGE)
+    else:
         try:
-            conflicts = PlanVersionStatusService(db_path).list_time_conflicts(
-                participant_id=participant_id, now=now, status=status,
-            )
+            conflicts = PlanVersionStatusService(db_path).list_time_conflicts(participant_id=participant_id, now=now, status=status)
         except Exception:
             logger.exception("Failed to inspect current time settings")
             st.caption("時間設定と学習計画を照合できませんでした。")
         else:
             if conflicts:
                 st.warning(f"現在の時間設定では実行できない予定が{sum(map(len, conflicts.values()))}件あります。")
-                if st.button("学習計画を確認する", key="dashboard-time-conflicts"):
-                    _navigate_to_page(PAGE_TARGETS["学習計画"])
-            elif any(
-                plan.source_planning_data_version != status.current_version for plan in (active_plan, *status.future_plans)
-            ):
-                st.caption("学習設定が変更されています。")
+                if not status.unreflected_changes and st.button("学習計画を確認する", key="dashboard-time-conflicts"):
+                    st.switch_page(PAGE_TARGETS[PLAN_PAGE])
 
     try:
         plan_items = plans_repository.list_items(participant_id=participant_id, plan_id=active_plan.id)

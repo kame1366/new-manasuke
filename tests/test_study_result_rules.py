@@ -245,6 +245,18 @@ def test_not_done_does_not_advance_progress():
     )
 
 
+def test_not_done_can_record_a_slot_from_before_the_material_range_changed():
+    target = material_target(next_position=50)
+    target.ranges = [StudyTargetRange(sequence_no=0, start_position=50, end_position=100)]
+
+    result = MaterialStudyResultRules().evaluate(
+        target=target, plan_item=material_item(),
+        status=StudyResultStatus.NOT_DONE, actual_end_position=None,
+    )
+
+    assert result.new_next_position == 50
+
+
 def test_first_material_result_must_start_at_current_progress():
     rules = (
         MaterialStudyResultRules()

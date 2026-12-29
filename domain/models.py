@@ -18,7 +18,10 @@ from domain.errors import (
     InvalidMaterialRangeError,
     InvalidTimeRangeError,
 )
+from domain.study_cadence import StudyCadence
 from domain.time_rules import daily_target_for_date, ensure_aware, to_jst
+
+DEFAULT_ESTIMATED_MINUTES_PER_UNIT = 3.0
 
 
 @dataclass(frozen=True)
@@ -54,10 +57,36 @@ class StudyTarget:
     archived_at: datetime | None = None
     deadline_date: date | None = None
     continue_after_time_goal: bool = False
+    use_auto_estimate: bool = False
+    cadence: StudyCadence | None = None
+    completed_at: datetime | None = None
+    independently_completed: tuple[tuple[int, int], ...] = ()
+
+    def has_confirmed_position(self, position: int) -> bool:
+        return any(start <= position <= end for start, end in self.independently_completed)
+
+    def next_unfinished_position(self) -> int | None:
+        if self.next_position is None:
+            return None
+        started = False
+        for registered in sorted(self.ranges, key=lambda span: span.sequence_no):
+            first = registered.start_position
+            if not started:
+                if not registered.start_position <= self.next_position <= registered.end_position:
+                    continue
+                first = self.next_position
+                started = True
+            for position in range(first, registered.end_position + 1):
+                if not self.has_confirmed_position(position):
+                    return position
+        return None
 
     def __post_init__(self):
         if not self.title.strip():
             raise ValueError("title must not be empty")
+
+        if self.use_auto_estimate and self.kind != StudyTargetKind.MATERIAL:
+            raise ValueError("Only range-based study can estimate time per unit")
 
         if self.kind == StudyTargetKind.MATERIAL:
             if self.continue_after_time_goal:
@@ -125,16 +154,11 @@ class LearningPolicy:
     ) -> "LearningPolicy":
         return cls(
             study_target_id=target.id,
-            purpose=target.title,
+            purpose="",
             policy_priority=Importance.MEDIUM,
         )
 
     def __post_init__(self) -> None:
-        if not self.purpose.strip():
-            raise DomainValidationError(
-                "purpose must not be empty"
-            )
-
         if not 0 <= self.normal_sessions_per_week <= 7:
             raise DomainValidationError(
                 "normal_sessions_per_week must be between 0 and 7"
@@ -289,6 +313,7 @@ class PlanItem:
     cancelled_at: datetime | None = None
     carried_from_plan_item_id: int | None = None
     review_minutes: int = 0
+    study_cycle: int | None = None
 
     def work_description_for(self, target: StudyTarget) -> str | None:
         """Resolve the legacy generated theme description against the registered task."""
@@ -408,3 +433,18 @@ class PlanGenerationAttempt:
     completed_at: datetime | None = None
     error_type: str | None = None
     resulting_plan_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ReflectionSession:
+    id: str
+    day: date
+    owner: str
+    entry: str
+    started_at: datetime
+    phase: str = "active_initial"
+    version: int = 0
+    depth: int = 0
+    topic: str = ""
+    retry: tuple[str, str] | None = None
+    topic_revision: int | None = None

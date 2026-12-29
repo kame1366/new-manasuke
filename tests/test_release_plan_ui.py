@@ -21,13 +21,11 @@ def test_plan_generation_invoked_only_inside_helper():
     assert '"DEBUG: "' not in source
 
 
-def test_settings_are_grouped_into_tabs():
-    source = (ROOT / "pages" / "01_learning_settings.py").read_text(encoding="utf-8")
-    assert "tab_targets, tab_time, tab_archive = st.tabs(" in source
-    assert '"goals": "目標"' not in source
-    assert "達成期限を設定する" in source
-    for section in ("with tab_targets:", "with tab_time:", "with tab_archive:"):
-        assert section in source
+def test_navigation_places_time_settings_in_plan():
+    from ui.navigation import CONTENTS_PAGE, PAGE_TARGETS, PLAN_PAGE, SECTION_PAGES
+
+    assert list(PAGE_TARGETS) == ["ホーム", CONTENTS_PAGE, PLAN_PAGE, "過去の記録"]
+    assert SECTION_PAGES == {"targets": CONTENTS_PAGE, "archive": CONTENTS_PAGE, "time": PLAN_PAGE}
 
 
 def test_learning_target_form_has_no_per_target_time_policy_fields():

@@ -22,7 +22,6 @@ from domain.enums import (
 from domain.models import AvailableTime, Goal, GoalRange, StudyTarget, StudyTargetRange
 from domain.time_rules import JST
 from planning.replan_rules import UserModifiedConflictError
-from planning.study_result_errors import MaterialUnrecordedBlockError
 from repositories.availability_repository import AvailabilityRepository
 from repositories.goal_repository import GoalRepository
 from repositories.participant_repository import ParticipantRepository
@@ -144,11 +143,11 @@ def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(t
     app.session_state[SESSION_AUTHENTICATED] = True
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
-    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+    next(button for button in app.button if button.label == "計画を作成する").click().run()
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    assert [message.value for message in app.toast] == ["新しい学習計画を作成しました"]
     assert app.toast[0].icon == ":material/check_circle:"
     assert app.toast[0].proto.duration == 4
     legacy_description = "目的に沿った演習に取り組み、要点を3つ記録する"
@@ -183,7 +182,7 @@ def test_daily_plan_displays_registered_theme_names_for_new_and_existing_plans(t
         # The record selector also needs to distinguish the two themes.
         app.sidebar.chat_input[0].set_value("/完了").run()
         assert not app.exception
-        selector = next(field for field in app.sidebar.selectbox if "記録するタスク" in field.label)
+        selector = next(field for field in app.sidebar.selectbox if "記録する学習予定" in field.label)
         assert all(any(title in label for label in selector.options) for title in titles)
         assert all(legacy_description not in label for label in selector.options)
 
@@ -275,22 +274,50 @@ def test_archived_task_is_excluded_from_explicit_replan_and_keeps_history(tmp_pa
     assert results.get_by_plan_item(participant_id=participant_id, plan_item_id=today_item.id) == recorded
 
 
-def test_daily_today_task_blocks_replan_until_result_is_recorded(tmp_path):
+def test_daily_today_task_can_remain_unrecorded_during_replan(tmp_path):
+    db = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
+    initial = _generate(db).plan
+    service = PlanGenerationApplicationService(db_path=db)
+    participant = "participant-daily"
+    now = datetime(2026, 12, 15, 10, 5, tzinfo=JST)
+    preview = service.preview(participant_id=participant, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now)
+    assert not preview.blocked and len(preview.unrecorded_material) == 1
+    updated = service.generate(participant_id=participant, operation_type=PlanOperationType.REPLAN_TOMORROW, now=now)
+    assert updated.succeeded and updated.plan.id != initial.id
+    assert not StudyResultRepository(db).list_plan_results(participant_id=participant, plan_id=initial.id)
+
+
+@pytest.mark.parametrize("operation", [PlanOperationType.REPLAN_NOW, PlanOperationType.REPLAN_TOMORROW])
+def test_replan_page_records_missed_material_and_reuses_remaining_range(tmp_path, monkeypatch, operation):
     db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
-    initial = _generate(db_path)
-    service = PlanGenerationApplicationService(db_path=db_path)
+    participant_id = "participant-daily"
+    original = _generate(db_path).plan
+    plans = PlanRepository(db_path)
+    first, second = plans.list_items(participant_id=participant_id, plan_id=original.id)
+    now = datetime(2026, 12, 16, 10, 5, tzinfo=JST)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db_path))
+    monkeypatch.setattr("domain.time_rules.now_jst", lambda: now)
+    monkeypatch.setattr("ui.chat.now_jst", lambda: now)
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "pages" / "02_plan.py")
+    app.session_state[SESSION_AUTHENTICATED] = True
+    app.session_state[SESSION_PARTICIPANT_ID] = participant_id
+    app.run()
+    app.button(key="review-plan").click().run()
+    next(radio for radio in app.main.radio if radio.label == "新しい計画をいつから使いますか？").set_value(operation).run()
 
-    with pytest.raises(MaterialUnrecordedBlockError):
-        service.generate(
-            participant_id="participant-daily",
-            operation_type=PlanOperationType.REPLAN_TOMORROW,
-            now=datetime(2026, 12, 15, 10, 5, tzinfo=JST),
-        )
-
-    assert (
-        PlanRepository(db_path).list_by_participant("participant-daily")[0].id
-        == initial.plan.id
-    )
+    assert not next(button for button in app.main.button if button.label == "そのまま計画を作り直す").disabled
+    selection = next(widget for widget in app.main.multiselect if widget.label == "記録し忘れた勉強はありますか？")
+    assert len(selection.options) == 2
+    selection.set_value([first.id]).run()
+    next(button for button in app.main.button if button.label == "完了を記録して計画を作り直す").click().run()
+    assert not app.error and not app.exception
+    results = StudyResultRepository(db_path).list_plan_results(participant_id=participant_id, plan_id=original.id)
+    assert set(results) == {first.id}
+    assert results[first.id].status == StudyResultStatus.COMPLETED
+    original_after, updated = plans.list_by_participant(participant_id)
+    assert original_after.id == original.id
+    updated_items = plans.list_items(participant_id=participant_id, plan_id=updated.id)
+    assert min(item.range_start for item in updated_items) == second.range_start
 
 
 def test_daily_manual_future_item_blocks_replan_without_losing_old_plan(tmp_path):
@@ -317,7 +344,7 @@ def test_daily_manual_future_item_blocks_replan_without_losing_old_plan(tmp_path
             (PlanItemOrigin.USER_MODIFIED.value, future_item.id),
         )
 
-    with pytest.raises(UserModifiedConflictError, match="元の計画は保持"):
+    with pytest.raises(UserModifiedConflictError, match="計画を作り直してください"):
         PlanGenerationApplicationService(db_path=db_path).generate(
             participant_id="participant-daily",
             operation_type=PlanOperationType.REPLAN_NOW,
@@ -427,7 +454,7 @@ def test_clear_active_and_future_plan_keeps_results_and_stops_attempt(tmp_path):
     assert min(item.range_start for item in new_items) == record.actual_end_position + 1
 
 
-def test_plan_page_can_clear_a_plan_when_unrecorded_work_blocks_replan(
+def test_plan_page_can_clear_a_plan_with_unrecorded_work(
     tmp_path, monkeypatch
 ):
     db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
@@ -444,10 +471,10 @@ def test_plan_page_can_clear_a_plan_when_unrecorded_work_blocks_replan(
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
 
-    next(
-        button for button in app.button if button.label == "再計画を実行"
-    ).click().run()
-    assert any("まだ実績が入力されていない" in error.value for error in app.error)
+    app.button(key="review-plan").click().run()
+    assert not next(button for button in app.button if button.label == "そのまま計画を作り直す").disabled
+    assert any(widget.label == "記録し忘れた勉強はありますか？" for widget in app.multiselect)
+    assert not app.error
     assert not app.toast
     app.button(key="clear-study-plans").click().run()
 
@@ -457,15 +484,15 @@ def test_plan_page_can_clear_a_plan_when_unrecorded_work_blocks_replan(
     app.run()
     assert not app.toast
     next(
-        button for button in app.button if button.label == "学習計画を作成する"
+        button for button in app.button if button.label == "計画を作成する"
     ).click().run()
     assert not app.exception
-    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    assert [message.value for message in app.toast] == ["新しい学習計画を作成しました"]
     app.run()
     assert not app.toast
 
 
-def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, monkeypatch):
+def test_first_plan_is_active_immediately_at_non_grid_time(tmp_path, monkeypatch):
     db_path = _database(tmp_path, PlanningTimeMode.DAILY_TARGET, 60)
     participant_id = "participant-daily"
     now = datetime(2026, 12, 15, 10, 1, tzinfo=JST)
@@ -477,33 +504,19 @@ def test_new_plan_is_displayed_immediately_before_its_effective_time(tmp_path, m
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
 
-    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+    next(button for button in app.button if button.label == "計画を作成する").click().run()
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
-    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
-    assert "7日間の予定" in {heading.value for heading in app.subheader}
-    assert any("数学ワーク" in message.value for message in app.markdown)
-    status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
-    assert status.active_plan is None
-    assert status.next_plan is not None
-    assert status.next_plan.effective_from == now.replace(minute=5)
-    assert all(button.label != "学習計画を作成する" for button in app.button)
-
-    app.run()
-    assert not app.exception
-    assert not app.toast
-    assert any("から適用されます。" in message.value for message in app.info)
-    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
-    assert any("数学ワーク" in message.value for message in app.markdown)
-
-    now = now.replace(minute=5)
-    app.run()
-    assert not app.exception
+    assert [message.value for message in app.toast] == ["新しい学習計画を作成しました"]
     assert "現在の学習計画" in {heading.value for heading in app.subheader}
-    assert any("数学ワーク" in message.value for message in app.markdown)
-    assert len(PlanRepository(db_path).list_by_participant(participant_id)) == 1
+    assert "7日間の予定" in {heading.value for heading in app.subheader}
+    status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
+    assert status.active_plan is not None and status.active_plan.effective_from == now
+    assert status.next_plan is None
+    assert app.button(key="plan-return-home").label == "今日の勉強を始める"
+    app.run()
+    assert not app.exception and not app.toast
 
 
 def test_goal_decision_keeps_warning_until_plan_is_created(tmp_path, monkeypatch):
@@ -529,19 +542,20 @@ def test_goal_decision_keeps_warning_until_plan_is_created(tmp_path, monkeypatch
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
 
-    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
-    assert any("目標の期限条件を選んでください。" in warning.value for warning in app.warning)
+    next(button for button in app.button if button.label == "計画を作成する").click().run()
+    assert any("すべての期限までに終える計画を作れません" in warning.value for warning in app.warning)
     assert not app.toast
     app.run()
-    assert any("目標の期限条件を選んでください。" in warning.value for warning in app.warning)
-    next(button for button in app.button if button.label == "この条件で計画生成を続行").click().run()
+    assert any("すべての期限までに終える計画を作れません" in warning.value for warning in app.warning)
+    next(radio for radio in app.radio if "提出" in radio.label).set_value(GoalMode.STRICT)
+    next(button for button in app.button if button.label == "計画作成を続ける").click().run()
     assert app.error
     assert not app.toast
-    next(radio for radio in app.radio if radio.label == "提出").set_value(GoalMode.BEST_EFFORT)
-    next(button for button in app.button if button.label == "この条件で計画生成を続行").click().run()
+    next(radio for radio in app.radio if "提出" in radio.label).set_value(GoalMode.BEST_EFFORT)
+    next(button for button in app.button if button.label == "計画作成を続ける").click().run()
     assert not app.error
     assert not app.exception
-    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
+    assert [message.value for message in app.toast] == ["新しい学習計画を作成しました"]
     app.run()
     assert not app.toast
 
@@ -602,15 +616,15 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
     app.session_state[SESSION_PARTICIPANT_ID] = participant_id
     app.run()
 
-    next(radio for radio in app.radio if radio.label == "いつから見直すか").set_value(
+    app.button(key="review-plan").click().run()
+    next(radio for radio in app.radio if radio.label == "新しい計画をいつから使いますか？").set_value(
         PlanOperationType.REPLAN_TOMORROW
     ).run()
-    next(button for button in app.button if button.label == "再計画を実行").click().run()
+    next(button for button in app.button if button.label == "そのまま計画を作り直す").click().run()
 
     assert not app.exception
     assert not app.error
-    assert [message.value for message in app.toast] == ["学習計画を作成しました。"]
-    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    assert [message.value for message in app.toast] == ["新しい学習計画を作成しました"]
     status = PlanVersionStatusService(db_path).get_status(participant_id=participant_id, now=now)
     assert status.active_plan is not None and status.active_plan.id == initial.plan.id
     assert status.next_plan is not None
@@ -618,23 +632,22 @@ def test_replan_for_tomorrow_displays_the_new_plan_and_allows_viewing_the_curren
     assert len(status.future_plans) == (2 if with_pending_replan else 1)
     assert newest_plan.version_no == initial.plan.version_no + len(status.future_plans)
     assert newest_plan.effective_from.astimezone(JST).date() == now.date() + timedelta(days=1)
-    assert any(f"計画の版：{newest_plan.version_no}" in caption.value for caption in app.caption)
+    assert next(radio for radio in app.radio if radio.label == "表示する計画").value == newest_plan.id
     assert any("新しい英語予習｜予定 " in caption.value and "0件" not in caption.value for caption in app.caption)
 
     if with_pending_replan:
         radio = next(radio for radio in app.radio if radio.label == "表示する計画")
-        earlier_label = next(label for label in radio.options if f"第{status.next_plan.version_no}版" in label)
-        radio.set_value(earlier_label).run()
+        radio.set_value(status.next_plan.id).run()
         assert not app.exception
-        assert any(f"計画の版：{status.next_plan.version_no}" in caption.value for caption in app.caption)
+        assert next(radio for radio in app.radio if radio.label == "表示する計画").value == status.next_plan.id
 
-    next(radio for radio in app.radio if radio.label == "表示する計画").set_value("現在の学習計画").run()
+    next(radio for radio in app.radio if radio.label == "表示する計画").set_value(initial.plan.id).run()
     assert not app.exception
     assert not app.toast
-    assert "現在の学習計画" in {heading.value for heading in app.subheader}
+    assert next(radio for radio in app.radio if radio.label == "表示する計画").value == initial.plan.id
     assert any("対象期間：" in caption.value and "12/15" in caption.value for caption in app.caption)
     assert any("新しい英語予習｜予定 0件" in caption.value and "設定変更前" in caption.value
-               and f"第{newest_plan.version_no}版" in caption.value for caption in app.caption)
+               and "からの計画に" in caption.value for caption in app.caption)
 
 
 def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
@@ -690,7 +703,7 @@ def test_chat_can_record_partial_progress_and_correct_it_after_clearing(
     result = results.get_by_plan_item(
         participant_id=participant_id, plan_item_id=item.id
     )
-    assert result.status is StudyResultStatus.NOT_DONE
+    assert result is None
 
 
 def test_weekly_coverage_summary_includes_later_days_and_selected_version(tmp_path, monkeypatch):
@@ -737,13 +750,13 @@ def test_weekly_coverage_summary_includes_later_days_and_selected_version(tmp_pa
     app.session_state[SESSION_PARTICIPANT_ID] = pid
     app.run()
     assert not app.exception and not app.error
-    assert "適用予定の学習計画" in {heading.value for heading in app.subheader}
+    assert "現在の学習計画" in {heading.value for heading in app.subheader}
     captions = {c.value for c in app.caption}
     assert "数学リベンジャーズ｜予定 1件（12/19）" in captions
     assert "サイドリーダー｜予定 1件（12/20）・次の予定 12/20" in captions
     assert "数学予習｜予定 1件（12/21）・次の予定 12/21" in captions
     assert "英語予習｜予定 1件（12/22）・次の予定 12/22" in captions
-    assert any(f"計画の版：{plan.version_no}" in c for c in captions)
+    assert any(c.startswith("対象期間") for c in captions)
 
 
 def test_generation_coverage_error_names_missing_target_without_claiming_existing_plan(tmp_path, monkeypatch):
@@ -779,10 +792,50 @@ def test_generation_coverage_error_names_missing_target_without_claiming_existin
     app.session_state[SESSION_AUTHENTICATED] = True
     app.session_state[SESSION_PARTICIPANT_ID] = pid
     app.run()
-    next(button for button in app.button if button.label == "学習計画を作成する").click().run()
+    next(button for button in app.button if button.label == "計画を作成する").click().run()
     assert not app.exception
-    assert any("英語予習" in e.value and "学習できる時間" in e.value for e in app.error)
+    assert any("英語予習" in e.value and "勉強できる時間" in e.value for e in app.error)
     assert all("保持しています" not in e.value for e in app.error)
     assert not PlanRepository(db_path).list_by_participant(pid)
     app.run()
     assert any("英語予習" in e.value for e in app.error)
+
+
+def test_plan_uses_only_adopted_reflection_method_and_removes_it_after_deletion(tmp_path, monkeypatch):
+    from ai.day_planning_models import DayPlanningOutput
+    from ai.planning_generator import PlanningGenerator
+    from repositories.reflection_repository import ReflectionRepository
+    from services.reflection_memory import ReflectionMemory
+
+    db = _database(tmp_path, PlanningTimeMode.UNSPECIFIED)
+    owner = "participant-daily"
+    target, = StudyTargetRepository(db).list_by_participant(owner)
+    memory = ReflectionMemory(db, owner)
+    assert memory.set_preference(True, expected=0)
+    method = "例題を見てから新しい範囲を始める"
+    with transaction(db) as conn:
+        conn.execute("INSERT INTO reflection_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (owner, "reflection", "2026-12-14", method, target.id, 1, "2026-12-14T10:00:00Z"))
+        insight_id = conn.execute("""INSERT INTO reflection_insights
+            (participant_id, session_id, target_id, content, updated_at) VALUES (?, ?, ?, ?, ?)""",
+            (owner, "reflection", target.id, method, "2026-12-14T10:00:00Z")).lastrowid
+    original = PlanningGenerator.generate_days
+
+    def choose(self, payload, *, correction_feedback=None):
+        assert payload["reflection_methods"] == [{"id": insight_id, "target_id": target.id, "text": method}]
+        output: DayPlanningOutput = original(self, payload, correction_feedback=correction_feedback)
+        output.allocations[0].reflection_method_id = insight_id
+        return output
+
+    monkeypatch.setattr(PlanningGenerator, "generate_days", choose)
+    result = _generate(db)
+    assert result.succeeded
+    items = PlanRepository(db).list_items(participant_id=owner, plan_id=result.plan.id)
+    methods = ReflectionRepository(db)
+    assert methods.plan_methods(owner, result.plan.id) == {items[0].id: method}
+    assert methods.plan_methods("other-owner", result.plan.id) == {}
+    assert sum(item.planned_minutes for item in items) == 90
+    _, saved = memory.list_saved()
+    assert memory.delete(saved[0])
+    assert methods.plan_methods(owner, result.plan.id) == {}
+    assert PlanRepository(db).list_items(participant_id=owner, plan_id=result.plan.id) == items

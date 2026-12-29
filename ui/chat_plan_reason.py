@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from domain.time_rules import to_jst
 from repositories.plan_repository import PlanRepository
+from repositories.reflection_repository import ReflectionRepository
 from services.remaining_study_service import study_date
 from ui.chat_schedule import _requested_day
 from ui.chat_scope import normalize
@@ -68,6 +69,10 @@ def reason_reply(*, message, participant_id, db_path, status, targets, today):
     if not items:
         return "その日や課題に該当する予定が見つからないよ。", False
     reasons = repo.list_item_reasons(participant_id=participant_id, plan_id=plan.id)
+    methods = ReflectionRepository(db_path).plan_methods(participant_id, plan.id)
+    for item in items:
+        if item.id in methods and item.id in reasons:
+            reasons[item.id] += f" 勉強方法の候補には、保存した「{methods[item.id]}」を使ったよ。"
     if named or day is not None and not future:
         if len({(study_date(item), item.study_target_id) for item in items}) > 1:
             if named:

@@ -691,9 +691,7 @@ class OptionalAllocationContextBuilder:
                 "on the ordered path"
             )
 
-        return path[
-            current_index:
-        ]
+        return [position for position in path[current_index:] if not target.has_confirmed_position(position)]
 
     @staticmethod
     def _canonical_material_cost(

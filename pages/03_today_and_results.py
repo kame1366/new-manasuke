@@ -10,10 +10,12 @@ from domain.time_rules import now_jst, to_jst
 from repositories.mana_motivation_repository import ManaMotivationRepository
 from repositories.study_result_repository import StudyResultRepository
 from repositories.study_target_repository import StudyTargetRepository
+from services.reflection_memory import ReflectionMemory
 from ui.chat import render_chat
 from ui.chat_motivation import render_reaction
 from ui.formatters import format_datetime, format_plan_item_work
 from ui.navigation import RECORDS_PAGE, render_navigation
+from ui.reflection_memory import render_management
 from ui.runtime import APP_ICON_PATH, get_db_path
 from ui.session import require_participant
 
@@ -34,6 +36,8 @@ result_repository = StudyResultRepository(db_path)
 target_repository = StudyTargetRepository(db_path)
 
 st.title("過去の記録")
+with st.expander("振り返りと勉強の工夫"):
+    render_management(ReflectionMemory(db_path, participant_id), f"manasuke_chat_{participant_id}_records_memory")
 
 try:
     targets = {

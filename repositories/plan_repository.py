@@ -41,6 +41,7 @@ from repositories.plan_generation_snapshot import (
     assert_plan_snapshot,
     item_signature,
     save_item_reason,
+    save_reflection_method,
 )
 
 
@@ -354,6 +355,7 @@ class PlanRepository:
                         range_end,
                         work_description,
                         review_minutes,
+                        study_cycle,
                         created_at
                     )
                     VALUES (
@@ -361,7 +363,7 @@ class PlanRepository:
                         0,
                         NULL,
                         NULL,
-                        ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -399,6 +401,7 @@ class PlanRepository:
                         ),
                         placement.work_description,
                         placement.review_minutes,
+                        placement.chunk.study_cycle,
                         to_db_utc(
                             now
                         ),
@@ -406,6 +409,8 @@ class PlanRepository:
                 )
 
                 save_item_reason(connection, item_cursor.lastrowid, placement.reason)
+                if placement.reflection_method:
+                    save_reflection_method(connection, participant_id, item_cursor.lastrowid, placement.reflection_method)
 
             # Check the rows actually inserted into this new plan inside the
             # same transaction, before publishing a successful attempt.
@@ -598,9 +603,9 @@ class PlanRepository:
                         study_date, sequence_in_day, work_description,
                         origin, is_cancelled, cancelled_at,
                         carried_from_plan_item_id, planned_minutes,
-                        range_start, range_end, review_minutes, created_at
+                        range_start, range_end, review_minutes, study_cycle, created_at
                     )
-                    VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         plan_id,
@@ -613,11 +618,14 @@ class PlanRepository:
                         task.range_start,
                         task.range_end,
                         task.review_minutes,
+                        task.study_cycle,
                         to_db_utc(now),
                     ),
                 )
 
                 save_item_reason(connection, item_cursor.lastrowid, task.reason)
+                if task.reflection_method:
+                    save_reflection_method(connection, participant_id, item_cursor.lastrowid, task.reflection_method)
 
             # Check the rows actually inserted into this new plan inside the
             # same transaction, before publishing a successful attempt.
@@ -782,6 +790,7 @@ class PlanRepository:
                     pi.sequence_in_day,
                     pi.work_description,
                     pi.review_minutes,
+                    pi.study_cycle,
                     pi.origin,
                     pi.is_cancelled,
                     pi.cancelled_at,
@@ -831,6 +840,7 @@ class PlanRepository:
                     origin=PlanItemOrigin(
                         row["origin"]
                     ),
+                    study_cycle=row["study_cycle"],
                     planned_minutes=int(
                         row[
                             "planned_minutes"

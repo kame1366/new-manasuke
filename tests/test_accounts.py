@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -259,7 +260,7 @@ def test_login_ui_restores_on_each_page_and_rejects_revoked_cookie(monkeypatch, 
 
     for relative_path, title in (
         ("app.py", "ホーム"),
-        ("pages/01_learning_settings.py", "学習設定"),
+        ("pages/01_learning_settings.py", "学習内容"),
         ("pages/02_plan.py", "学習計画"),
         ("pages/03_today_and_results.py", "過去の記録"),
     ):
@@ -293,3 +294,29 @@ def test_login_ui_restores_on_each_page_and_rejects_revoked_cookie(monkeypatch, 
     assert not reopened.exception
     assert "ホーム" in {heading.value for heading in reopened.title}
     assert reopened.session_state["manasuke_session_token"] != token
+
+
+def test_login_shows_a_retryable_message_for_a_database_outage(monkeypatch, tmp_path):
+    db = tmp_path / "login-retry.db"
+    run_migrations(db)
+    AccountService(db).create_account("retry-user", PASSWORD)
+    monkeypatch.setenv("MANASUKE_DB_PATH", str(db))
+
+    from ui import session
+
+    original_authenticate = session.authenticate
+
+    def failed_authenticate(**_):
+        raise sqlite3.OperationalError("database is locked")
+
+    app = AppTest.from_file(ROOT / "app.py").run()
+    monkeypatch.setattr(session, "authenticate", failed_authenticate)
+    app.text_input(key="login_id").set_value("retry-user")
+    app.text_input(key="login_password").set_value(PASSWORD)
+    next(button for button in app.button if button.label == "ログイン").click().run()
+    assert not app.exception
+    assert any("時間をおいて再度ログイン" in message.value for message in app.error)
+    monkeypatch.setattr(session, "authenticate", original_authenticate)
+    next(button for button in app.button if button.label == "ログイン").click().run()
+    assert not app.exception
+    assert "ホーム" in {heading.value for heading in app.title}

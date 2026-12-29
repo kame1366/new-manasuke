@@ -187,13 +187,6 @@ def test_importance_labels():
     assert format_importance(Importance.LOW) == "低"
 
 
-def test_settings_archive_is_not_in_normal_lists():
-    from pathlib import Path
-    source = (Path(__file__).resolve().parents[1] / "pages" / "01_learning_settings.py").read_text(encoding="utf-8")
-    assert "for target in active_study_targets:" in source
-    assert "options=[target.id for target in active_study_targets]" in source
-
-
 def test_plan_displays_entire_horizon():
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / "pages" / "02_plan.py").read_text(encoding="utf-8")

@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from domain.models import Plan, PlanItem, StudyTarget
 from domain.plan_item_grouping import scheduled_remainder_sources
 from domain.time_rules import to_jst
+from ui.formatters import format_unit_type
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,18 @@ def summarize_plan_targets(items: Sequence[PlanItem]) -> dict[int, TargetSchedul
 
 
 def display_target_names(targets: Sequence[StudyTarget]) -> dict[int, str]:
-    counts = Counter(target.title for target in targets)
-    return {target.id: (f"{target.title}（ID {target.id}）" if counts[target.title] > 1 else target.title)
-            for target in targets}
+    title_counts = Counter(target.title for target in targets)
+    names = {}
+    for target in targets:
+        detail = "、".join(f"{r.start_position}〜{r.end_position}{format_unit_type(target.unit_type)}" for r in target.ranges)
+        if target.deadline_date is not None:
+            detail = f"{detail} {target.deadline_date:%m/%d}まで".strip()
+        names[target.id] = f"{target.title}（{detail}）" if title_counts[target.title] > 1 and detail else target.title
+    duplicate_names = Counter(names.values())
+    index: Counter[str] = Counter()
+    for target_id in sorted(names):
+        name = names[target_id]
+        if duplicate_names[name] > 1:
+            index[name] += 1
+            names[target_id] = f"{name}（登録順 {index[name]}）"
+    return names

@@ -31,6 +31,7 @@ from planning.study_breaks import (
     valid_study_timeline,
 )
 from planning.study_workload import WorkloadRequirement
+from planning.study_sessions import uses_sessions
 from planning.target_coverage import validate_covered_target_ids
 from planning.work_chunk_builder import WorkChunk, scheduled_duration_minutes
 from planning.work_segment_builder import WorkSegment
@@ -49,6 +50,11 @@ class Candidate:
     actual_deadline: date | None = None
     overdue: bool = False
     recurring: bool = False
+    session_days: tuple[date, ...] = ()
+    session_required: bool = False
+    session_minimum: int = 0
+    study_cycle: int | None = None
+    eligible_days: tuple[date, ...] = ()
 
     def payload(self) -> dict:
         result = {
@@ -67,6 +73,14 @@ class Candidate:
             result["overdue"] = True
         if self.recurring:
             result["recurring"] = True
+        if self.session_days:
+            result.update(
+                session_days=[day.isoformat() for day in self.session_days],
+                session_required=self.session_required,
+                session_minimum=self.session_minimum,
+            )
+        if self.study_cycle is not None:
+            result.update(study_cycle=self.study_cycle, eligible_days=[day.isoformat() for day in self.eligible_days])
         if self.chunk:
             result.update(
                 {
@@ -97,6 +111,8 @@ def daily_candidates(
     completed = theme_completed_minutes_by_target or {}
     candidates = []
     for target in targets:
+        if uses_sessions(target):
+            continue
         continuing_theme = target.kind == StudyTargetKind.THEME and (
             theme_remaining_minutes(target, goals, completed.get(target.id, 0)) is None
         )
@@ -113,7 +129,8 @@ def daily_candidates(
             ]
             if target.next_position not in path:
                 continue  # WorkSegmentBuilder already validated the completed-position case.
-            path = path[path.index(target.next_position) :]
+            path = [position for position in path[path.index(target.next_position) :]
+                    if not target.has_confirmed_position(position)]
             groups = []
             for position in path:
                 relevant = [
@@ -807,19 +824,23 @@ def build_payload(
             {
                 "id": t.id,
                 "kind": t.kind.value,
+                "unit": t.unit_type.value if t.unit_type else None,
                 "title": t.title[:120],
+                "deadline_date": t.deadline_date.isoformat() if t.deadline_date else None,
+                "cadence": t.cadence.to_storage() if t.cadence else None,
                 "next_position": t.next_position,
                 "registered_ranges": [
                     [r.start_position, r.end_position] for r in t.ranges
                 ],
                 "theme_completed_minutes": (completed or {}).get(t.id, 0),
+                "confirmed_ranges": list(t.independently_completed),
             }
             for t in targets
         ],
         "policies": [
             {
                 "id": p.study_target_id,
-                "purpose": p.purpose[:120],
+                "purpose": p.purpose[:120] or None,
                 "priority": p.policy_priority.value,
                 "normal_minutes": p.normal_minutes,
                 "normal_sessions": p.normal_sessions_per_week,
@@ -868,6 +889,8 @@ def validate_rows(
     by_id = {c.id: c for c in candidates}
     used: dict[int, int] = defaultdict(int)
     previous_day = days[0]
+    session_days = set()
+    cycles_by_day = {}
     by_target: dict[int, list[Candidate]] = defaultdict(list)
     for candidate in candidates:
         by_target[candidate.target_id].append(candidate)
@@ -879,6 +902,18 @@ def validate_rows(
             raise AIOutputInvalidError("date outside horizon or out of order")
         if candidate.deadline and row.day > candidate.deadline:
             raise AIOutputInvalidError("candidate after its deadline")
+        if candidate.session_days:
+            key = (candidate.target_id, row.day)
+            if row.day not in candidate.session_days or key in session_days or used[candidate.id]:
+                raise AIOutputInvalidError(f"Session {candidate.id}: choose one unused date from session_days.")
+            if row.amount < candidate.session_minimum:
+                raise AIOutputInvalidError(f"Session {candidate.id}: amount is below session_minimum.")
+            session_days.add(key)
+        if candidate.study_cycle is not None:
+            key = (candidate.target_id, row.day)
+            cycle = cycles_by_day.setdefault(key, candidate.study_cycle)
+            if row.day not in candidate.eligible_days or cycle != candidate.study_cycle:
+                raise AIOutputInvalidError("Use an eligible date and at most one cycle per target on each date.")
         previous_day = row.day
         if used[candidate.id] + row.amount > candidate.amount:
             raise AIOutputInvalidError(
@@ -900,6 +935,8 @@ def validate_rows(
         yield row, candidate, offset, reason
     if any(c.required and used[c.id] != c.amount for c in candidates):
         raise AIOutputInvalidError("required work is missing")
+    if missing := [c.id for c in candidates if c.session_required and not used[c.id]]:
+        raise AIOutputInvalidError(f"Required sessions are missing: {missing}.")
 
 
 def _review(row, candidate, targets, previous, completed):
@@ -1035,6 +1072,7 @@ def allocate_daily(output, candidates, days, targets, daily_target, completed, *
                 description,
                 _review_reason(reason, row),
                 row.review_minutes,
+                candidate.study_cycle,
             )
         )
         loads[row.day] += minutes

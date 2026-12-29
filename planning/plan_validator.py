@@ -495,6 +495,17 @@ class PlanValidator:
                         ),
                     )
                 )
+            elif item.study_cycle is not None:
+                cursor = item.range_start
+                for registered in sorted(target.ranges, key=lambda part: part.start_position):
+                    if registered.start_position <= cursor <= registered.end_position:
+                        cursor = registered.end_position + 1
+                if cursor <= item.range_end:
+                    issues.append(PlanValidationIssue(
+                        code="MATERIAL_RANGE_OUTSIDE_PATH",
+                        message="Study cycle range contains an unregistered position",
+                        plan_item_id=item.id, study_target_id=target.id,
+                    ))
 
         elif (
             target.kind
@@ -635,6 +646,10 @@ class PlanValidator:
         ] = {}
 
         for item in active_items:
+            if item.study_cycle is not None:
+                # Science-based cycle allocation validates per-cycle ordering
+                # and completed ranges before converting candidates to items.
+                continue
             items_by_target.setdefault(
                 item.study_target_id,
                 [],
@@ -779,10 +794,9 @@ class PlanValidator:
 
                     continue
 
-                if (
-                    start_index
-                    != expected_index
-                ):
+                while expected_index < len(path) and target.has_confirmed_position(path[expected_index]):
+                    expected_index += 1
+                if start_index != expected_index or any(target.has_confirmed_position(position) for position in path_slice):
                     issues.append(
                         PlanValidationIssue(
                             code=(
@@ -1155,7 +1169,7 @@ class PlanValidator:
                     position_to_index[
                         position
                     ]
-                    >= current_index
+                    >= current_index and not target.has_confirmed_position(position)
                 ):
                     required_positions.add(
                         position

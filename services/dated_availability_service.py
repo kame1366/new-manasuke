@@ -1,14 +1,15 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from domain.time_rules import ensure_aware
 from repositories.availability_repository import (
     AvailabilityRepository,
-    EventKind,
     DatedAvailabilityRecord,
+    EventKind,
 )
 
 
@@ -39,6 +40,7 @@ class DatedAvailabilityService:
         end_at: datetime,
         note: str,
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> int:
         ensure_aware(start_at)
         ensure_aware(end_at)
@@ -75,6 +77,7 @@ class DatedAvailabilityService:
             end_at=end_at,
             note=normalized_note or None,
             expected_version=expected_version,
+            connection=connection,
         )
 
     def delete(
@@ -84,10 +87,12 @@ class DatedAvailabilityService:
         kind: EventKind,
         event_id: int,
         expected_version: int,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         self._repository.delete_dated_event(
             participant_id=participant_id,
             kind=kind,
             event_id=event_id,
             expected_version=expected_version,
+            connection=connection,
         )
